@@ -353,9 +353,9 @@ fn add_new(fib: u32, dst: (IpNet, u32), gateway: Gateway) -> io::Result<()> {
     info!("adding route {route}");
     match route_request(fib, RTM_ADD, dst, Some(gateway)) {
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Err(e),
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("adding route {route} failed: {e}"),
+        Err(e) => Err(crate::step_failed(
+            format!("adding route {route} failed"),
+            e,
         )),
         Ok(_) => Ok(()),
     }
@@ -379,10 +379,7 @@ fn delete(fib: u32, dst: (IpNet, u32)) -> io::Result<()> {
 fn default_route(ipv6: bool) -> io::Result<Option<Route>> {
     match route_request(0, RTM_GET, (default_net(ipv6), 0), None) {
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("looking up the default route failed: {e}"),
-        )),
+        Err(e) => Err(crate::step_failed("looking up the default route failed", e)),
         route => route,
     }
 }
@@ -497,7 +494,7 @@ fn set_process_fib(fib: u32) -> io::Result<()> {
     let rc = unsafe { setfib(fib as c_int) };
     if rc != 0 {
         let err = io::Error::last_os_error();
-        return Err(io::Error::other(format!("setfib({}) failed: {}", fib, err)));
+        return Err(crate::step_failed(format!("setfib({fib}) failed"), err));
     }
     info!("process default FIB set to {}", fib);
     Ok(())
@@ -535,9 +532,9 @@ fn ensure_fibs(needed: u32) -> io::Result<()> {
         Ok(())
     } else {
         let e = io::Error::last_os_error();
-        Err(io::Error::new(
-            e.kind(),
-            format!("setting net.fibs to {needed} failed: {e}"),
+        Err(crate::step_failed(
+            format!("setting net.fibs to {needed} failed"),
+            e,
         ))
     }
 }
@@ -554,11 +551,11 @@ fn default_gateway_and_iface(ipv6: bool) -> io::Result<Option<(NextHop, u32)>> {
     match route.gateway {
         Some(gateway) => Ok(Some((gateway, route.index))),
         // E.g. an interface route: it could not be restored.
-        None => Err(io::Error::other(format!(
-            "unsupported default route, without a gateway, through {}",
+        None => Err(crate::HostError::DefaultWithoutGateway(
             interface_name(route.index)
-                .unwrap_or_else(|| format!("#{}", route.index))
-        ))),
+                .unwrap_or_else(|| format!("#{}", route.index)),
+        )
+        .into()),
     }
 }
 
@@ -617,9 +614,9 @@ pub fn ensure_tun_device(name: &str) -> io::Result<()> {
             info!("freebsd: tun interface {name} already exists");
             Ok(())
         }
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("creating tun interface {name} failed: {e}"),
+        Err(e) => Err(crate::step_failed(
+            format!("creating tun interface {name} failed"),
+            e,
         )),
     }
 }
@@ -637,9 +634,9 @@ pub fn destroy_tun_device(name: &str) -> io::Result<()> {
         Ok(())
     } else {
         let e = io::Error::last_os_error();
-        Err(io::Error::new(
-            e.kind(),
-            format!("destroying tun interface {name} failed: {e}"),
+        Err(crate::step_failed(
+            format!("destroying tun interface {name} failed"),
+            e,
         ))
     }
 }
@@ -651,7 +648,7 @@ fn interface_request(name: &str) -> io::Result<(OwnedFd, libc::ifreq)> {
     // SAFETY: an all-zero ifreq is valid.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     if name.is_empty() || name.contains('\0') || name.len() >= ifr.ifr_name.len() {
-        return Err(io::Error::other(format!("invalid tun name: {name:?}")));
+        return Err(crate::HostError::InvalidTunName(name.to_owned()).into());
     }
     for (dst, src) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
         *dst = src as std::ffi::c_char;
@@ -723,10 +720,7 @@ struct Bypass {
 /// Checked before changing any route.
 pub fn check_route_table(cfg: &TunOptions) -> io::Result<()> {
     if !(1..65535).contains(&cfg.route_table) {
-        return Err(io::Error::other(format!(
-            "route-table {} is not a FreeBSD bypass FIB (1-65534)",
-            cfg.route_table
-        )));
+        return Err(crate::HostError::InvalidRouteTable(cfg.route_table).into());
     }
     Ok(())
 }
@@ -742,13 +736,8 @@ fn prepare_bypass(cfg: &TunOptions, strict_v6: bool) -> io::Result<Bypass> {
     if let Some(prev) = FibState::load() {
         restore_stale_state(&prev)?;
     }
-    let v4 = default_gateway_and_iface(false)?.ok_or_else(|| {
-        io::Error::other(
-            "freebsd tun requires an existing IPv4 default route to back up into \
-             the bypass FIB"
-                .to_string(),
-        )
-    })?;
+    let v4 = default_gateway_and_iface(false)?
+        .ok_or_else(|| io::Error::from(crate::HostError::NoIpv4Default))?;
     let v6 = if cfg.gateway_v6.is_none() {
         None
     } else if strict_v6 {

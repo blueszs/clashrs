@@ -9,8 +9,7 @@ impl From<oxi_tun::Error> for crate::Error {
     fn from(error: oxi_tun::Error) -> Self {
         match error {
             oxi_tun::Error::Io(e) => Self::Io(e),
-            oxi_tun::Error::InvalidConfig(msg) => Self::InvalidConfig(msg),
-            oxi_tun::Error::Operation(msg) => Self::Operation(msg),
+            error => Self::Tun(error),
         }
     }
 }

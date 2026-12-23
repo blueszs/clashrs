@@ -42,7 +42,7 @@ fn receive<'a>(socket: &Socket, buf: &'a mut [u8]) -> io::Result<&'a [u8]> {
 
 fn next_message<'a>(rest: &mut &'a [u8]) -> io::Result<NetlinkBuffer<&'a [u8]>> {
     let message = NetlinkBuffer::new_checked(*rest)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let len = message.length() as usize;
     *rest = rest.get(len.next_multiple_of(4)..).unwrap_or_default();
     Ok(message)
@@ -89,10 +89,7 @@ pub(super) fn dump_messages(
             let message = match message {
                 Ok(message) => message,
                 Err(e) if typ < 16 => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        e.to_string(),
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
                 Err(e) => {
                     tracing::debug!("skipping undecodable netlink message: {e}");

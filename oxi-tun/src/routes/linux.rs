@@ -127,9 +127,8 @@ impl PolicyEntry {
             Entry::Route(m) => RouteNetlinkMessage::NewRoute(m.clone()),
             Entry::Rule(m) => RouteNetlinkMessage::NewRule(m.clone()),
         };
-        netlink::transact(message, NLM_F_CREATE | NLM_F_EXCL).map_err(|e| {
-            io::Error::new(e.kind(), format!("{} failed: {e}", self.shown))
-        })
+        netlink::transact(message, NLM_F_CREATE | NLM_F_EXCL)
+            .map_err(|e| crate::step_failed(format!("{} failed", self.shown), e))
     }
 
     fn del(&self) -> io::Result<()> {
@@ -139,7 +138,7 @@ impl PolicyEntry {
             Entry::Rule(m) => RouteNetlinkMessage::DelRule(m.clone()),
         };
         netlink::transact(message, 0).map_err(|e| {
-            io::Error::new(e.kind(), format!("removing {} failed: {e}", self.shown))
+            crate::step_failed(format!("removing {} failed", self.shown), e)
         })
     }
 }

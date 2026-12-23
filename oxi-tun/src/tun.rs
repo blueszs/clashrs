@@ -254,7 +254,7 @@ async fn lifecycle<D: Driver>(
             opened
                 .index
                 .as_ref()
-                .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+                .map_err(|e| io::Error::new(e.kind(), Arc::clone(e)))
                 .and_then(|&index| driver.install(&cfg, index))
                 .map(Some)
         } else {
@@ -291,7 +291,7 @@ async fn lifecycle<D: Driver>(
             .await;
             let result = match result {
                 Ok(result) => result,
-                Err(_) => Err(Error::Operation("TUN forwarding panicked".into())),
+                Err(_) => Err(Error::ForwardingPanicked),
             };
             (policy, result)
         }

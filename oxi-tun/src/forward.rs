@@ -94,7 +94,7 @@ where
             e = stack_to_tun(stack_stream, tun_sink) => Some(Err(e)),
             e = tun_to_stack(tun_stream, stack_sink) => Some(Err(e)),
             e = accept_tcp(tcp_listener, handler.clone(), &generation) => Some(Err(e)),
-            () = handler.run_udp(udp_socket) => Some(Err(stopped("UDP handler"))),
+            () = handler.run_udp(udp_socket) => Some(Err(Error::Stopped("UDP handler"))),
             () = network.rebound() => None,
             () = cancellation_token.cancelled() => {
                 info!("tun stop signal received");
@@ -108,10 +108,6 @@ where
             }
         }
     }
-}
-
-fn stopped(what: &str) -> Error {
-    Error::Operation(format!("tun stopped unexpectedly: {what} ended"))
 }
 
 /// netstack -> TUN. Runs until the stack or the device fails.
@@ -171,7 +167,7 @@ async fn stack_to_tun(
             break;
         }
     }
-    stopped("netstack -> tun")
+    Error::Stopped("netstack -> tun")
 }
 
 /// TUN -> netstack. Runs until the device or the stack fails.
@@ -206,7 +202,7 @@ async fn tun_to_stack(
             break;
         }
     }
-    stopped("tun -> netstack")
+    Error::Stopped("tun -> netstack")
 }
 
 /// Keep polling local sessions even while the listener is idle.
@@ -220,7 +216,7 @@ async fn accept_tcp(
         let stream = tokio::select! {
             next = listener.next() => match next {
                 Some(stream) => stream,
-                None => return stopped("TCP listener"),
+                None => return Error::Stopped("TCP listener"),
             },
             _ = local_sessions.next(), if !local_sessions.is_empty() => continue,
         };

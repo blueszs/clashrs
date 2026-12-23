@@ -58,10 +58,7 @@ fn tun_interface(tun_name: &str) -> std::io::Result<NetworkInterface> {
         .into_iter()
         .find(|iface| iface.name == tun_name)
         .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("tun interface {} not found", tun_name),
-            )
+            crate::HostError::InterfaceNotFound(tun_name.to_owned()).into()
         })
 }
 

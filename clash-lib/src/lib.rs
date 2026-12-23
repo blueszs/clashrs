@@ -54,6 +54,9 @@ pub enum Error {
     Crypto(String),
     #[error("operation error: {0}")]
     Operation(String),
+    #[cfg(feature = "tun")]
+    #[error(transparent)]
+    Tun(oxi_tun::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

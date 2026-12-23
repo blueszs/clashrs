@@ -294,12 +294,10 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
     assert_eq!(Arc::strong_count(&rebind.change), 1);
     match exit {
         Exit::Stop => result?,
-        Exit::ReadError => assert!(
-            matches!(result, Err(Error::Operation(msg)) if msg.contains("tun -> netstack"))
-        ),
-        Exit::Udp => assert!(
-            matches!(result, Err(Error::Operation(msg)) if msg.contains("UDP handler"))
-        ),
+        Exit::ReadError => {
+            assert!(matches!(result, Err(Error::Stopped("tun -> netstack"))))
+        }
+        Exit::Udp => assert!(matches!(result, Err(Error::Stopped("UDP handler")))),
     }
     assert!(generations.recv().await.is_none());
     Ok(())

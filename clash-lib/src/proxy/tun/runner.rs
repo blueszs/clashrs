@@ -177,7 +177,10 @@ async fn controller_serves_during_tun_start_and_closes_on_failure()
     drop(guard);
     assert!(matches!(
         start.await?,
-        Err(Error::InvalidConfig(msg)) if msg == "invalid device id: invalid://test"
+        Err(Error::Tun(oxi_tun::Error::InvalidDeviceId {
+            id,
+            problem: oxi_tun::DeviceIdProblem::Scheme,
+        })) if id == "invalid://test"
     ));
     std::net::TcpListener::bind(addr)?;
     Ok(())

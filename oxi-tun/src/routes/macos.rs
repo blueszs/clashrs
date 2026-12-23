@@ -13,9 +13,9 @@ pub fn add_route(via: &NetworkInterface, dest: &IpNet) -> io::Result<()> {
     let route =
         Route::new(dest.network(), dest.prefix_len()).with_if_index(via.index);
     RouteManager::new()?.add(&route).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("adding route {dest} -interface {} failed: {e}", via.name),
+        crate::step_failed(
+            format!("adding route {dest} -interface {} failed", via.name),
+            e,
         )
     })
 }

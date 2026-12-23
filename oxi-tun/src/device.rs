@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use url::Url;
 
-use crate::{Error, TunOptions};
+use crate::{DeviceIdProblem, Error, TunOptions};
 
 /// Shared ownership of a Unix TUN supplied by file descriptor.
 #[cfg(unix)]
@@ -27,7 +27,7 @@ impl PartialEq for ExternalDevice {
 pub struct Opened<G, D = Arc<tun_rs::AsyncDevice>> {
     pub device: D,
     #[cfg(windows)]
-    pub index: std::io::Result<u32>,
+    pub index: Result<u32, Arc<std::io::Error>>,
     /// Created by this process, so closing it removes it.
     pub created: bool,
     /// Registered before any route leads into it.
@@ -47,7 +47,7 @@ impl<G> Opened<G> {
         Self {
             device,
             #[cfg(windows)]
-            index,
+            index: index.map_err(Arc::new),
             created,
             receiving,
         }
@@ -97,62 +97,58 @@ struct NamedDevice {
 
 impl DeviceSource {
     fn parse(device_id: &str) -> Result<Self, Error> {
-        let source = match Url::parse(device_id) {
-            // Not a URL: the whole string is the interface name.
-            Err(_) => Self::Named(NamedDevice {
-                name: device_id.to_owned(),
-                #[cfg(target_os = "windows")]
-                guid: None,
-            }),
-            Ok(url) => {
-                let host =
-                    url.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
-                        Error::InvalidConfig(format!(
-                            "invalid device id: {device_id}. missing fd or device \
-                             name"
-                        ))
-                    })?;
-                match url.scheme() {
-                    "fd" => {
-                        Self::Fd(host.parse().map_err(|e| {
-                            Error::InvalidConfig(format!("tun fd {e}"))
-                        })?)
-                    }
-                    "dev" => Self::Named(NamedDevice {
-                        name: host.to_owned(),
-                        #[cfg(target_os = "windows")]
-                        guid: parse_guid(&url)?,
-                    }),
-                    _ => {
-                        return Err(Error::InvalidConfig(format!(
-                            "invalid device id: {device_id}"
-                        )));
+        let source =
+            match Url::parse(device_id) {
+                // Not a URL: the whole string is the interface name.
+                Err(_) => Self::Named(NamedDevice {
+                    name: device_id.to_owned(),
+                    #[cfg(target_os = "windows")]
+                    guid: None,
+                }),
+                Ok(url) => {
+                    let host = url.host_str().filter(|h| !h.is_empty()).ok_or_else(
+                        || invalid(device_id, DeviceIdProblem::MissingDevice),
+                    )?;
+                    match url.scheme() {
+                        "fd" => Self::Fd(host.parse().map_err(|e| {
+                            invalid(device_id, DeviceIdProblem::Fd(e))
+                        })?),
+                        "dev" => Self::Named(NamedDevice {
+                            name: host.to_owned(),
+                            #[cfg(target_os = "windows")]
+                            guid: parse_guid(&url).map_err(|e| {
+                                invalid(device_id, DeviceIdProblem::Guid(e))
+                            })?,
+                        }),
+                        _ => {
+                            return Err(invalid(device_id, DeviceIdProblem::Scheme));
+                        }
                     }
                 }
-            }
-        };
+            };
 
         if let Self::Named(dev) = &source
             && cfg!(target_os = "macos")
             && !dev.name.starts_with("utun")
         {
-            return Err(Error::InvalidConfig(format!(
-                "invalid device id: {device_id}. tun name must be utunX"
-            )));
+            return Err(invalid(device_id, DeviceIdProblem::NotUtun));
         }
         Ok(source)
     }
 }
 
+fn invalid(device_id: &str, problem: DeviceIdProblem) -> Error {
+    Error::InvalidDeviceId {
+        id: device_id.to_owned(),
+        problem,
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn parse_guid(url: &Url) -> Result<Option<u128>, Error> {
+fn parse_guid(url: &Url) -> Result<Option<u128>, uuid::Error> {
     url.query_pairs()
         .find(|(k, _)| k == "guid")
-        .map(|(_, v)| {
-            uuid::Uuid::parse_str(&v)
-                .map(|g| g.as_u128())
-                .map_err(|e| Error::InvalidConfig(format!("invalid guid: {e}")))
-        })
+        .map(|(_, v)| uuid::Uuid::parse_str(&v).map(|g| g.as_u128()))
         .transpose()
 }
 
@@ -223,7 +219,7 @@ fn wait_until_name_removed(name: &str) -> bool {
     for _ in 0..ATTEMPTS {
         // A failed listing proves nothing: it can fail while the adapter is
         // being removed.
-        if desktop::interface_exists(name) == Ok(false) {
+        if matches!(desktop::interface_exists(name), Ok(false)) {
             return true;
         }
         std::thread::sleep(INTERVAL);
@@ -277,10 +273,9 @@ pub(super) fn wait_for_pending_removal(
 ) -> std::io::Result<()> {
     while let Some(pending) = pending_removal(name) {
         if !removed(&pending) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("cannot confirm removal of TUN device {pending}"),
-            ));
+            return Err(
+                crate::HostError::RemovalUnconfirmed(pending.to_string()).into()
+            );
         }
         clear_pending_removal(&pending);
     }
@@ -297,9 +292,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
 
 #[cfg(not(unix))]
 fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
-    Err(Error::InvalidConfig(format!(
-        "tun fd({fd}) is only supported on Unix-like systems"
-    )))
+    Err(Error::FdUnsupported(fd))
 }
 
 #[cfg(any(
@@ -313,9 +306,7 @@ fn open_named<G>(
     _cfg: &TunOptions,
     _dev: &NamedDevice,
 ) -> Result<Opened<G>, Error> {
-    Err(Error::InvalidConfig(
-        "only fd is supported on mobile platforms".to_string(),
-    ))
+    Err(Error::FdRequired)
 }
 
 #[cfg(not(any(
@@ -501,10 +492,10 @@ mod desktop {
         builder
     }
 
-    pub(super) fn interface_exists(name: &str) -> Result<bool, String> {
-        NetworkInterface::show()
-            .map(|ifs| ifs.iter().any(|i| i.name == name))
-            .map_err(|e| e.to_string())
+    pub(super) fn interface_exists(
+        name: &str,
+    ) -> Result<bool, network_interface::Error> {
+        NetworkInterface::show().map(|ifs| ifs.iter().any(|i| i.name == name))
     }
 
     /// A freshly created interface may not be listed by the OS right away;
@@ -525,15 +516,11 @@ mod desktop {
             }
         }
 
-        let mut msg = format!(
-            "tun device {} not visible after waiting {}ms",
-            name,
-            (INTERVAL * ATTEMPTS).as_millis()
-        );
-        if let Some(e) = last_err {
-            msg.push_str(&format!(" (last error: {e})"));
-        }
-        Err(Error::Operation(msg))
+        Err(Error::NotVisible {
+            name: name.to_owned(),
+            waited_ms: (INTERVAL * ATTEMPTS).as_millis(),
+            last_error: last_err,
+        })
     }
 
     /// FreeBSD materialises `/dev/<name>` only while the interface exists,

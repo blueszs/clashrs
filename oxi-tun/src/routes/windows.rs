@@ -74,10 +74,10 @@ fn get_guid(iface: &NetworkInterface) -> io::Result<GUID> {
                 "failed to get interface row with index: {} due to {}",
                 iface.index, e
             );
-            Err(io::Error::other(format!(
-                "interface {} not found",
-                iface.name
-            )))
+            Err(crate::step_failed(
+                format!("interface {} not found", iface.name),
+                e.into(),
+            ))
         }
     }
 }
@@ -108,10 +108,7 @@ pub(super) fn configure_dns(
             }
         }
         if v4.is_empty() && v6.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TUN subnet has no address available for DNS",
-            ));
+            return Err(crate::HostError::NoDnsAddress.into());
         }
     }
     let guid = get_guid(iface)?;

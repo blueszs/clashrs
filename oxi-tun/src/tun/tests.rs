@@ -1,5 +1,5 @@
 use super::*;
-use crate::{TcpAction, TcpStream, TunHandler, UdpSocket};
+use crate::{DeviceIdProblem, TcpAction, TcpStream, TunHandler, UdpSocket};
 use anyhow::Context;
 use std::{
     future::{Ready, pending},
@@ -204,7 +204,7 @@ impl Driver for Probe {
             let _ = events.send("forward");
             if let Some(exit) = exit {
                 exit.await.map_err(io::Error::other)?;
-                return Err(Error::Operation("forwarding failed".into()));
+                return Err(Error::Stopped("forwarding"));
             }
             cancel.cancelled().await;
             Ok(())
@@ -263,7 +263,8 @@ async fn assert_reopens(
     }
     assert!(matches!(
         timeout(LIMIT, restart).await?,
-        Err(Error::InvalidConfig(msg)) if msg == "invalid device id: invalid://test"
+        Err(Error::InvalidDeviceId { id, problem: DeviceIdProblem::Scheme })
+            if id == "invalid://test"
     ));
     assert!(runner.state.lock().await.is_none());
     Ok(())
@@ -389,8 +390,10 @@ async fn forwarding_error_cleans_up_without_another_call() -> anyhow::Result<()>
     let mut state = runner.state.lock().await;
     let owner = state.as_mut().context("missing task")?;
     assert!(owner.cancel.is_cancelled());
-    assert!(matches!(timeout(LIMIT, &mut owner.task).await??,
-        Err(Error::Operation(msg)) if msg == "forwarding failed"));
+    assert!(matches!(
+        timeout(LIMIT, &mut owner.task).await??,
+        Err(Error::Stopped("forwarding"))
+    ));
     Ok(())
 }
 

@@ -29,10 +29,7 @@ impl Drop for Policy {
 }
 
 fn policy_error(operation: &str, source: io::Error) -> io::Error {
-    io::Error::new(
-        source.kind(),
-        format!("tun.strict-route: {operation}: {source}"),
-    )
+    crate::step_failed(format!("tun.strict-route: {operation}"), source)
 }
 
 fn status(operation: &str, code: u32) -> io::Result<()> {
