@@ -1110,6 +1110,12 @@ impl Manager {
             }
             // fall through to memory_stats() if proc_pid_rusage failed
         }
+        #[cfg(windows)]
+        {
+            if let Some(private) = windows_private_usage() {
+                return private;
+            }
+        }
         memory_stats().map(|x| x.physical_mem).unwrap_or(0)
     }
 
@@ -1387,6 +1393,34 @@ impl Manager {
             }
         }
     }
+}
+
+/// Returns private committed memory (`PrivateUsage`) on Windows so `/memory`
+/// and `CLASH_RS_MEM_LIMIT_MB` exclude shared DLL and executable mappings.
+#[cfg(windows)]
+fn windows_private_usage() -> Option<usize> {
+    use windows::Win32::System::{
+        ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+            PROCESS_MEMORY_COUNTERS_EX,
+        },
+        Threading::GetCurrentProcess,
+    };
+
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    counters.cb = size;
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle, and
+    // `PROCESS_MEMORY_COUNTERS_EX` begins with `PROCESS_MEMORY_COUNTERS` as
+    // required by `GetProcessMemoryInfo` when `cb` is the extended size.
+    let res = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            size,
+        )
+    };
+    (res.is_ok() && counters.PrivateUsage > 0).then_some(counters.PrivateUsage)
 }
 
 /// Prompts the system allocator to return idle freed pages to the OS.
@@ -1792,5 +1826,17 @@ mod tests {
 
         assert!(mgr.closed_flows_snapshot().is_empty());
         assert!(mgr.mem_usage_cached.load(Ordering::Relaxed) > 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_private_usage_is_nonzero() -> anyhow::Result<()> {
+        let private = windows_private_usage()
+            .ok_or_else(|| anyhow::anyhow!("GetProcessMemoryInfo failed"))?;
+        assert!(private > 0);
+        let mgr = Manager::new();
+        assert!(mgr.memory_usage() > 0);
+        mgr.stop().await;
+        Ok(())
     }
 }
