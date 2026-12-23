@@ -1,4 +1,4 @@
-use super::{EnhancedResolver, Policy, ResponseCacheState};
+use super::{EnhancedResolver, Policy, ResolverCounters, ResponseCacheState};
 use crate::{
     app::{net::SharedOutboundInterface, profile::ThreadSafeCacheFile},
     common::{domain_name::normalize_domain, trie},
@@ -42,8 +42,10 @@ fn direct(servers: Vec<NameServer>) -> Vec<NameServer> {
 impl EnhancedResolver {
     /// Only asks `main`: no policies, cache or fake IPs.
     pub(super) fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
+        let mut stats = ResolverCounters::default();
+        stats.track(&main);
         Self {
-            stats: Default::default(),
+            stats,
             events: None,
             pending_lookups: Default::default(),
             ipv6: Default::default(),
@@ -194,6 +196,7 @@ impl EnhancedResolver {
             );
         }
 
+        let mut stats = ResolverCounters::default();
         let mut policy = Vec::new();
         for entry in &cfg.nameserver_policy {
             let clients = make_clients(
@@ -206,6 +209,7 @@ impl EnhancedResolver {
                 interface.clone(),
             )
             .await;
+            stats.track(&clients);
             match &entry.matcher {
                 PolicyMatcher::RuleSets(names) => {
                     policy.push(Policy::RuleSets(names.clone(), clients));
@@ -241,13 +245,20 @@ impl EnhancedResolver {
                 })
             });
 
-        Self {
-            stats: Default::default(),
-            events,
-            pending_lookups: Default::default(),
-            ipv6,
-            main: make_clients(
-                cfg.nameserver.clone(),
+        let main = make_clients(
+            cfg.nameserver.clone(),
+            Some(default_resolver.clone()),
+            outbounds.clone(),
+            edns_client_subnet.clone(),
+            cfg.fw_mark,
+            rule_dispatch.clone(),
+            interface.clone(),
+        )
+        .await;
+        stats.track(&main);
+        let fallback = if !cfg.fallback.is_empty() {
+            let fallback = make_clients(
+                cfg.fallback.clone(),
                 Some(default_resolver.clone()),
                 outbounds.clone(),
                 edns_client_subnet.clone(),
@@ -255,24 +266,21 @@ impl EnhancedResolver {
                 rule_dispatch.clone(),
                 interface.clone(),
             )
-            .await,
+            .await;
+            stats.track(&fallback);
+            Some(fallback)
+        } else {
+            None
+        };
+
+        Self {
+            stats,
+            events,
+            pending_lookups: Default::default(),
+            ipv6,
+            main,
             hosts,
-            fallback: if !cfg.fallback.is_empty() {
-                Some(
-                    make_clients(
-                        cfg.fallback.clone(),
-                        Some(default_resolver.clone()),
-                        outbounds.clone(),
-                        edns_client_subnet.clone(),
-                        cfg.fw_mark,
-                        rule_dispatch.clone(),
-                        interface.clone(),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            },
+            fallback,
             fallback_filter: cfg.fallback_filter,
             mmdb,
             lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),

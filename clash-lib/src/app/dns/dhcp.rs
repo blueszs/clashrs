@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::Mutex, task::yield_now};
 
-use super::config::NameServer;
+use super::{Upstream, config::NameServer};
 use crate::app::net::{
     OutboundInterface, SharedOutboundInterface, get_interface_by_name,
 };
@@ -67,6 +67,14 @@ impl Debug for DhcpClient {
 impl Client for DhcpClient {
     fn id(&self) -> String {
         format!("dhcp#{}", self.iface)
+    }
+
+    fn upstream(&self) -> Upstream {
+        Upstream {
+            id: self.id(),
+            interface: self.outbound_interface.as_ref().map(|x| x.name.clone()),
+            ..Default::default()
+        }
     }
 
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {

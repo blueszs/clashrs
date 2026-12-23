@@ -1,4 +1,6 @@
-use super::{ClashResolver, Client, EdnsClientSubnet, runtime::DnsRuntimeProvider};
+use super::{
+    ClashResolver, Client, EdnsClientSubnet, Upstream, runtime::DnsRuntimeProvider,
+};
 use crate::common::socket_mark::SocketMark;
 use std::{
     fmt::{Debug, Display, Formatter},
@@ -41,6 +43,7 @@ use crate::{
         net::{OutboundInterface, SharedOutboundInterface},
     },
     common::tls::{self, GLOBAL_ROOT_STORE},
+    config::proxy::PROXY_DIRECT,
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
     proxy::OutboundHandler,
 };
@@ -635,6 +638,12 @@ pub struct Opts {
     pub rule_dispatch: Option<Arc<RuleDispatch>>,
 }
 
+impl Opts {
+    fn doh_path(&self) -> &str {
+        self.path.as_deref().unwrap_or("/dns-query")
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
@@ -902,6 +911,18 @@ impl Client for DnsClient {
         format!("{}#{}:{}", self.opts.net, self.opts.host, self.opts.port)
     }
 
+    fn upstream(&self) -> Upstream {
+        let proxy = self.opts.proxy.name();
+        Upstream {
+            id: self.id(),
+            path: (self.opts.net == DNSNetMode::DoH)
+                .then(|| self.opts.doh_path().into()),
+            proxy: (proxy != PROXY_DIRECT).then(|| proxy.to_owned()),
+            interface: self.opts.iface.as_ref().map(|x| x.name.clone()),
+            respects_rules: self.opts.rule_dispatch.is_some(),
+        }
+    }
+
     async fn reset(&self) {
         let mut inner = self.inner.write().await;
         inner.generation += 1;
@@ -950,8 +971,7 @@ impl Client for DnsClient {
         let response = client
             .send(req.clone())
             .first_answer()
-            .await
-            .map_err(|err| Error::DNSError(err.to_string()))?
+            .await?
             .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
@@ -1009,11 +1029,10 @@ async fn build_doh_client(
             .dangerous()
             .set_certificate_verifier(Arc::new(tls::NoHostnameTlsVerifier::new()));
     }
-    let path = opts.path.as_deref().unwrap_or("/dns-query");
     let stream = HttpsClientStream::builder(Arc::new(tls_config), runtime)
-        .build(addr, opts.host.to_string().into(), path.into())
+        .build(addr, opts.host.to_string().into(), opts.doh_path().into())
         .await
-        .map_err(|x| Error::DNSError(x.to_string()))?;
+        .map_err(Error::DNSTransport)?;
 
     let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
     Ok((x, tokio::spawn(y)))
@@ -1049,9 +1068,7 @@ async fn dns_stream_builder(
                 runtime,
             );
 
-            let stream = stream_future
-                .await
-                .map_err(|x| Error::DNSError(x.to_string()))?;
+            let stream = stream_future.await.map_err(Error::DNSTransport)?;
             Ok(multiplexed_client(stream, sender))
         }
         DNSNetMode::DoT => {
@@ -1064,9 +1081,7 @@ async fn dns_stream_builder(
             let (stream_future, sender) =
                 tls_client_connect(addr, server_name, Arc::new(tls_config), runtime);
 
-            let stream = stream_future
-                .await
-                .map_err(|x| Error::DNSError(x.to_string()))?;
+            let stream = stream_future.await.map_err(Error::DNSTransport)?;
             Ok(multiplexed_client(stream, sender))
         }
         DNSNetMode::DoH => {
