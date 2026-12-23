@@ -6,7 +6,7 @@ use erased_serde::Serialize as ErasedSerialize;
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-/// Bounds connect + auth; must stay below SSH_KEEPALIVE_INTERVAL.
+/// Bounds connect + auth.
 const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keepalive replies keep the session alive, so a server that never confirms
 /// the channel would otherwise hang setup.
@@ -116,13 +116,7 @@ fn cipher_preference() -> &'static [russh::cipher::Name] {
         AES_128_CTR, AES_128_GCM, AES_192_CTR, AES_256_CTR, AES_256_GCM,
         CHACHA20_POLY1305,
     };
-    // russh negotiates one cipher and uses it for both directions, so a
-    // server whose server-to-client list lacks the chosen cipher fails the
-    // handshake. AES-256-GCM comes before AES-128-GCM so that a server with
-    // only AES-256-GCM server-to-client still works, as with russh's
-    // defaults. A server with only ChaCha20-Poly1305 server-to-client would
-    // need it first; servers normally offer the same list both ways, and
-    // leading with AES is what makes hardware AES-GCM the usual choice.
+    // AES-256-GCM comes before AES-128-GCM, as in russh's defaults.
     const AES_FIRST: &[russh::cipher::Name] = &[
         AES_256_GCM,
         AES_128_GCM,
@@ -235,19 +229,15 @@ impl OutboundHandler for Handler {
             None => Preferred::DEFAULT.key,
         };
         // Keepalives keep idle tunnels open and detect a dead server in ~60s.
-        // russh spins if the keepalive timer fires before authentication, so
-        // the handshake is bounded by SSH_HANDSHAKE_TIMEOUT, which is shorter.
-        let config = client::Config {
-            inactivity_timeout: None,
-            keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
-            keepalive_max: 3,
-            preferred: Preferred {
-                kex,
-                key,
-                cipher: Cow::Borrowed(cipher_preference()),
-                ..Default::default()
-            },
-            ..<_>::default()
+        let mut config = client::Config::default();
+        config.inactivity_timeout = None;
+        config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+        config.keepalive_max = 3;
+        config.preferred = Preferred {
+            kex,
+            key,
+            cipher: Cow::Borrowed(cipher_preference()),
+            ..Default::default()
         };
 
         let config = Arc::new(config);
@@ -360,6 +350,52 @@ async fn auth0(
             tracing::error!("ssh auth failed: {:?}", e);
             Err(new_io_error("ssh auth failed"))
         }
+    }
+}
+
+#[cfg(test)]
+mod algorithm_tests {
+    use russh::keys::{EcdsaCurve, PrivateKey};
+
+    use super::*;
+
+    /// russh compiles algorithms per crate feature but still advertises any
+    /// name we list, so a missing feature only shows up in the handshake.
+    #[test]
+    fn preferred_algorithms_are_compiled_in() {
+        for name in KEX_ALGORITHMS
+            .iter()
+            .filter(|name| ![NONE, EXTENSION_SUPPORT_AS_CLIENT].contains(name))
+        {
+            assert!(ALL_KEX_ALGORITHMS.contains(&name), "{name:?}");
+        }
+        for name in cipher_preference() {
+            assert!(russh::cipher::ALL_CIPHERS.contains(&name), "{name:?}");
+        }
+        assert!(russh::mac::ALL_MAC_ALGORITHMS.contains(&&russh::mac::HMAC_SHA1));
+        assert!(Preferred::DEFAULT.key.contains(&Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256
+        }));
+        assert!(
+            Preferred::DEFAULT
+                .key
+                .contains(&Algorithm::Rsa { hash: None })
+        );
+    }
+
+    #[test]
+    fn encrypted_private_keys_are_supported() -> anyhow::Result<()> {
+        use rand_chacha::rand_core::SeedableRng;
+
+        let mut rng = rand_chacha::ChaCha12Rng::from_seed([7; 32]);
+        let key = PrivateKey::random(&mut rng, Algorithm::Ed25519)?;
+        let encrypted = key
+            .encrypt(&mut rng, "passphrase")?
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)?;
+        let decoded =
+            russh::keys::decode_secret_key(&encrypted, Some("passphrase"))?;
+        assert_eq!(decoded.public_key(), key.public_key());
+        Ok(())
     }
 }
 

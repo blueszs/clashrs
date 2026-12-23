@@ -332,10 +332,8 @@ mod tests {
         let mut rng = rand_chacha::ChaCha12Rng::from_seed([7; 32]);
         let private_key =
             PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519)?;
-        let config = server::Config {
-            keys: vec![private_key.clone()],
-            ..Default::default()
-        };
+        let mut config = server::Config::default();
+        config.keys = vec![private_key.clone()];
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             server::run_stream(Arc::new(config), server_io, Server)
