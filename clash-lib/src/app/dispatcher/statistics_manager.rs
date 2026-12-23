@@ -17,7 +17,9 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
-use super::proxy_quality::ProxyQualityStats;
+use super::proxy_quality::{
+    LiveTraffic, ProxyQualityHistory, ProxyQualityReport, ProxyQualityStats,
+};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     session::{
@@ -514,6 +516,57 @@ impl Manager {
         &self.proxy_quality
     }
 
+    /// Proxy quality with the traffic of open connections added.
+    pub(crate) fn proxy_quality_report(&self) -> ProxyQualityReport {
+        // Held while reading the totals, so a closing connection is counted
+        // once: either open here or already folded in by `untrack`.
+        let connections = self.lock_connections();
+        self.proxy_quality
+            .report(|run| Self::open_traffic(&connections, run, None))
+    }
+
+    pub(crate) fn proxy_quality_history(
+        &self,
+        proxy_id: uuid::Uuid,
+    ) -> Option<ProxyQualityHistory> {
+        let connections = self.lock_connections();
+        self.proxy_quality.history(proxy_id, |run| {
+            Self::open_traffic(&connections, run, Some(proxy_id))
+        })
+    }
+
+    fn lock_connections(&self) -> std::sync::MutexGuard<'_, ConnectionMap> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Traffic of open connections in `run`, for `only` if given.
+    fn open_traffic(
+        connections: &ConnectionMap,
+        run: u64,
+        only: Option<uuid::Uuid>,
+    ) -> LiveTraffic {
+        let mut live = LiveTraffic::new();
+        for (info, _) in connections.values() {
+            if info.session_holder.quality_run != run {
+                continue;
+            }
+            let upload = info.upload_total.load(Ordering::Acquire);
+            let download = info.download_total.load(Ordering::Acquire);
+            for proxy in &info.quality_proxies {
+                if only.is_some_and(|id| id != proxy.id) {
+                    continue;
+                }
+                let entry = live.entry(proxy.id).or_default();
+                entry.upload += upload;
+                entry.download += download;
+                entry.connections += 1;
+            }
+        }
+        live
+    }
+
     fn publish_event(
         &self,
         event_type: &'static str,
@@ -713,14 +766,17 @@ impl Manager {
             .closed_flows
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let removed = self
-            .connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        let Some((info, _)) = removed else {
+        let mut connections = self.lock_connections();
+        let Some((info, _)) = connections.remove(&id) else {
             return;
         };
+        self.proxy_quality.record_closed(
+            info.session_holder.quality_run,
+            &info.quality_proxies,
+            info.upload_total.load(Ordering::Acquire),
+            info.download_total.load(Ordering::Acquire),
+        );
+        drop(connections);
 
         let upload = info.user_upload.swap(0, Ordering::AcqRel);
         let download = info.user_download.swap(0, Ordering::AcqRel);
@@ -1381,16 +1437,59 @@ mod tests {
             .push(proxy.clone());
         mgr.proxy_quality().start_run("new");
         mgr.record_failed_connection(&sess, "connection refused");
-        assert!(mgr.proxy_quality().history(proxy.id).is_none());
+        assert!(mgr.proxy_quality_history(proxy.id).is_none());
 
         sess.quality_run = mgr.proxy_quality().run();
         mgr.record_failed_connection(&sess, "connection refused");
         assert_eq!(
-            mgr.proxy_quality()
-                .history(proxy.id)
+            mgr.proxy_quality_history(proxy.id)
                 .map(|h| h.proxy.failures),
             Some(1)
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_traffic_counts_open_and_closed_connections_once() {
+        let mgr = Manager::new();
+        mgr.proxy_quality().start_run("run");
+        let proxy =
+            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        let open = |upload, download| {
+            let info = Arc::new(TrackerInfo {
+                uuid: uuid::Uuid::new_v4(),
+                session_holder: Session {
+                    quality_run: mgr.proxy_quality().run(),
+                    ..Default::default()
+                },
+                quality_proxies: vec![proxy.clone()],
+                ..Default::default()
+            });
+            info.upload_total.store(upload, Ordering::Release);
+            info.download_total.store(download, Ordering::Release);
+            let (close, _closed) = tokio::sync::oneshot::channel();
+            mgr.track(info.clone(), close);
+            info.uuid
+        };
+        let traffic = || {
+            mgr.proxy_quality_history(proxy.id).map(|h| {
+                (
+                    h.proxy.upload_total,
+                    h.proxy.download_total,
+                    h.proxy.active_connections,
+                )
+            })
+        };
+
+        let first = open(10, 100);
+        open(1, 2);
+        assert_eq!(traffic(), Some((11, 102, 2)));
+        mgr.untrack(first);
+        assert_eq!(traffic(), Some((11, 102, 1)));
+
+        // The open connection from the earlier run is left out.
+        mgr.proxy_quality().start_run("next");
+        open(5, 5);
+        assert_eq!(traffic(), Some((5, 5, 1)));
     }
 
     #[test]

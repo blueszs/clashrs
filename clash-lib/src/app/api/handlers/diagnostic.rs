@@ -21,14 +21,14 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 async fn proxy_quality(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.statistics_manager().proxy_quality().report())
+    Json(state.statistics_manager().proxy_quality_report())
 }
 
 async fn proxy_quality_history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> impl IntoResponse {
-    match state.statistics_manager().proxy_quality().history(id) {
+    match state.statistics_manager().proxy_quality_history(id) {
         Some(history) => Json(history).into_response(),
         None => axum::http::StatusCode::NOT_FOUND.into_response(),
     }

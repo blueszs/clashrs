@@ -171,6 +171,10 @@ export interface ProxyQuality {
   firstResponseMsAverage?: number;
   lastSuccessAt?: string;
   lastFailureAt?: string;
+  // Missing from older cores.
+  uploadTotal?: number;
+  downloadTotal?: number;
+  activeConnections?: number;
 }
 
 export interface ProxyQualityReport {

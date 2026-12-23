@@ -5,15 +5,9 @@ import { useFlows } from '../hooks/useFlows';
 import type { FlowRecord } from '../hooks/useFlows';
 import type { DefaultLink, DefaultNode, SankeyLinkDatum, SankeyNodeDatum } from '@nivo/sankey';
 import { useI18n, type TranslateFn } from '../i18n';
+import { formatBytes } from '../lib/utils';
 
 // ─── Formatting ────────────────────────────────────────────────────────────────
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)}MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)}GB`;
-}
 
 function formatRelative(iso: string, t: TranslateFn): string {
   const diffMs = Date.now() - new Date(iso).getTime();
