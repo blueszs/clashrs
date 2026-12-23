@@ -6,8 +6,7 @@ use crate::{
         ClashResolver, EdnsClientSubnet, RuleDispatch, ThreadSafeDNSClient,
         dns_client::{DNSNetMode, DnsClient, Opts},
     },
-    proxy,
-    proxy::utils::{OutboundHandlerRegistry, SharedOutboundHandler},
+    proxy::utils::OutboundHandlerRegistry,
 };
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::sync::Arc;
@@ -28,10 +27,6 @@ pub async fn make_clients(
 
     for s in servers {
         debug!("building nameserver: {}", s);
-
-        let proxy_name = s.proxy.clone().unwrap_or(PROXY_DIRECT.to_string());
-        let proxy: Arc<dyn proxy::OutboundHandler> =
-            Arc::new(SharedOutboundHandler::new(proxy_name, outbounds.clone()));
 
         // An explicit `#proxy=...` always wins — rule-engine routing is only
         // applied to nameservers that opted into the default DIRECT path.
@@ -54,7 +49,8 @@ pub async fn make_clients(
                 .clone()
                 .inspect(|x| debug!("DNS client interface: {:?}", x)),
             default_iface: default_iface.clone(),
-            proxy,
+            proxy: s.proxy.clone().unwrap_or(PROXY_DIRECT.to_string()),
+            outbounds: outbounds.clone(),
             ecs: edns_client_subnet.clone(),
             fw_mark,
             rule_dispatch: rd,

@@ -11,7 +11,7 @@ use crate::{
         direct::datagram::DirectUdpIo,
         utils::{new_tcp_stream_happy_eyeballs, new_udp_socket},
     },
-    session::{ConnectStageName, ProxyName, Session},
+    session::{ConnectStageName, ProxyName, Session, Type},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
@@ -125,8 +125,12 @@ impl OutboundHandler for Handler {
         // client (keyed by src_addr only in the dispatcher). Use a dual-stack
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
-        let udp =
-            new_udp_socket(None, sess.iface.as_ref(), sess.so_mark, None).await?;
+        // Our own dials, like DNS, have one destination. A loopback one is
+        // unreachable through a physical interface.
+        let to_loopback = sess.typ == Type::Ignore
+            && sess.destination.ip().is_some_and(|ip| ip.is_loopback());
+        let iface = sess.iface.as_ref().filter(|_| !to_loopback);
+        let udp = new_udp_socket(None, iface, sess.so_mark, None).await?;
         Ok(Connected::new(
             Box::new(PacketDatagram::new(DirectUdpIo::with_diagnostics(
                 udp,

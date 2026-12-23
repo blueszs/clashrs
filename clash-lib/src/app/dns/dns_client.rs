@@ -45,7 +45,7 @@ use crate::{
     common::tls::{self, GLOBAL_ROOT_STORE},
     config::proxy::PROXY_DIRECT,
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
-    proxy::OutboundHandler,
+    proxy::utils::OutboundHandlerRegistry,
 };
 use anyhow::anyhow;
 
@@ -73,13 +73,11 @@ impl Display for DNSNetMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy;
     use hickory_proto::{
         op,
         rr::{Name, rdata::opt::EdnsOption},
     };
     fn client_with_ecs(ecs: Option<EdnsClientSubnet>) -> DnsClient {
-        let proxy = Arc::new(proxy::direct::Handler::new("test-proxy"));
         DnsClient::with_opts(Opts {
             father: None,
             host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
@@ -88,7 +86,8 @@ mod tests {
             path: None,
             iface: None,
             default_iface: None,
-            proxy,
+            proxy: PROXY_DIRECT.to_owned(),
+            outbounds: Default::default(),
             ecs,
             fw_mark: None,
             rule_dispatch: None,
@@ -329,7 +328,8 @@ mod tests {
                 port: listener.local_addr().unwrap().port(),
                 net: DNSNetMode::Tcp,
                 path: None,
-                proxy: Arc::new(proxy::direct::Handler::new("test-proxy")),
+                proxy: PROXY_DIRECT.to_owned(),
+                outbounds: Default::default(),
                 father: None,
                 iface: None,
                 default_iface: None,
@@ -566,7 +566,8 @@ mod tests {
                 path: configured,
                 iface: None,
                 default_iface: None,
-                proxy: Arc::new(proxy::direct::Handler::new("test-proxy")),
+                proxy: PROXY_DIRECT.to_owned(),
+                outbounds: Default::default(),
                 ecs: None,
                 fw_mark: None,
                 rule_dispatch: None,
@@ -627,7 +628,10 @@ pub struct Opts {
     pub iface: Option<OutboundInterface>,
     /// Interface to follow when `iface` is unset; read on every reconnect.
     pub default_iface: Option<SharedOutboundInterface>,
-    pub proxy: Arc<dyn OutboundHandler>,
+    /// Looked up in `outbounds` on every dial: DNS clients are built before
+    /// the proxy groups they may go through.
+    pub proxy: String,
+    pub outbounds: OutboundHandlerRegistry,
     pub ecs: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     /// When set, upstream dials consult the rule engine (see
@@ -900,7 +904,7 @@ impl Debug for DnsClient {
             .field("port", &self.opts.port)
             .field("net", &self.opts.net)
             .field("iface", &self.opts.iface)
-            .field("proxy", &self.opts.proxy.name())
+            .field("proxy", &self.opts.proxy)
             .finish()
     }
 }
@@ -912,7 +916,7 @@ impl Client for DnsClient {
     }
 
     fn upstream(&self) -> Upstream {
-        let proxy = self.opts.proxy.name();
+        let proxy = &self.opts.proxy;
         Upstream {
             id: self.id(),
             path: (self.opts.net == DNSNetMode::DoH)
@@ -1046,6 +1050,7 @@ async fn dns_stream_builder(
 ) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), Error> {
     let runtime = DnsRuntimeProvider::new(
         opts.proxy.clone(),
+        opts.outbounds.clone(),
         Arc::new(dns::SystemResolver::new(false)?),
         iface,
         opts.fw_mark,

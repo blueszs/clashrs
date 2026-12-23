@@ -21,7 +21,7 @@ use crate::{
         },
         profile::ThreadSafeCacheFile,
     },
-    proxy,
+    config::proxy::PROXY_DIRECT,
 };
 
 fn query(host: &str, ty: rr::RecordType) -> op::Message {
@@ -494,7 +494,8 @@ async fn test_udp_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -516,7 +517,8 @@ async fn test_tcp_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -538,7 +540,8 @@ async fn test_dot_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -562,7 +565,8 @@ async fn test_doh_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -584,7 +588,8 @@ async fn test_dhcp_client() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -627,9 +632,6 @@ async fn test_client(c: ThreadSafeDNSClient) {
     assert!(!ips.is_empty());
     assert!(!ips[0].is_unspecified());
     assert!(ips[0].is_ipv6());
-}
-fn get_default_outbound() -> Arc<dyn crate::proxy::OutboundHandler> {
-    Arc::new(proxy::direct::Handler::new("default_direct"))
 }
 
 #[tokio::test]
@@ -2255,7 +2257,6 @@ async fn diagnostics_dns_counts_shared_policy_nameservers_per_resolver()
 async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
     for net in [DNSNetMode::Tcp, DNSNetMode::DoT, DNSNetMode::DoH] {
         let mut proxy = crate::proxy::mocks::MockDummyOutboundHandler::new();
-        proxy.expect_identity().return_const("mock".into());
         proxy
             .expect_connect_stream()
             .returning(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
@@ -2267,7 +2268,13 @@ async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
             path: None,
             iface: None,
             default_iface: None,
-            proxy: Arc::new(proxy),
+            proxy: "mock".to_owned(),
+            outbounds: Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::from([(
+                    "mock".to_owned(),
+                    Arc::new(proxy) as _,
+                )]),
+            )),
             ecs: None,
             fw_mark: None,
             rule_dispatch: None,

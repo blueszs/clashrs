@@ -12,16 +12,16 @@ pub use acceptor::{AllowLan, SourceFilter, TcpAcceptor};
 mod dial_cache;
 pub use dial_cache::DialCache;
 
+mod outbound_registry;
 mod platform;
 pub(crate) use platform::must_bind_socket_on_interface;
 
 pub mod provider_helper;
 mod proxy_connector;
-mod shared_handler;
 mod socket_helpers;
 
-pub use proxy_connector::*;
-pub use shared_handler::{
-    OutboundHandlerRegistry, SharedOutboundHandler, direct_only_registry,
+pub use outbound_registry::{
+    OutboundHandlerRegistry, direct_only_registry, find_outbound,
 };
+pub use proxy_connector::*;
 pub use socket_helpers::*;
