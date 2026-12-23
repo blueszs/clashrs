@@ -74,24 +74,98 @@ pub fn routes(
         .with_state(state)
 }
 
+#[derive(Serialize)]
+struct ProvidersBody<'a, V, P> {
+    providers: HashMap<&'a str, ProviderBody<'a, V, P>>,
+}
+
+struct ProviderBody<'a, V, P> {
+    meta: &'a HashMap<String, V>,
+    proxies: Vec<&'a P>,
+}
+
+impl<V, P> Serialize for ProviderBody<'_, V, P>
+where
+    V: Serialize,
+    P: Serialize,
+{
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let len = self.meta.len() + usize::from(!self.meta.contains_key("proxies"));
+        let mut map = serializer.serialize_map(Some(len))?;
+        for (k, v) in self.meta {
+            if k != "proxies" {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.serialize_entry("proxies", &self.proxies)?;
+        map.end()
+    }
+}
+
+struct UniqueHandlers {
+    handlers: Vec<AnyOutboundHandler>,
+    by_ptr: HashMap<usize, usize>,
+}
+
+impl UniqueHandlers {
+    fn new() -> Self {
+        Self {
+            handlers: Vec::new(),
+            by_ptr: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, proxy: AnyOutboundHandler) -> usize {
+        let key = Arc::as_ptr(&proxy) as *const () as usize;
+        *self.by_ptr.entry(key).or_insert_with(|| {
+            let next = self.handlers.len();
+            self.handlers.push(proxy);
+            next
+        })
+    }
+}
+
 async fn get_providers(State(state): State<ProviderState>) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
-    let mut res = HashMap::new();
-
-    let mut providers = HashMap::new();
+    let mut provider_rows = Vec::new();
+    let mut unique = UniqueHandlers::new();
 
     for (name, p) in outbound_manager.get_proxy_providers() {
         let proxies = p.proxies().await;
-        let proxies = futures::future::join_all(
-            proxies.iter().map(|x| outbound_manager.get_proxy(x)),
-        );
-        let mut m = p.as_map().await;
-        m.insert("proxies".to_owned(), Box::new(proxies.await));
-        providers.insert(name, m);
+        let indices: Vec<usize> = proxies
+            .into_iter()
+            .map(|proxy| unique.intern(proxy))
+            .collect();
+        let meta = p.as_map().await;
+        provider_rows.push((name, meta, indices));
     }
 
-    res.insert("providers".to_owned(), providers);
-    axum::response::Json(res)
+    // Resolve each shared outbound handler once instead of once per provider.
+    // `unique.handlers` stays alive across interning and lookups so pointer
+    // keys cannot be reused.
+    let unique_proxies = futures::future::join_all(
+        unique
+            .handlers
+            .iter()
+            .map(|x| outbound_manager.get_proxy(x)),
+    )
+    .await;
+    drop(unique);
+
+    let providers = provider_rows
+        .iter()
+        .map(|(name, meta, indices)| {
+            let proxies = indices.iter().map(|&idx| &unique_proxies[idx]).collect();
+            (name.as_str(), ProviderBody { meta, proxies })
+        })
+        .collect();
+
+    axum::response::Json(ProvidersBody { providers }).into_response()
 }
 
 #[derive(Deserialize)]
@@ -355,4 +429,122 @@ async fn match_rule_provider(
         rule,
     })
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::direct;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn unique_handlers_deduplicates_by_pointer_not_name() {
+        let shared: AnyOutboundHandler = Arc::new(direct::Handler::new("same"));
+        let distinct_same_name: AnyOutboundHandler =
+            Arc::new(direct::Handler::new("same"));
+
+        let mut unique = UniqueHandlers::new();
+        let first = unique.intern(shared.clone());
+        let second = unique.intern(shared);
+        let third = unique.intern(distinct_same_name);
+
+        assert_eq!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(unique.handlers.len(), 2);
+    }
+
+    #[test]
+    fn provider_body_replaces_existing_proxies_key_without_duplication()
+    -> anyhow::Result<()> {
+        let mut meta = HashMap::new();
+        meta.insert("name".to_owned(), "GroupA");
+        meta.insert("proxies".to_owned(), "stale");
+        let proxy = json!({"name": "DIRECT"});
+
+        let raw = serde_json::to_string(&ProviderBody {
+            meta: &meta,
+            proxies: vec![&proxy],
+        })?;
+        assert_eq!(raw.matches("\"proxies\":").count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(parsed["name"], "GroupA");
+        assert_eq!(parsed["proxies"], json!([{"name": "DIRECT"}]));
+
+        let empty = serde_json::to_value(ProviderBody::<&str, serde_json::Value> {
+            meta: &HashMap::new(),
+            proxies: Vec::new(),
+        })?;
+        assert_eq!(empty, json!({"proxies": []}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_providers_serializes_shared_proxies_across_groups()
+    -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let cfg = crate::Config::Str(
+            r#"
+proxies:
+  - name: SharedSocks
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: GroupA
+    type: select
+    proxies:
+      - SharedSocks
+      - DIRECT
+  - name: GroupB
+    type: select
+    proxies:
+      - SharedSocks
+      - DIRECT
+"#
+            .into(),
+        )
+        .try_parse()?;
+
+        let components = Arc::new(
+            crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+                .await?,
+        );
+        let state = ProviderState {
+            components: Arc::new(RwLock::new(components)),
+        };
+
+        let response = get_providers(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(axum::http::header::CONTENT_TYPE),
+            Some(&axum::http::HeaderValue::from_static("application/json"))
+        );
+        let body = response.into_body().collect().await?.to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body)?;
+
+        let providers = parsed["providers"]
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("missing providers object"))?;
+        let group_a = providers
+            .get("GroupA")
+            .ok_or_else(|| anyhow::anyhow!("missing GroupA provider"))?;
+        let group_b = providers
+            .get("GroupB")
+            .ok_or_else(|| anyhow::anyhow!("missing GroupB provider"))?;
+
+        assert_eq!(group_a["name"], "GroupA");
+        assert_eq!(group_a["type"], "Proxy");
+        assert_eq!(group_a["vehicleType"], "Compatible");
+        assert_eq!(group_a["proxies"], group_b["proxies"]);
+
+        let entries = group_a["proxies"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing proxies array"))?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "SharedSocks");
+        assert_eq!(entries[0]["type"], "Socks5");
+        assert_eq!(entries[1]["name"], "DIRECT");
+        Ok(())
+    }
 }
