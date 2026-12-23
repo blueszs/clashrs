@@ -2330,6 +2330,10 @@ async fn test_websocket_streams() -> anyhow::Result<()> {
     feature = "plugin"
 ))]
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    qemu_emulated,
+    ignore = "loading the plugin takes 30s or more under emulation"
+)]
 async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
     let cwd = tempfile::tempdir()?;
     // Windows keeps the drive of the working directory.
