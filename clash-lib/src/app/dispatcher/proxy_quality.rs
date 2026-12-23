@@ -1,12 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 
 use chrono::{DateTime, Utc};
+use portable_atomic::AtomicU64;
 use serde::Serialize;
 
 use crate::{proxy::OutboundType, session::ProxyRef};

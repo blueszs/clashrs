@@ -1,0 +1,5 @@
+# Missing on 32-bit MIPS, which only builds after a merge to master.
+disallowed-types = [
+    { path = "std::sync::atomic::AtomicU64", replacement = "portable_atomic::AtomicU64" },
+    { path = "std::sync::atomic::AtomicI64", replacement = "portable_atomic::AtomicI64" },
+]

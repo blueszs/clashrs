@@ -17,12 +17,13 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use hickory_proto::{op, rr};
+use portable_atomic::AtomicU64;
 use rand::seq::IteratorRandom;
 use std::{
     net,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
