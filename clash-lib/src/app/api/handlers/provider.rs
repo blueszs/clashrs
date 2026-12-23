@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::{
-    Extension, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::{Request, StatusCode},
     middleware::{self, Next},
@@ -14,8 +14,6 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-
 use std::sync::RwLock;
 
 use crate::{
@@ -23,10 +21,12 @@ use crate::{
     app::{
         api::{
             AppState,
-            handlers::{proxy::test_delay, utils::DelayRequest},
+            handlers::{ApiError, Message, proxy::test_delay, utils::DelayRequest},
         },
         outbound::manager::ThreadSafeOutboundManager,
-        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
+        remote_content_manager::providers::{
+            proxy_provider::ArcProxyProvider, rule_provider::ThreadSafeRuleProvider,
+        },
         router::ArcRouter,
     },
     proxy::AnyOutboundHandler,
@@ -177,19 +177,18 @@ async fn find_proxy_provider_by_name(
     Path(ProviderNamePath { provider_name }): Path<ProviderNamePath>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
-    let outbound_manager = state.outbound_manager();
-    match outbound_manager.get_proxy_provider(&provider_name) {
-        Some(provider) => {
-            req.extensions_mut().insert(provider);
-            next.run(req).await
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            format!("proxy provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let provider = state
+        .outbound_manager()
+        .get_proxy_provider(&provider_name)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("proxy provider {provider_name} not found"),
+            )
+        })?;
+    req.extensions_mut().insert(provider);
+    Ok(next.run(req).await)
 }
 
 async fn get_provider(
@@ -200,14 +199,9 @@ async fn get_provider(
 
 async fn update_provider(
     Extension(provider): Extension<ArcProxyProvider>,
-) -> impl IntoResponse {
-    match provider.update().await {
-        Ok(_) => (
-            StatusCode::ACCEPTED,
-            axum::response::Json(json!({"message": "provider update started"})),
-        )
-            .into_response(),
-        Err(err) => (
+) -> Result<(StatusCode, Json<Message>), ApiError> {
+    provider.update().await.map_err(|err| {
+        ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
                 "update proxy provider {} failed with error {}",
@@ -215,8 +209,11 @@ async fn update_provider(
                 err
             ),
         )
-            .into_response(),
-    }
+    })?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Message::new("provider update started")),
+    ))
 }
 
 async fn provider_healthcheck(
@@ -226,7 +223,7 @@ async fn provider_healthcheck(
 
     (
         StatusCode::ACCEPTED,
-        axum::response::Json(json!({"message": "provider healthcheck started"})),
+        Json(Message::new("provider healthcheck started")),
     )
 }
 
@@ -239,24 +236,24 @@ async fn find_proxy_provider_proxy_by_name(
     Path(ProviderProxyPath { proxy_name }): Path<ProviderProxyPath>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     let proxies = provider.proxies().await;
-    let proxy = proxies.iter().find(|x| x.name() == proxy_name);
-
-    if let Some(proxy) = proxy {
-        req.extensions_mut().insert(proxy.clone());
-        next.run(req).await
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            format!(
-                "proxy {} not found in provider {}",
-                proxy_name,
-                provider.name()
-            ),
-        )
-            .into_response()
-    }
+    let proxy =
+        proxies
+            .iter()
+            .find(|x| x.name() == proxy_name)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "proxy {} not found in provider {}",
+                        proxy_name,
+                        provider.name()
+                    ),
+                )
+            })?;
+    req.extensions_mut().insert(proxy.clone());
+    Ok(next.run(req).await)
 }
 
 async fn get_proxy(
@@ -286,6 +283,22 @@ impl RuleProviderState {
     fn router(&self) -> ArcRouter {
         self.components.read().unwrap().router.clone()
     }
+}
+
+fn find_rule_provider(
+    router: &ArcRouter,
+    name: &str,
+) -> Result<ThreadSafeRuleProvider, ApiError> {
+    router
+        .get_rule_providers()
+        .get(name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("rule provider {name} not found"),
+            )
+        })
 }
 
 pub fn rule_routes(
@@ -323,61 +336,41 @@ struct RuleProviderNamePath {
 async fn get_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
-) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
-        Some(p) => axum::response::Json(p.as_map().await).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        find_rule_provider(&state.router(), &provider_name)?
+            .as_map()
+            .await,
+    ))
 }
 
 async fn update_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
-) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
-        Some(p) => match p.update().await {
-            Ok(_) => (
-                StatusCode::ACCEPTED,
-                axum::response::Json(
-                    json!({"message": "rule provider update started"}),
-                ),
-            )
-                .into_response(),
-            Err(err) => (
+) -> Result<(StatusCode, Json<Message>), ApiError> {
+    find_rule_provider(&state.router(), &provider_name)?
+        .update()
+        .await
+        .map_err(|err| {
+            ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("update rule provider {provider_name} failed: {err}"),
             )
-                .into_response(),
-        },
-        None => (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+        })?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Message::new("rule provider update started")),
+    ))
 }
 
 async fn get_rule_provider_rules(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
-) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
-        Some(p) => {
-            let rules = p.list_rules(500).await;
-            let mut res = HashMap::new();
-            res.insert("rules", rules);
-            axum::response::Json(res).into_response()
-        }
-        None => (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    let rules = find_rule_provider(&state.router(), &provider_name)?
+        .list_rules(500)
+        .await;
+    Ok(Json(HashMap::from([("rules", rules)])))
 }
 
 #[derive(Deserialize)]
@@ -397,22 +390,12 @@ async fn match_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
     Query(q): Query<MatchQuery>,
-) -> impl IntoResponse {
+) -> Result<Json<MatchResponse>, ApiError> {
+    // One router for both steps, as a reload may replace it in between.
     let router = state.router();
-    let Some(p) = router.get_rule_providers().get(&provider_name) else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response();
-    };
-
-    let destination = match SocksAddr::from_str(&q.target) {
-        Ok(addr) => addr,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "invalid target").into_response();
-        }
-    };
+    let p = find_rule_provider(&router, &provider_name)?;
+    let destination = SocksAddr::from_str(&q.target)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid target"))?;
 
     let mut sess = Session {
         network: Network::Tcp,
@@ -424,11 +407,10 @@ async fn match_rule_provider(
     router.populate_geo(&mut sess);
 
     let rule = p.find_rule(&sess);
-    axum::response::Json(MatchResponse {
+    Ok(Json(MatchResponse {
         matched: rule.is_some(),
         rule,
-    })
-    .into_response()
+    }))
 }
 
 #[cfg(test)]
@@ -436,6 +418,7 @@ mod tests {
     use super::*;
     use crate::proxy::direct;
     use http_body_util::BodyExt;
+    use serde_json::json;
 
     #[test]
     fn unique_handlers_deduplicates_by_pointer_not_name() {

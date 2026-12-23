@@ -9,15 +9,13 @@ use anyhow::{Context, ensure};
 use axum::{
     Json,
     extract::{Query, State},
-    response::IntoResponse,
 };
 use http::StatusCode;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::restart::refuse_process_change;
+use super::{ApiError, restart::refuse_process_change};
 use crate::app::{
     api::AppState,
     http_client::{HttpClient, download_to_temp},
@@ -34,6 +32,13 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct UpgradeQuery {
     channel: Option<String>,
     force: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct UpgradeResponse {
+    status: &'static str,
+    updated: bool,
+    version: String,
 }
 
 #[derive(Deserialize)]
@@ -55,10 +60,8 @@ struct Asset {
 pub async fn handle(
     State(state): State<Arc<AppState>>,
     Query(query): Query<UpgradeQuery>,
-) -> axum::response::Response {
-    if let Some(response) = refuse_process_change(&state) {
-        return response;
-    }
+) -> Result<Json<UpgradeResponse>, ApiError> {
+    refuse_process_change(&state)?;
     let control = state.process.clone();
     match query
         .channel
@@ -68,24 +71,29 @@ pub async fn handle(
     {
         None | Some("" | "auto" | "release") => {}
         Some(channel) => {
-            return (
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"message": format!("unsupported channel '{channel}'")})),
-            )
-                .into_response();
+                format!("unsupported channel '{channel}'"),
+            ));
         }
     }
     // Reinstalls the latest release even when it is not newer.
     let force = query.force.as_deref() == Some("true");
     let Some(guard) = control.try_lock_executable() else {
-        return conflict("an upgrade is already in progress");
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "an upgrade is already in progress",
+        ));
     };
     // The binary on disk may already be the new one.
     if control.restart_pending() {
-        return conflict("a restart is pending");
+        return Err(ApiError::new(StatusCode::CONFLICT, "a restart is pending"));
     }
     if control.upgrade_installed() {
-        return conflict("the upgrade is installed; restart to finish it");
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the upgrade is installed; restart to finish it",
+        ));
     }
     // This client follows the routing rules, so GitHub is reached through a
     // proxy when the config says so.
@@ -99,28 +107,25 @@ pub async fn handle(
     match task.await.unwrap_or_else(|e| Err(e.into())) {
         Ok(Some(version)) => {
             info!("upgraded to {version}, restarting");
-            Json(json!({"status": "ok", "updated": true, "version": version}))
-                .into_response()
+            Ok(Json(UpgradeResponse {
+                status: "ok",
+                updated: true,
+                version,
+            }))
         }
         // Mihomo reports this as an error, with this exact message.
-        Ok(None) => (
+        Ok(None) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"message": format!(
-                "update error: already using latest version {}",
+            concat!(
+                "update error: already using latest version ",
                 env!("CLASH_VERSION_OVERRIDE")
-            )})),
-        )
-            .into_response(),
-        Err(e) => (
+            ),
+        )),
+        Err(e) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"message": format!("{e:#}")})),
-        )
-            .into_response(),
+            format!("{e:#}"),
+        )),
     }
-}
-
-fn conflict(message: &str) -> axum::response::Response {
-    (StatusCode::CONFLICT, Json(json!({"message": message}))).into_response()
 }
 
 async fn upgrade(

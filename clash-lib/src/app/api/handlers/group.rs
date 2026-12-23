@@ -21,11 +21,14 @@ use crate::{
     app::{
         api::{
             AppState,
-            handlers::utils::{DelayRequest, TargetQuery, group_url_test},
+            handlers::{
+                ApiError,
+                utils::{DelayRequest, TargetQuery, group_url_test},
+            },
         },
         outbound::manager::ThreadSafeOutboundManager,
     },
-    proxy::AnyOutboundHandler,
+    proxy::{AnyOutboundHandler, group::smart::SmartDecision},
 };
 
 #[derive(Clone)]
@@ -74,21 +77,22 @@ async fn find_group_by_name(
     Path(name): Path<String>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     let outbound_manager = state.outbound_manager();
     match outbound_manager.get_outbound(&name).await {
         Some(proxy) if proxy.try_as_group_handler().is_some() => {
             req.extensions_mut().insert(outbound_manager);
             req.extensions_mut().insert(proxy);
-            next.run(req).await
+            Ok(next.run(req).await)
         }
-        Some(_) => (
+        Some(_) => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("proxy {name} is not a group"),
-        )
-            .into_response(),
-        None => (StatusCode::NOT_FOUND, format!("group {name} not found"))
-            .into_response(),
+        )),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("group {name} not found"),
+        )),
     }
 }
 
@@ -97,16 +101,14 @@ async fn get_group_delay(
     Extension(outbound_manager): Extension<ThreadSafeOutboundManager>,
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<HashMap<String, u128>>, ApiError> {
     let timeout = Duration::from_millis(q.timeout.into());
     let name = proxy.name().to_owned();
 
-    match group_url_test(&outbound_manager, proxy, &q.url, timeout).await {
-        Ok((actual, _)) => {
-            Json(HashMap::from([(name, actual.as_millis())])).into_response()
-        }
-        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-    }
+    let (actual, _) = group_url_test(&outbound_manager, proxy, &q.url, timeout)
+        .await
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+    Ok(Json(HashMap::from([(name, actual.as_millis())])))
 }
 
 /// Why a smart group picks the proxy it picks for a destination, when a rule
@@ -115,20 +117,15 @@ async fn get_group_delay(
 async fn get_smart_decision(
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(target): Query<TargetQuery>,
-) -> Response {
-    let sess = match target.session() {
-        Ok(sess) => sess,
-        Err(err) => return err.into_response(),
-    };
-    let Some(group) = proxy.try_as_group_handler() else {
-        return (StatusCode::NOT_FOUND, "not a group").into_response();
-    };
-    match group.smart_decision(&sess).await {
-        Some(decision) => Json(decision).into_response(),
-        None => (
+) -> Result<Json<SmartDecision>, ApiError> {
+    let sess = target.session()?;
+    let group = proxy
+        .try_as_group_handler()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not a group"))?;
+    group.smart_decision(&sess).await.map(Json).ok_or_else(|| {
+        ApiError::new(
             StatusCode::BAD_REQUEST,
             format!("group {} is not a smart group", proxy.name()),
         )
-            .into_response(),
-    }
+    })
 }

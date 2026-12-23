@@ -7,7 +7,6 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{debug, warn};
 
@@ -93,13 +92,19 @@ async fn connections(
     })
 }
 
+#[derive(Serialize)]
+struct Traffic {
+    up: u64,
+    down: u64,
+}
+
 async fn traffic(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     stream_json(ws, 1, move || {
         let (up, down) = state.statistics_manager().now();
-        std::future::ready(json!({ "up": up, "down": down }))
+        std::future::ready(Traffic { up, down })
     })
 }
 
@@ -311,6 +316,8 @@ fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::config::def::LogLevel;
     use futures::{StreamExt, TryStreamExt};

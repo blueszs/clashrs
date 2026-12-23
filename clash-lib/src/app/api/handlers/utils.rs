@@ -3,6 +3,7 @@ use std::{io, time::Duration};
 use http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 
+use super::ApiError;
 use crate::{
     app::outbound::manager::ThreadSafeOutboundManager,
     proxy::AnyOutboundHandler,
@@ -19,9 +20,9 @@ pub struct TargetQuery {
 }
 
 impl TargetQuery {
-    pub fn session(self) -> Result<Session, (StatusCode, String)> {
+    pub fn session(self) -> Result<Session, ApiError> {
         let destination = SocksAddr::try_from((self.host, self.port.unwrap_or(443)))
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         Ok(Session {
             network: self.network,
             destination,
@@ -151,7 +152,7 @@ mod tests {
         for (input, network, destination) in cases {
             let session = from_value::<TargetQuery>(input)?
                 .session()
-                .map_err(|(_, err)| anyhow::anyhow!(err))?;
+                .map_err(|err| anyhow::anyhow!(err.message))?;
             assert_eq!(session.network, network);
             assert_eq!(session.destination, destination);
         }
@@ -169,7 +170,7 @@ mod tests {
         };
         assert!(target(255).session().is_ok());
         assert_eq!(
-            target(256).session().err().map(|(status, _)| status),
+            target(256).session().err().map(|err| err.status),
             Some(StatusCode::BAD_REQUEST)
         );
         assert!(

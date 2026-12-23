@@ -6,14 +6,14 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
+use super::{ApiError, Message};
 use crate::{
     ConfigCommand, GlobalState, RuntimeComponents,
     app::{
@@ -66,7 +66,14 @@ pub fn geo_routes(global_state: Arc<GlobalState>) -> Router<Arc<AppState>> {
         .with_state(global_state)
 }
 
-async fn update_geo(State(global): State<Arc<GlobalState>>) -> impl IntoResponse {
+#[derive(Serialize)]
+struct UpdateGeoResponse {
+    updated: bool,
+}
+
+async fn update_geo(
+    State(global): State<Arc<GlobalState>>,
+) -> Result<Response, ApiError> {
     let (done, wait) = tokio::sync::oneshot::channel();
     let result = if global
         .reload_tx
@@ -80,14 +87,13 @@ async fn update_geo(State(global): State<Arc<GlobalState>>) -> impl IntoResponse
         Err(anyhow::anyhow!("could not signal GeoData update"))
     };
     match result {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => Ok(StatusCode::NO_CONTENT.into_response()),
         // Still a success for clients that only check the status code.
-        Ok(false) => Json(json!({"updated": false})).into_response(),
-        Err(e) => (
+        Ok(false) => Ok(Json(UpdateGeoResponse { updated: false }).into_response()),
+        Err(e) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"message": format!("{e:#}")})),
-        )
-            .into_response(),
+            format!("{e:#}"),
+        )),
     }
 }
 
@@ -176,7 +182,7 @@ async fn update_configs(
     _q: Query<UploadConfigQuery>,
     State(state): State<ConfigState>,
     Json(req): Json<UpdateConfigRequest>,
-) -> impl IntoResponse {
+) -> Result<StatusCode, ApiError> {
     let GlobalState {
         reload_tx,
         cwd,
@@ -191,32 +197,28 @@ async fn update_configs(
         // Non-empty explicit path: validate and reload from that file.
         (Some(p), None) if !p.is_empty() => {
             let path = if let Some(root) = SafePaths::current() {
-                match root.asset_path(Path::new(p)) {
-                    Ok(file) => file,
-                    Err(err) => {
-                        return (StatusCode::BAD_REQUEST, err.to_string())
-                            .into_response();
-                    }
-                }
+                root.asset_path(Path::new(p)).map_err(|err| {
+                    ApiError::new(StatusCode::BAD_REQUEST, err.to_string())
+                })?
             } else if Path::new(p).is_absolute() {
-                return (StatusCode::BAD_REQUEST, "config path must be relative")
-                    .into_response();
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "config path must be relative",
+                ));
             } else {
                 Path::new(cwd).join(p)
             };
             if !path.exists() {
-                return (
+                return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     format!("config file {} not found", path.display()),
-                )
-                    .into_response();
+                ));
             }
             if path.is_dir() {
-                return (
+                return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     format!("config path {} is a directory", path.display()),
-                )
-                    .into_response();
+                ));
             }
             crate::Config::File(path.to_string_lossy().into_owned())
         }
@@ -225,36 +227,24 @@ async fn update_configs(
         _ => match config_path {
             Some(p) => crate::Config::File(p.clone()),
             None => {
-                return (StatusCode::BAD_REQUEST, "no path or payload provided")
-                    .into_response();
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "no path or payload provided",
+                ));
             }
         },
     };
 
     let (done, wait) = tokio::sync::oneshot::channel();
-    match reload_tx
+    let failed = |message| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message);
+    reload_tx
         .send(ConfigCommand::Reload(Box::new(cfg), done))
         .await
-    {
-        Ok(_) => match wait.await {
-            Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-            Ok(Err(e)) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"message": e.to_string()})),
-            )
-                .into_response(),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "config reload did not complete",
-            )
-                .into_response(),
-        },
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not signal config reload",
-        )
-            .into_response(),
-    }
+        .map_err(|_| failed("could not signal config reload".to_owned()))?;
+    wait.await
+        .map_err(|_| failed("config reload did not complete".to_owned()))?
+        .map_err(|e| failed(e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
@@ -314,20 +304,19 @@ impl PatchConfigRequest {
 async fn patch_configs(
     State(state): State<ConfigState>,
     Json(payload): Json<PatchConfigRequest>,
-) -> impl IntoResponse {
+) -> Result<(StatusCode, Json<Message>), ApiError> {
     let components = state.components.read().unwrap().clone();
     if payload.rebuild_listeners() && !components.is_ready() {
-        return super::not_ready();
+        return Err(super::not_ready());
     }
     let inbound_manager = components.inbound_manager.clone();
     let mut need_restart = false;
     let bind_address = if let Some(addr) = &payload.bind_address {
         let Ok(bind_address) = addr.parse::<BindAddress>() else {
-            return (
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 format!("invalid bind address: {addr}"),
-            )
-                .into_response();
+            ));
         };
         Some(bind_address)
     } else {
@@ -336,7 +325,10 @@ async fn patch_configs(
     if let Some(level) = payload.log_level
         && let Err(e) = logging::set_log_level(level)
     {
-        return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            e.to_string(),
+        ));
     }
     if let Some(bind_address) = bind_address {
         inbound_manager.set_bind_address(bind_address).await;
@@ -381,16 +373,8 @@ async fn patch_configs(
         components.dns_resolver.set_ipv6(ipv6);
     }
 
-    if let Err(e) = restart {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::response::Json(json!({"message": e.to_string()})),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::ACCEPTED,
-        axum::response::Json(json!({"message": "configs updated"})),
-    )
-        .into_response()
+    restart.map_err(|e| {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    })?;
+    Ok((StatusCode::ACCEPTED, Json(Message::new("configs updated"))))
 }

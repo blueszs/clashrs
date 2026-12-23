@@ -1,11 +1,10 @@
 use std::sync::{Arc, RwLock};
 
 use axum::{
-    Json, Router, extract::State, http::StatusCode, response::IntoResponse,
-    routing::post,
+    Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
 };
-use serde_json::json;
 
+use super::ApiError;
 use crate::{RuntimeComponents, app::api::AppState};
 
 #[derive(Clone)]
@@ -23,19 +22,18 @@ pub fn routes(
         .with_state(state)
 }
 
-async fn flush_fakeip(State(state): State<CacheState>) -> impl IntoResponse {
+async fn flush_fakeip(
+    State(state): State<CacheState>,
+) -> Result<StatusCode, ApiError> {
     let resolver = state.components.read().unwrap().dns_resolver.clone();
     if !resolver.fake_ip_enabled() {
-        return (
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "message": "fakeip is not enabled"
-            })),
-        )
-            .into_response();
+            "fakeip is not enabled",
+        ));
     }
     resolver.flush_fakeip().await;
-    StatusCode::NO_CONTENT.into_response()
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn flush_dns(State(state): State<CacheState>) -> impl IntoResponse {

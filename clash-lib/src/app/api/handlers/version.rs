@@ -1,16 +1,18 @@
-use axum::response::IntoResponse;
-use serde_json::json;
+use axum::Json;
+use serde::Serialize;
 
-const VERSION: &str = env!("CLASH_VERSION_OVERRIDE");
-const COMMIT: &str = env!("CLASH_GIT_SHA_SHORT");
+#[derive(Serialize)]
+pub struct Version {
+    version: &'static str,
+    meta: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    commit: &'static str,
+}
 
-pub async fn handle() -> impl IntoResponse {
-    let mut body = json!({
-        "version": VERSION,
-        "meta": false
-    });
-    if !COMMIT.is_empty() {
-        body["commit"] = json!(COMMIT);
-    }
-    axum::Json(body)
+pub async fn handle() -> Json<Version> {
+    Json(Version {
+        version: env!("CLASH_VERSION_OVERRIDE"),
+        meta: false,
+        commit: env!("CLASH_GIT_SHA_SHORT"),
+    })
 }

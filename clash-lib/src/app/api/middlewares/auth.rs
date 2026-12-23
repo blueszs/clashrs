@@ -1,10 +1,15 @@
-use axum::{body::Body, extract::Query, http::Request, response::Response};
+use axum::{
+    body::Body,
+    extract::Query,
+    http::Request,
+    response::{IntoResponse, Response},
+};
 use futures::future::BoxFuture;
 use http::Method;
 use serde::Deserialize;
 use tower::{Layer, Service};
 
-use crate::app::api::handlers::utils::is_request_websocket;
+use crate::app::api::handlers::{ApiError, utils::is_request_websocket};
 
 #[derive(Debug, Clone, Deserialize)]
 struct AuthQuery {
@@ -112,11 +117,9 @@ where
             return Box::pin(self.inner.call(req));
         }
 
-        let unauthorised = Response::builder()
-            .status(http::StatusCode::UNAUTHORIZED)
-            .body("unauthorized".to_string().into())
-            .unwrap();
-        Box::pin(async move { Ok(unauthorised) })
+        let unauthorised =
+            ApiError::new(http::StatusCode::UNAUTHORIZED, "unauthorized");
+        Box::pin(async move { Ok(unauthorised.into_response()) })
     }
 }
 

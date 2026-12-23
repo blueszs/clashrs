@@ -9,6 +9,8 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority};
 use tower_http::cors::{AllowOrigin, Any};
 use tracing::warn;
 
+use crate::app::api::handlers::ApiError;
+
 /// Browser origins allowed to use the controller. Requests without an
 /// `Origin` header come from non-browser clients and are not restricted here.
 #[derive(Debug, Default)]
@@ -161,7 +163,7 @@ pub async fn guard_request(
 ) -> Response {
     match guard.check(req.headers(), req.uri()) {
         Ok(()) => next.run(req).await,
-        Err(msg) => (StatusCode::FORBIDDEN, msg).into_response(),
+        Err(msg) => ApiError::new(StatusCode::FORBIDDEN, msg).into_response(),
     }
 }
 

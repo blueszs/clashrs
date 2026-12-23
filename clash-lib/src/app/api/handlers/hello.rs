@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use axum::Json;
+use serde::Serialize;
 
-use axum::response::IntoResponse;
+#[derive(Serialize)]
+pub struct Hello {
+    hello: &'static str,
+}
 
-pub async fn handle() -> axum::response::Response {
-    let mut val = HashMap::new();
-    val.insert("hello".to_owned(), "clash-rs".to_owned());
-    axum::response::Json(val).into_response()
+pub async fn handle() -> Json<Hello> {
+    Json(Hello { hello: "clash-rs" })
 }
