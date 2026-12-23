@@ -5,7 +5,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
-            ProxyHealth,
+            DelayHistory, ProxyHealth, UrlHealth,
             healthcheck::HealthCheck,
             providers::{
                 ProviderVehicleType, ThreadSafeProviderVehicle, file_vehicle,
@@ -21,8 +21,8 @@ use crate::{
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
     proxy::{
-        AnyOutboundHandler, OutboundHandler, Plugins, fallback,
-        group::{Group, smart},
+        AnyOutboundHandler, OutboundHandler, Plugins, ProxyInfo, fallback,
+        group::{Group, GroupInfo, smart},
         loadbalance, reject, relay,
         selector::{self, SelectorControl, ThreadSafeSelectorControl},
         urltest,
@@ -30,8 +30,8 @@ use crate::{
     },
 };
 use anyhow::Result;
-use erased_serde::Serialize;
 use hyper::Uri;
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -72,6 +72,35 @@ pub(crate) struct OutboundManagerOptions {
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 
 pub type ThreadSafeOutboundManager = Arc<OutboundManager>;
+
+/// A proxy or group in API responses.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyEntry {
+    #[serde(flatten)]
+    group: Option<GroupInfo>,
+    #[serde(flatten)]
+    plain: Option<ProxyInfo>,
+    id: Uuid,
+    name: String,
+    #[serde(rename = "type")]
+    typ: String,
+    udp: bool,
+    alive: bool,
+    history: Vec<DelayHistory>,
+    /// Dashboards read the delays of each group's test URL from here.
+    extra: HashMap<String, UrlHealth>,
+    // Mihomo fields that keep their default here.
+    uot: bool,
+    xudp: bool,
+    tfo: bool,
+    mptcp: bool,
+    smux: bool,
+    interface: &'static str,
+    dialer_proxy: &'static str,
+    routing_mark: u32,
+    provider_name: &'static str,
+}
 
 /// Init process:
 /// 1. Load all plaint outbounds from config using the unbounded function
@@ -227,50 +256,36 @@ impl OutboundManager {
     }
 
     /// Get all proxies in the manager, excluding those in providers.
-    pub async fn get_proxies(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut r = HashMap::new();
-
+    pub async fn get_proxies(&self) -> HashMap<String, ProxyEntry> {
         // Snapshot the registry without holding the lock across async calls.
-        let handlers: Vec<(String, AnyOutboundHandler)> = self
-            .registry
-            .read()
-            .await
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        for (k, v) in handlers {
-            let mut m = if let Some(g) = v.try_as_group_handler() {
-                g.as_map().await
-            } else if let Some(p) = v.try_as_plain_handler() {
-                p.as_map().await
-            } else {
-                HashMap::new()
-            };
-
-            self.apply_common_proxy_fields(&mut m, &v, &k).await;
-
-            r.insert(k.clone(), Box::new(m) as _);
+        let handlers: Vec<AnyOutboundHandler> =
+            self.registry.read().await.values().cloned().collect();
+        let mut proxies = HashMap::new();
+        for proxy in handlers {
+            proxies.insert(proxy.name().to_owned(), self.get_proxy(&proxy).await);
         }
-
-        r
+        proxies
     }
 
-    pub async fn get_proxy(
-        &self,
-        proxy: &AnyOutboundHandler,
-    ) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut r = if let Some(g) = proxy.try_as_group_handler() {
-            g.as_map().await
-        } else if let Some(p) = proxy.try_as_plain_handler() {
-            p.as_map().await
-        } else {
-            HashMap::new()
-        };
-        self.apply_common_proxy_fields(&mut r, proxy, proxy.name())
-            .await;
-
-        r
+    pub async fn get_proxy(&self, proxy: &AnyOutboundHandler) -> ProxyEntry {
+        let (alive, history, extra) =
+            self.proxy_health.alive_and_history(proxy).await;
+        let name = proxy.name();
+        ProxyEntry {
+            group: match proxy.try_as_group_handler() {
+                Some(group) => Some(group.info().await),
+                None => None,
+            },
+            plain: proxy.try_as_plain_handler().map(|plain| plain.info()),
+            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()),
+            name: name.to_owned(),
+            typ: proxy.proto().to_string(),
+            udp: proxy.support_udp().await,
+            alive,
+            history,
+            extra,
+            ..Default::default()
+        }
     }
 
     pub(crate) async fn proxy_health_status(
@@ -279,36 +294,6 @@ impl OutboundManager {
     ) -> Option<bool> {
         let effective = crate::app::dispatcher::active_chain(proxy).await.pop()?;
         self.proxy_health.observed_alive(&effective).await
-    }
-
-    async fn apply_common_proxy_fields(
-        &self,
-        m: &mut HashMap<String, Box<dyn Serialize + Send>>,
-        proxy: &AnyOutboundHandler,
-        name: &str,
-    ) {
-        let (alive, history, extra) =
-            self.proxy_health.alive_and_history(proxy).await;
-        let support_udp = proxy.support_udp().await;
-
-        let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
-        m.insert("id".to_string(), Box::new(id.to_string()));
-        m.insert("history".to_string(), Box::new(history));
-        m.insert("alive".to_string(), Box::new(alive));
-        m.insert("name".to_string(), Box::new(name.to_owned()));
-        m.insert("type".to_string(), Box::new(proxy.proto().to_string()));
-        m.insert("udp".to_string(), Box::new(support_udp));
-        m.insert("uot".to_string(), Box::new(false));
-        m.insert("xudp".to_string(), Box::new(false));
-        m.insert("tfo".to_string(), Box::new(false));
-        m.insert("mptcp".to_string(), Box::new(false));
-        m.insert("smux".to_string(), Box::new(false));
-        m.insert("interface".to_string(), Box::new(""));
-        m.insert("dialer-proxy".to_string(), Box::new(""));
-        m.insert("routing-mark".to_string(), Box::new(0));
-        m.insert("provider-name".to_string(), Box::new(""));
-        // Dashboards read the delays of each group's test URL from here.
-        m.insert("extra".to_string(), Box::new(extra));
     }
 
     /// Wraps [`ProxyHealth::check`] so that `proxy_health` is not exposed.

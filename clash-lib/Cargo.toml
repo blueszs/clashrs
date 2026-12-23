@@ -142,7 +142,6 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 serde_ignored = "0.1"
 serde_json = "1"
-erased-serde = "0.4"
 
 
 # Macro Magic

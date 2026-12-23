@@ -13,7 +13,7 @@ use crate::{
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
+        PlainProxyAPIResponse, ProxyInfo,
         datagram::PacketDatagram,
         shadowsocks::map_cipher,
         transport::TransportLayer,
@@ -22,12 +22,11 @@ use crate::{
     session::{ConnectStageName, ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use shadowsocks::{
     ProxyClientStream, ProxySocket, ServerConfig, config::ServerType,
     context::Context, relay::udprelay::proxy_socket::UdpSocketType,
 };
-use std::{collections::HashMap, fmt::Debug, io, net::SocketAddr, sync::Arc};
+use std::{fmt::Debug, io, net::SocketAddr, sync::Arc};
 use tracing::debug;
 
 pub struct HandlerOptions {
@@ -251,17 +250,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("cipher".to_owned(), Box::new(self.opts.cipher.clone()) as _);
-        if self.opts.plugin.is_some() {
-            m.insert("plugin".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            cipher: Some(self.opts.cipher.clone()),
+            plugin: self.opts.plugin.is_some().then(|| true.into()),
+            ..Default::default()
         }
-        m
     }
 }
 

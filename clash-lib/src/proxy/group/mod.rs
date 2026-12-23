@@ -11,8 +11,8 @@ use crate::{
     session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize;
-use std::{collections::HashMap, future::Future, io};
+use serde::Serialize;
+use std::{future::Future, io};
 use tracing::debug;
 
 pub mod fallback;
@@ -188,6 +188,18 @@ impl<G: SelectingGroup> OutboundHandler for G {
     }
 }
 
+/// The fields a group adds to its API entry.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    now: Option<String>,
+    icon: String,
+    hidden: bool,
+    test_url: String,
+    all: Vec<String>,
+}
+
 /// Convenience trait for group proxy serializing API responses.
 #[async_trait]
 pub trait GroupProxyAPIResponse: OutboundHandler {
@@ -211,31 +223,17 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     }
 
     /// used in the API responses.
-    async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
+    async fn info(&self) -> GroupInfo {
+        let group = self.group();
+        // Before the active proxy, which could be removed in between.
         let all = self.get_proxies().await;
-
-        let mut m = HashMap::new();
-
-        if let Some(active) = self.get_active_proxy().await {
-            m.insert("now".to_string(), Box::new(active.name().to_owned()) as _);
+        GroupInfo {
+            now: self.get_active_proxy().await.map(|x| x.name().to_owned()),
+            icon: group.icon.clone().unwrap_or_default(),
+            hidden: false,
+            test_url: group.test_url.clone().unwrap_or_default(),
+            all: all.iter().map(|x| x.name().to_owned()).collect(),
         }
-
-        m.insert(
-            "icon".to_string(),
-            Box::new(self.group().icon.clone().unwrap_or_default()) as _,
-        );
-        m.insert("hidden".to_string(), Box::new(false) as _);
-        m.insert(
-            "testUrl".to_string(),
-            Box::new(self.group().test_url.clone().unwrap_or_default()) as _,
-        );
-
-        m.insert(
-            "all".to_string(),
-            Box::new(all.iter().map(|x| x.name().to_owned()).collect::<Vec<_>>())
-                as _,
-        );
-        m
     }
 
     /// Switches to the node with the lowest delay after a manual test, ignoring

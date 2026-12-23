@@ -1,10 +1,9 @@
 mod datagram;
 mod stream;
 
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -19,7 +18,7 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 
 pub struct HandlerOptions {
@@ -420,17 +419,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        // Do not expose authentication material or native library paths.
-        let mut map: HashMap<String, Box<dyn ErasedSerialize + Send>> =
-            HashMap::new();
-        map.insert("server".into(), Box::new(self.opts.server.clone()));
-        map.insert("port".into(), Box::new(self.opts.port));
-        map.insert("quic".into(), Box::new(self.opts.wind.quic_enabled));
-        map.insert("udp".into(), Box::new(self.opts.udp));
-        map
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            quic: Some(self.opts.wind.quic_enabled),
+            ..Default::default()
+        }
     }
 }
 

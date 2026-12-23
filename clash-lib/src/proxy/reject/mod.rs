@@ -4,9 +4,8 @@ use crate::{
     session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use serde::Serialize;
-use std::{collections::HashMap, io};
+use std::io;
 
 use super::{ConnectorType, DialWithConnector, OutboundType, PlainProxyAPIResponse};
 
@@ -68,9 +67,4 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
-impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        HashMap::new()
-    }
-}
+impl PlainProxyAPIResponse for Handler {}

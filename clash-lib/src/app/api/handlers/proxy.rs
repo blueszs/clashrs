@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -66,12 +65,15 @@ pub fn routes(
         .with_state(state)
 }
 
+#[derive(Serialize)]
+pub(super) struct ProxiesResponse<T> {
+    pub proxies: T,
+}
+
 async fn get_proxies(State(state): State<ProxyState>) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager();
-    let mut res = HashMap::new();
-    let proxies = outbound_manager.get_proxies().await;
-    res.insert("proxies".to_owned(), proxies);
-    axum::response::Json(res)
+    Json(ProxiesResponse {
+        proxies: state.outbound_manager().get_proxies().await,
+    })
 }
 
 async fn find_proxy_by_name(
@@ -95,7 +97,7 @@ pub(super) async fn get_proxy(
     Extension(outbound_manager): Extension<ThreadSafeOutboundManager>,
     Extension(proxy): Extension<AnyOutboundHandler>,
 ) -> impl IntoResponse {
-    axum::response::Json(outbound_manager.get_proxy(&proxy).await)
+    Json(outbound_manager.get_proxy(&proxy).await)
 }
 
 #[derive(Deserialize)]

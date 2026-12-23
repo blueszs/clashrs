@@ -2,7 +2,7 @@ pub use self::keys::KeyBytes;
 use self::wireguard::Config;
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, utils::RemoteConnector,
+    OutboundType, PlainProxyAPIResponse, ProxyInfo, utils::RemoteConnector,
 };
 use crate::{
     Error,
@@ -19,12 +19,10 @@ use crate::{
     session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use futures::TryFutureExt;
 use ipnet::IpNet;
 use rand::seq::IndexedRandom;
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -352,17 +350,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert(
-            "public-key".to_owned(),
-            Box::new(self.opts.public_key.to_string()) as _,
-        );
-        m
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            public_key: Some(self.opts.public_key.to_string()),
+            ..Default::default()
+        }
     }
 }
 

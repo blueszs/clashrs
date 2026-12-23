@@ -1,5 +1,4 @@
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{io, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -17,7 +16,7 @@ use crate::{
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 pub use pool::PoolOptions;
@@ -370,16 +369,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if self.opts.tls.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            tls: self.opts.tls.is_some().then_some(true),
+            ..Default::default()
         }
-        m
     }
 }
 
@@ -517,20 +514,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_as_map_required_fields() {
+    async fn test_info_required_fields() {
         let h = make_handler(false, false);
-        let map = h.as_map().await;
-        assert!(map.contains_key("server"));
-        assert!(map.contains_key("port"));
-        assert!(!map.contains_key("password"));
-        assert!(!map.contains_key("tls"), "tls absent when None");
+        let info = h.info();
+        assert!(info.server.is_some());
+        assert!(info.port.is_some());
+        assert!(info.password.is_none());
+        assert!(info.tls.is_none(), "tls absent when None");
     }
 
     #[tokio::test]
-    async fn test_as_map_optional_flags() {
+    async fn test_info_optional_flags() {
         let h = make_handler(true, true);
-        let map = h.as_map().await;
-        assert!(map.contains_key("tls"), "tls present when Some");
+        assert_eq!(h.info().tls, Some(true), "tls present when Some");
     }
 
     // ---- write_frame / read_frame tests ----

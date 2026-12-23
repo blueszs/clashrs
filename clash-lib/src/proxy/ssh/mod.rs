@@ -1,7 +1,6 @@
-use std::{borrow::Cow, collections::HashMap, io, sync::Arc, time::Duration};
+use std::{borrow::Cow, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
@@ -34,7 +33,7 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse,
+    OutboundType, PlainProxyAPIResponse, ProxyInfo,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 
@@ -314,23 +313,16 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert(
-            "username".to_owned(),
-            Box::new(self.opts.username.clone()) as _,
-        );
-        if self.opts.password.is_some() {
-            m.insert("password".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            username: Some(self.opts.username.clone()),
+            password: self.opts.password.is_some().then_some(true),
+            private_key: self.opts.private_key.is_some().then_some(true),
+            ..Default::default()
         }
-        if self.opts.private_key.is_some() {
-            m.insert("private-key".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 

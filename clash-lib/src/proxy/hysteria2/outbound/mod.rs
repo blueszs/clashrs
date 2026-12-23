@@ -12,6 +12,7 @@ use crate::{
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
+        ProxyInfo,
         converters::hysteria2::PortGenerator,
         datagram::{ChannelDatagram, UdpPacket},
         quic_offload::{
@@ -24,7 +25,6 @@ use crate::{
 };
 use anyhow::anyhow;
 use bytes::{Bytes, BytesMut};
-use erased_serde::Serialize as ErasedSerialize;
 use futures::{SinkExt, StreamExt};
 use h3::client::SendRequest;
 use h3_quinn::{Connection as H3QuinnConnection, OpenStreams};
@@ -477,37 +477,19 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait::async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        let (server, port) = match &self.opts.addr {
-            crate::session::SocksAddr::Ip(addr) => {
-                (addr.ip().to_string(), addr.port())
-            }
-            crate::session::SocksAddr::Domain(host, port) => (host.clone(), *port),
-        };
-        m.insert("server".to_owned(), Box::new(server) as _);
-        m.insert("port".to_owned(), Box::new(port) as _);
-        m.insert("sni".to_owned(), Box::new(self.opts.sni.clone()) as _);
-        if self.opts.skip_cert_verify {
-            m.insert("skip-cert-verify".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.addr.host()),
+            port: Some(self.opts.addr.port()),
+            sni: Some(self.opts.sni.clone()),
+            skip_cert_verify: self.opts.skip_cert_verify.then_some(true),
+            obfs: self.opts.obfs.as_ref().map(|obfs| match obfs {
+                Obfs::Salamander(_) => "salamander",
+            }),
+            alpn: self.opts.alpn.clone(),
+            ..Default::default()
         }
-        if let Some(obfs) = self.opts.obfs.as_ref() {
-            m.insert(
-                "obfs".to_owned(),
-                Box::new(
-                    match obfs {
-                        Obfs::Salamander(_) => "salamander",
-                    }
-                    .to_owned(),
-                ) as _,
-            );
-        }
-        if !self.opts.alpn.is_empty() {
-            m.insert("alpn".to_owned(), Box::new(self.opts.alpn.clone()) as _);
-        }
-        m
     }
 }
 

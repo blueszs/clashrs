@@ -98,8 +98,6 @@ mod tests {
         let mut sess = Session::default();
         assert!(!rule("curl", true).apply(&sess));
         assert!(!rule("/usr/bin/curl", false).apply(&sess));
-        assert!(!sess.as_map().contains_key("process"));
-        assert!(!sess.as_map().contains_key("processPath"));
 
         sess.process = Some(
             ProcessInfo {

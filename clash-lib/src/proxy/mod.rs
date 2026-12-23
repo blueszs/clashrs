@@ -4,13 +4,11 @@ use crate::{
     session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use futures::{Sink, Stream};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use std::{
-    collections::HashMap,
     fmt::{Debug, Display},
     io,
     sync::Arc,
@@ -35,7 +33,7 @@ pub mod plugin;
 #[derive(Clone, Default)]
 pub struct Plugins {
     #[cfg(feature = "plugin")]
-    by_type: Arc<HashMap<String, Arc<plugin::LoadedPlugin>>>,
+    by_type: Arc<std::collections::HashMap<String, Arc<plugin::LoadedPlugin>>>,
 }
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tproxy"))]
 pub mod tproxy;
@@ -410,10 +408,68 @@ pub trait DialWithConnector {
     async fn register_connector(&self, _: Arc<dyn RemoteConnector>) {}
 }
 
-/// Plain outbound implements this trait to serialize itself for rest API
-/// response.
-#[async_trait]
+/// The fields a proxy adds to its API entry, depending on its type. Must not
+/// contain passwords, UUIDs or keys: `password` and `private_key` only tell
+/// that there is one.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_cert_verify: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_sni: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alter_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<&'static str>,
+    /// `true` for Shadowsocks, else the name of the plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_relay_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_key_set: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<serde_json::Value>,
+}
+
+/// Plain outbound implements this trait to describe itself in the REST API.
 pub trait PlainProxyAPIResponse: OutboundHandler {
-    /// used in the API responses. Must not contain passwords, UUIDs or keys.
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>>;
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo::default()
+    }
 }

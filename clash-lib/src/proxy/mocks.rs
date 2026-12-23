@@ -1,6 +1,5 @@
-use std::{collections::HashMap, io};
+use std::io;
 
-use erased_serde::Serialize;
 use mockall::mock;
 
 use super::{AnyOutboundHandler, DialWithConnector, OutboundHandler, OutboundType};
@@ -8,7 +7,7 @@ use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::{
-            Provider, ProviderType, ProviderVehicleType,
+            Provider, ProviderInfo, ProviderType, ProviderVehicleType,
             proxy_provider::ProxyProvider,
         },
     },
@@ -27,8 +26,7 @@ mock! {
         async fn initialize(&self) -> std::io::Result<()>;
         async fn update(&self) -> std::io::Result<()>;
 
-        async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>>;
-
+        async fn info(&self) -> ProviderInfo;
     }
 
     #[async_trait::async_trait]

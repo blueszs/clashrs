@@ -2316,3 +2316,489 @@ async fn test_websocket_streams() -> anyhow::Result<()> {
     assert!(first_ws_message(port, "/flows?top=1").await?.is_array());
     Ok(())
 }
+
+/// Every proxy and group type, as `(name, type, udp, config, own fields)`.
+#[cfg(all(
+    feature = "shadowsocks",
+    feature = "wireguard",
+    feature = "onion",
+    feature = "tuic",
+    feature = "naive",
+    feature = "ssh",
+    feature = "shadowquic",
+    feature = "tailscale",
+    feature = "plugin"
+))]
+#[tokio::test(flavor = "current_thread")]
+async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    // Windows keeps the drive of the working directory.
+    #[allow(clippy::join_absolute_paths)]
+    let state_dir = cwd.path().join("/nonexistent");
+    use serde_json::{Value, json};
+
+    let proxies = [
+        ("direct", "Direct", true, "type: direct", json!({})),
+        ("reject", "Reject", false, "type: reject", json!({})),
+        (
+            "ss",
+            "Shadowsocks",
+            true,
+            "type: ss, cipher: aes-128-gcm, password: HIDDEN",
+            json!({ "server": "192.0.2.1", "port": 1, "cipher": "aes-128-gcm" }),
+        ),
+        (
+            "ss-plugin",
+            "Shadowsocks",
+            false,
+            "type: ss, cipher: aes-128-gcm, password: HIDDEN, udp: false, \
+             plugin: obfs, plugin-opts: {mode: http, host: example.test}",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "cipher": "aes-128-gcm",
+                "plugin": true,
+            }),
+        ),
+        (
+            "socks",
+            "Socks5",
+            true,
+            "type: socks5",
+            json!({ "server": "192.0.2.1", "port": 1 }),
+        ),
+        (
+            "socks-tls",
+            "Socks5",
+            true,
+            "type: socks5, username: user, password: HIDDEN, tls: true",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "username": "user",
+                "tls": true,
+            }),
+        ),
+        (
+            "anytls",
+            "AnyTLS",
+            true,
+            "type: anytls, password: HIDDEN, udp: true",
+            json!({ "server": "192.0.2.1", "port": 1, "tls": true }),
+        ),
+        (
+            "trojan",
+            "Trojan",
+            true,
+            "type: trojan, password: HIDDEN, udp: true",
+            json!({ "server": "192.0.2.1", "port": 1, "tls": true }),
+        ),
+        (
+            "vmess",
+            "Vmess",
+            true,
+            "type: vmess, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, \
+             alterId: 0, cipher: auto, udp: true",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "alter-id": 0,
+                "cipher": "auto",
+            }),
+        ),
+        (
+            "vless",
+            "Vless",
+            true,
+            "type: vless, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, \
+             udp: true, tls: true",
+            json!({ "server": "192.0.2.1", "port": 1, "tls": true }),
+        ),
+        (
+            "wireguard",
+            "WireGuard",
+            true,
+            "type: wireguard, ip: 10.0.0.2/32, udp: true, \
+             private-key: KIlDUePHyYwzjgn18przw/ZwPioJhh2aEyhxb/dtCXI=, \
+             public-key: INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig=",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "public-key": "INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig=",
+            }),
+        ),
+        (
+            "tuic",
+            "Tuic",
+            true,
+            "type: tuic, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, \
+             password: HIDDEN",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "udp-relay-mode": "native",
+            }),
+        ),
+        (
+            "tuic-all",
+            "Tuic",
+            true,
+            "type: tuic, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, \
+             password: HIDDEN, udp-relay-mode: quic, skip-cert-verify: true, \
+             sni: example.test, disable-sni: true",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "udp-relay-mode": "quic",
+                "skip-cert-verify": true,
+                "sni": "example.test",
+                "disable-sni": true,
+            }),
+        ),
+        (
+            "naive",
+            "Naive",
+            true,
+            "type: naive, username: HIDDEN, password: HIDDEN, udp: true",
+            json!({ "server": "192.0.2.1", "port": 1, "quic": false }),
+        ),
+        (
+            "hysteria2",
+            "Hysteria2",
+            true,
+            "type: hysteria2, password: HIDDEN",
+            json!({ "server": "192.0.2.1", "port": 1, "sni": "192.0.2.1" }),
+        ),
+        (
+            "hysteria2-all",
+            "Hysteria2",
+            true,
+            "type: hysteria2, password: HIDDEN, sni: example.test, \
+             skip-cert-verify: true, obfs: salamander, obfs-password: HIDDEN, \
+             alpn: [h3]",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "sni": "example.test",
+                "skip-cert-verify": true,
+                "obfs": "salamander",
+                "alpn": ["h3"],
+            }),
+        ),
+        (
+            "ssh",
+            "ssh",
+            false,
+            "type: ssh, username: user, password: HIDDEN",
+            json!({
+                "server": "192.0.2.1",
+                "port": 1,
+                "username": "user",
+                "password": true,
+            }),
+        ),
+        (
+            "shadowquic",
+            "ShadowQuic",
+            true,
+            "type: shadowquic, username: user, password: HIDDEN, \
+             server-name: example.test, alpn: [h3]",
+            json!({
+                "server": "192.0.2.1:1",
+                "server-name": "example.test",
+                "username": "user",
+                "alpn": ["h3"],
+            }),
+        ),
+        (
+            "tailscale",
+            "Tailscale",
+            true,
+            "type: tailscale, auth-key: HIDDEN",
+            json!({
+                "client-name": "clash-rs",
+                "ephemeral": false,
+                "auth-key-set": true,
+                "status": { "state": "idle" },
+            }),
+        ),
+        (
+            "tailscale-all",
+            "Tailscale",
+            true,
+            "type: tailscale, state-dir: /nonexistent, hostname: node, \
+             control-url: 'https://example.test', client-name: test, \
+             ephemeral: true",
+            json!({
+                "state-dir": state_dir,
+                "hostname": "node",
+                "control-url": "https://example.test",
+                "client-name": "test",
+                "ephemeral": true,
+                "auth-key-set": false,
+                "status": { "state": "idle" },
+            }),
+        ),
+        (
+            "plugin",
+            "Plugin",
+            true,
+            "type: test-plugin, mode: raw, password: HIDDEN",
+            json!({ "server": "192.0.2.1", "plugin": "test-plugin" }),
+        ),
+    ];
+    // `(name, type, udp, config, now)`
+    let groups = [
+        ("select", "Selector", false, "type: select", Some("reject")),
+        ("relay", "Relay", false, "type: relay", None),
+        (
+            "url-test",
+            "URLTest",
+            false,
+            "type: url-test",
+            Some("reject"),
+        ),
+        (
+            "fallback",
+            "Fallback",
+            false,
+            "type: fallback",
+            Some("reject"),
+        ),
+        (
+            "load-balance",
+            "LoadBalance",
+            true,
+            "type: load-balance",
+            None,
+        ),
+        ("smart", "Smart", true, "type: smart", None),
+    ];
+    let entry = |name: &str, typ: &str, udp: bool, own: &Value| {
+        let mut entry = json!({
+            "id": uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()),
+            "name": name,
+            "type": typ,
+            "udp": udp,
+            "history": [],
+            "alive": true,
+            "extra": {},
+            "uot": false,
+            "xudp": false,
+            "tfo": false,
+            "mptcp": false,
+            "smux": false,
+            "interface": "",
+            "dialer-proxy": "",
+            "routing-mark": 0,
+            "provider-name": "",
+        });
+        if let (Some(entry), Some(own)) = (entry.as_object_mut(), own.as_object()) {
+            entry.extend(own.clone());
+        }
+        entry
+    };
+
+    let port = alloc_ports(1);
+    std::fs::write(
+        cwd.path().join("nodes.yaml"),
+        "proxies: [{name: node, type: socks5, server: 192.0.2.1, port: 1}]",
+    )?;
+    std::fs::write(cwd.path().join("rules.txt"), "+.example.test\n")?;
+    let mut config = format!(
+        "external-controller: 127.0.0.1:{port}
+secret: clash-rs
+plugins: {{test-plugin: {{path: '{}/tests/data/plugins/direct.wasm'}}}}
+proxy-providers:
+  nodes: {{type: file, path: nodes.yaml, health-check: {{enable: false}}}}
+rule-providers:
+  file: {{type: file, path: rules.txt, behavior: domain, format: text}}
+  inline: {{type: inline, behavior: classical, payload: ['DOMAIN,a.test']}}
+rules:
+  - DOMAIN,b.test,REJECT,interface=lo
+  - RULE-SET,inline,DIRECT
+  - MATCH,select
+proxies:
+",
+        env!("CARGO_MANIFEST_DIR"),
+    );
+    for (name, _, _, fields, _) in &proxies {
+        config +=
+            &format!("  - {{name: {name}, server: 192.0.2.1, port: 1, {fields}}}\n");
+    }
+    config += "proxy-groups:\n";
+    for (name, _, _, fields, _) in &groups {
+        config += &format!(
+            "  - {{name: {name}, proxies: [reject, direct], icon: icon, \
+             url: 'http://127.0.0.1:1/', interval: 0, {fields}}}\n"
+        );
+    }
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let get = async |path: &str| -> anyhow::Result<Value> {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let response = send_http_request(url.parse()?, auth_get(&url)).await?;
+        assert_eq!(response.status(), http::StatusCode::OK, "{path}");
+        Ok(parse_json(response).await)
+    };
+
+    let all = get("/proxies").await?;
+    let text = all.to_string();
+    for secret in ["HIDDEN", "b831381d", "KIlDUePHy"] {
+        assert!(!text.contains(secret), "{secret} is exposed");
+    }
+    for (name, typ, udp, _, own) in &proxies {
+        let expected = entry(name, typ, *udp, own);
+        assert_eq!(all["proxies"][name], expected);
+        assert_eq!(get(&format!("/proxies/{name}")).await?, expected);
+    }
+    let mut group_entries = vec![];
+    for (name, typ, udp, _, now) in &groups {
+        let mut own = json!({
+            "icon": "icon",
+            "hidden": false,
+            "testUrl": "http://127.0.0.1:1/",
+            "all": ["reject", "direct"],
+        });
+        if let Some(now) = now {
+            own["now"] = json!(now);
+        }
+        let expected = entry(name, typ, *udp, &own);
+        assert_eq!(all["proxies"][name], expected);
+        assert_eq!(get(&format!("/group/{name}")).await?, expected);
+        group_entries.push(expected);
+    }
+    let members: Vec<_> = ["DIRECT", "REJECT"]
+        .into_iter()
+        .chain(proxies.iter().map(|p| p.0))
+        .chain(groups.iter().map(|g| g.0))
+        .chain(["node"])
+        .collect();
+    let global = entry(
+        "GLOBAL",
+        "Selector",
+        true,
+        &json!({
+            "icon": "",
+            "hidden": false,
+            "testUrl": "",
+            "all": members,
+            "now": "DIRECT",
+        }),
+    );
+    assert_eq!(all["proxies"]["GLOBAL"], global);
+    group_entries.push(global);
+    assert_eq!(get("/group").await?, json!({ "proxies": group_entries }));
+
+    // A watched file is read again shortly after the start, which moves its
+    // time.
+    let take_updated_at = |provider: &mut Value| {
+        let time = provider["updatedAt"].take();
+        chrono::DateTime::parse_from_rfc3339(time.as_str().unwrap_or_default())
+            .map(|_| ())
+    };
+    let mut providers = get("/providers/proxies").await?;
+    take_updated_at(&mut providers["providers"]["nodes"])?;
+    assert_eq!(
+        providers["providers"]["select"],
+        json!({
+            "name": "select",
+            "type": "Proxy",
+            "vehicleType": "Compatible",
+            "proxies": [all["proxies"]["reject"], all["proxies"]["direct"]],
+        })
+    );
+    let mut nodes = json!({
+        "name": "nodes",
+        "type": "Proxy",
+        "vehicleType": "File",
+        "updatedAt": null,
+    });
+    let mut provider = get("/providers/proxies/nodes").await?;
+    take_updated_at(&mut provider)?;
+    assert_eq!(provider, nodes);
+    let node = entry(
+        "node",
+        "Socks5",
+        true,
+        &json!({ "server": "192.0.2.1", "port": 1 }),
+    );
+    assert_eq!(get("/providers/proxies/nodes/node").await?, node);
+    nodes["proxies"] = json!([node]);
+    assert_eq!(providers["providers"]["nodes"].take(), nodes);
+
+    let mut providers = get("/providers/rules").await?;
+    take_updated_at(&mut providers["providers"]["file"])?;
+    let file = json!({
+        "name": "file",
+        "type": "Rule",
+        "vehicleType": "File",
+        "updatedAt": null,
+        "behavior": "Domain",
+        "format": "text",
+        "ruleCount": 1,
+    });
+    let mut provider = get("/providers/rules/file").await?;
+    take_updated_at(&mut provider)?;
+    assert_eq!(provider, file);
+    assert_eq!(
+        providers,
+        json!({ "providers": {
+            "file": file,
+            "inline": {
+                "name": "inline",
+                "type": "Rule",
+                "vehicleType": "Inline",
+                "behavior": "Classical",
+                "format": "yaml",
+                "ruleCount": 1,
+            },
+        }})
+    );
+    assert_eq!(
+        get("/providers/rules/inline/rules").await?,
+        json!({ "rules": ["Domain,a.test"] })
+    );
+
+    let rule = json!({
+        "type": "Domain",
+        "payload": "b.test",
+        "proxy": "REJECT",
+        "size": 0,
+        "interface": "lo",
+        "preview": "DOMAIN,b.test,REJECT,interface=lo",
+    });
+    assert_eq!(
+        get("/rules/preview?host=b.test").await?,
+        json!({ "target": "REJECT", "rule": rule })
+    );
+    assert_eq!(
+        get("/rules").await?,
+        json!({ "rules": [
+            rule,
+            {
+                "type": "RuleSet",
+                "payload": "inline",
+                "proxy": "DIRECT",
+                "size": 0,
+                "preview": "RULE-SET,inline,DIRECT",
+            },
+            {
+                "type": "Match",
+                "payload": "",
+                "proxy": "select",
+                "size": 0,
+                "preview": "MATCH,select",
+            },
+        ]})
+    );
+    Ok(())
+}

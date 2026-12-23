@@ -1,4 +1,4 @@
-use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Instant};
+use std::{net::IpAddr, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -14,6 +14,7 @@ use crate::app::{
         handlers::{ApiError, utils::TargetQuery},
     },
     dispatcher::{outbound_handler, proxy_quality::parse_proxy_id, route_session},
+    router::RuleInfo,
 };
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -59,7 +60,7 @@ enum DiagnosticStage {
         status: &'static str,
         duration_ms: f64,
         target: String,
-        rule: Option<HashMap<String, Box<dyn erased_serde::Serialize + Send>>>,
+        rule: Option<RuleInfo>,
     },
     OutboundHealth {
         status: &'static str,
@@ -136,7 +137,7 @@ async fn network_diagnostic(
                 status: "success",
                 duration_ms: route_duration_ms,
                 target: effective_target.clone(),
-                rule: rule.map(|entry| entry.as_map()),
+                rule: rule.map(|entry| entry.info()),
             },
             DiagnosticStage::OutboundHealth {
                 status,

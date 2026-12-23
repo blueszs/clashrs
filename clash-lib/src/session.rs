@@ -1,10 +1,8 @@
 use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
-use erased_serde::Serialize as ESerialize;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fmt::{Debug, Display, Formatter},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -819,42 +817,52 @@ impl ConnectDiagnostics {
     }
 }
 
-impl Session {
-    pub fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send + Sync>> {
-        let mut rv = HashMap::new();
-        rv.insert("network".to_string(), Box::new(self.network) as _);
-        rv.insert("type".to_string(), Box::new(self.typ) as _);
-        rv.insert("sourceIP".to_string(), Box::new(self.source.ip()) as _);
-        rv.insert("sourcePort".to_string(), Box::new(self.source.port()) as _);
-        rv.insert("destinationIP".to_string(), {
-            let ip = self.resolved_ip.or(self.destination.ip());
-            let asn = self.asn.clone();
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMetadata {
+    network: Network,
+    #[serde(rename = "type")]
+    typ: Type,
+    #[serde(rename = "sourceIP")]
+    source_ip: IpAddr,
+    source_port: u16,
+    /// Followed by the ASN in parentheses, if known.
+    #[serde(rename = "destinationIP")]
+    destination_ip: String,
+    destination_port: u16,
+    host: String,
+    asn: Option<String>,
+    country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inbound_user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_path: Option<String>,
+}
 
-            let rv = match (ip, asn) {
+impl Session {
+    /// Describes the session in API responses.
+    pub fn metadata(&self) -> SessionMetadata {
+        let ip = self.resolved_ip.or(self.destination.ip());
+        SessionMetadata {
+            network: self.network,
+            typ: self.typ,
+            source_ip: self.source.ip(),
+            source_port: self.source.port(),
+            destination_ip: match (ip, &self.asn) {
                 (Some(ip), Some(asn)) => format!("{ip}({asn})"),
                 (Some(ip), None) => ip.to_string(),
-                (None, _) => "".to_string(),
-            };
-            Box::new(rv) as _
-        });
-        rv.insert(
-            "destinationPort".to_string(),
-            Box::new(self.destination.port()) as _,
-        );
-        rv.insert("host".to_string(), Box::new(self.destination.host()) as _);
-        rv.insert("asn".to_string(), Box::new(self.asn.clone()) as _);
-        rv.insert("country".to_string(), Box::new(self.country.clone()) as _);
-        if let Some(ref user) = self.inbound_user {
-            rv.insert("inboundUser".to_string(), Box::new(user.clone()) as _);
+                (None, _) => String::new(),
+            },
+            destination_port: self.destination.port(),
+            host: self.destination.host(),
+            asn: self.asn.clone(),
+            country: self.country.clone(),
+            inbound_user: self.inbound_user.clone(),
+            process: self.process.as_ref().map(|x| x.name.clone()),
+            process_path: self.process.as_ref().map(|x| x.path.clone()),
         }
-        if let Some(process) = &self.process {
-            rv.insert("process".to_string(), Box::new(process.name.clone()) as _);
-            rv.insert(
-                "processPath".to_string(),
-                Box::new(process.path.clone()) as _,
-            );
-        }
-        rv
     }
 }
 
@@ -933,6 +941,62 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_json_keeps_its_fields() -> anyhow::Result<()> {
+        let mut json = serde_json::to_value(Session::default().metadata())?;
+        let expected = serde_json::json!({
+            "network": "Tcp",
+            "type": "Http",
+            "sourceIP": "0.0.0.0",
+            "sourcePort": 0,
+            "destinationIP": "0.0.0.0",
+            "destinationPort": 0,
+            "host": "0.0.0.0",
+            "asn": null,
+            "country": null,
+        });
+        assert_eq!(json, expected);
+
+        json = serde_json::to_value(
+            Session {
+                network: Network::Udp,
+                destination: SocksAddr::Domain("a.test".into(), 53),
+                resolved_ip: Some("192.0.2.1".parse()?),
+                asn: Some("TEST".into()),
+                country: Some("ZZ".into()),
+                inbound_user: Some("user".into()),
+                process: Some(
+                    ProcessInfo {
+                        pid: 1,
+                        name: "curl".into(),
+                        path: "/usr/bin/curl".into(),
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+            .metadata(),
+        )?;
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "network": "Udp",
+                "type": "Http",
+                "sourceIP": "0.0.0.0",
+                "sourcePort": 0,
+                "destinationIP": "192.0.2.1(TEST)",
+                "destinationPort": 53,
+                "host": "a.test",
+                "asn": "TEST",
+                "country": "ZZ",
+                "inboundUser": "user",
+                "process": "curl",
+                "processPath": "/usr/bin/curl",
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage_cap_keeps_the_first_packet_and_response() {

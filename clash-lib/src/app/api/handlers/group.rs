@@ -23,6 +23,7 @@ use crate::{
             AppState,
             handlers::{
                 ApiError,
+                proxy::ProxiesResponse,
                 utils::{DelayRequest, TargetQuery, group_url_test},
             },
         },
@@ -65,11 +66,11 @@ pub fn routes(
 
 async fn get_groups(State(state): State<GroupState>) -> impl IntoResponse {
     let manager = state.outbound_manager();
-    let mut groups = Vec::new();
+    let mut proxies = Vec::new();
     for group in manager.get_groups().await {
-        groups.push(manager.get_proxy(&group).await);
+        proxies.push(manager.get_proxy(&group).await);
     }
-    Json(HashMap::from([("proxies", groups)]))
+    Json(ProxiesResponse { proxies })
 }
 
 async fn find_group_by_name(

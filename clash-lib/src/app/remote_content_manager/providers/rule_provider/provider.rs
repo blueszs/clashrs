@@ -1,11 +1,9 @@
 use std::{
-    collections::HashMap,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace, warn};
@@ -18,8 +16,8 @@ use crate::{
         geodata::GeoDataLookup,
         mmdb::MmdbLookup,
         remote_content_manager::providers::{
-            Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
-            fetcher::Fetcher,
+            Provider, ProviderInfo, ProviderType, ProviderVehicleType,
+            ThreadSafeProviderVehicle, fetcher::Fetcher,
         },
         router::{RuleMatcher, map_rule_type},
     },
@@ -493,25 +491,17 @@ impl Provider for RuleProviderImpl {
         Ok(())
     }
 
-    async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
-        let mut m: HashMap<String, Box<dyn ESerialize + Send>> = HashMap::new();
-
-        m.insert("name".to_owned(), Box::new(self.name().to_string()));
-        m.insert("type".to_owned(), Box::new(self.typ().to_string()));
-        m.insert(
-            "vehicleType".to_owned(),
-            Box::new(self.vehicle_type().to_string()),
-        );
-
-        if let Some(fetcher) = &self.fetcher {
-            m.insert("updatedAt".to_owned(), Box::new(fetcher.updated_at().await));
+    async fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            updated_at: match &self.fetcher {
+                Some(fetcher) => Some(fetcher.updated_at().await),
+                None => None,
+            },
+            behavior: Some(self.behavior().to_string()),
+            format: Some(self.format().to_string()),
+            rule_count: Some(self.rules().rule_count),
+            ..ProviderInfo::new(self)
         }
-
-        m.insert("behavior".to_owned(), Box::new(self.behavior().to_string()));
-        m.insert("format".to_owned(), Box::new(self.format().to_string()));
-        m.insert("ruleCount".to_owned(), Box::new(self.rules().rule_count));
-
-        m
     }
 }
 
@@ -779,7 +769,7 @@ mod tests {
         });
 
         assert_ok!(provider.initialize().await);
-        let metadata = serde_json::to_value(provider.as_map().await).unwrap();
+        let metadata = serde_json::to_value(provider.info().await).unwrap();
         assert_eq!(metadata["ruleCount"], 2);
 
         assert!(provider.search(&Session {
@@ -1007,7 +997,7 @@ mod tests {
             ..RuleProviderOptions::for_test("ipcidr-test", RuleSetBehavior::Ipcidr)
         });
         assert_ok!(provider.initialize().await);
-        let metadata = serde_json::to_value(provider.as_map().await).unwrap();
+        let metadata = serde_json::to_value(provider.info().await).unwrap();
         assert_eq!(metadata["ruleCount"], 4);
 
         // IP destination

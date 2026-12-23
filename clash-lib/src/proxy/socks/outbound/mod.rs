@@ -8,7 +8,7 @@ use crate::{
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
+        PlainProxyAPIResponse, ProxyInfo,
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
@@ -16,8 +16,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
+use std::{fmt::Debug, io, sync::Arc};
 use tracing::{debug, trace};
 
 #[derive(Default)]
@@ -267,19 +266,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if let Some(username) = self.opts.user.as_ref() {
-            m.insert("username".to_owned(), Box::new(username.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            username: self.opts.user.clone(),
+            tls: self.opts.tls_client.is_some().then_some(true),
+            ..Default::default()
         }
-        if self.opts.tls_client.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 

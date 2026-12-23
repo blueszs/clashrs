@@ -1,7 +1,4 @@
-use erased_serde::Serialize as ErasedSerialize;
-use std::{
-    collections::HashMap, fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc,
-};
+use std::{fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 
@@ -30,7 +27,7 @@ use shadowquic::{
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 // This is ugly, it may be exposed better by shadowquic in the future
 type SQConn = shadowquic::squic::SQConn<<EndClient as QuicClient>::C>;
@@ -287,23 +284,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.addr.clone()) as _);
-        m.insert(
-            "server-name".to_owned(),
-            Box::new(self.opts.server_name.clone()) as _,
-        );
-        m.insert(
-            "username".to_owned(),
-            Box::new(self.opts.username.clone()) as _,
-        );
-        if !self.opts.alpn.is_empty() {
-            m.insert("alpn".to_owned(), Box::new(self.opts.alpn.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.addr.clone()),
+            server_name: Some(self.opts.server_name.clone()),
+            username: Some(self.opts.username.clone()),
+            alpn: self.opts.alpn.clone(),
+            ..Default::default()
         }
-        m
     }
 }
 

@@ -8,8 +8,7 @@ use crate::{
 use anyhow::Result;
 use async_trait::async_trait;
 
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use wind_core::AppContext;
 use wind_quinn::VarInt;
 use wind_tuic::quinn::outbound::{
@@ -37,7 +36,7 @@ use self::types::{CongestionControl, UdpRelayMode};
 
 use super::{
     ConnectorType, HandlerCommonOptions, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 
 #[derive(Debug, Clone)]
@@ -157,30 +156,20 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        let udp_relay_mode = match &self.opts.udp_relay_mode {
-            crate::proxy::tuic::types::UdpRelayMode::Native => "native",
-            crate::proxy::tuic::types::UdpRelayMode::Quic => "quic",
-        };
-        m.insert(
-            "udp-relay-mode".to_owned(),
-            Box::new(udp_relay_mode.to_string()) as _,
-        );
-        if self.opts.skip_cert_verify {
-            m.insert("skip-cert-verify".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            udp_relay_mode: Some(match &self.opts.udp_relay_mode {
+                crate::proxy::tuic::types::UdpRelayMode::Native => "native",
+                crate::proxy::tuic::types::UdpRelayMode::Quic => "quic",
+            }),
+            skip_cert_verify: self.opts.skip_cert_verify.then_some(true),
+            sni: self.opts.sni.clone(),
+            disable_sni: self.opts.disable_sni.then_some(true),
+            ..Default::default()
         }
-        if let Some(sni) = self.opts.sni.as_ref() {
-            m.insert("sni".to_owned(), Box::new(sni.clone()) as _);
-        }
-        if self.opts.disable_sni {
-            m.insert("disable-sni".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 

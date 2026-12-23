@@ -4,8 +4,8 @@ use crate::{
     app::remote_content_manager::{
         healthcheck::HealthCheck,
         providers::{
-            Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
-            fetcher::Fetcher,
+            Provider, ProviderInfo, ProviderType, ProviderVehicleType,
+            ThreadSafeProviderVehicle, fetcher::Fetcher,
         },
     },
     common::errors::map_io_error,
@@ -16,7 +16,6 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
@@ -232,22 +231,11 @@ impl Provider for ProxySetProvider {
         Ok(())
     }
 
-    async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
-        let mut m: HashMap<String, Box<dyn ESerialize + Send>> = HashMap::new();
-
-        m.insert("name".to_owned(), Box::new(self.name().to_string()));
-        m.insert("type".to_owned(), Box::new(self.typ().to_string()));
-        m.insert(
-            "vehicleType".to_owned(),
-            Box::new(self.vehicle_type().to_string()),
-        );
-
-        m.insert(
-            "updatedAt".to_owned(),
-            Box::new(self.fetcher.updated_at().await),
-        );
-
-        m
+    async fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            updated_at: Some(self.fetcher.updated_at().await),
+            ..ProviderInfo::new(self)
+        }
     }
 }
 

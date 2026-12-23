@@ -10,7 +10,6 @@ mod io;
 use std::{collections::HashMap, fmt::Debug, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use tracing::{debug, info};
 
 pub use self::engine::LoadedPlugin;
@@ -25,7 +24,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-        Plugins,
+        Plugins, ProxyInfo,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
     session::{ProxyName, Session},
@@ -259,18 +258,13 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert(
-            "plugin".to_owned(),
-            Box::new(self.plugin.name().to_owned()) as _,
-        );
-        if let Some(server) = &self.cfg.server {
-            m.insert("server".to_owned(), Box::new(server.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            plugin: Some(self.plugin.name().into()),
+            server: self.cfg.server.clone(),
+            ..Default::default()
         }
-        m
     }
 }
 

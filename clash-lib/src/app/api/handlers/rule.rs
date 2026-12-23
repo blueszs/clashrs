@@ -1,17 +1,19 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
     extract::{Json as JsonBody, Query, State},
-    response::IntoResponse,
     routing::get,
 };
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::app::api::{
-    AppState,
-    handlers::{ApiError, utils::TargetQuery},
+use crate::app::{
+    api::{
+        AppState,
+        handlers::{ApiError, utils::TargetQuery},
+    },
+    router::RuleInfo,
 };
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -32,7 +34,7 @@ struct PreviewRequest {
 #[derive(Serialize)]
 struct PreviewResponse {
     target: String,
-    rule: Option<HashMap<String, Box<dyn erased_serde::Serialize + Send>>>,
+    rule: Option<RuleInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'static str>,
 }
@@ -56,7 +58,7 @@ async fn preview_candidate_rules(
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
     Ok(Json(PreviewResponse {
         target,
-        rule: rule.map(|entry| entry.as_map()),
+        rule: rule.map(|entry| entry.info()),
         source: Some("candidate"),
     }))
 }
@@ -70,18 +72,22 @@ async fn preview_rule(
     let (target, rule) = components.router.match_route(&mut session).await;
     Ok(Json(PreviewResponse {
         target: target.to_owned(),
-        rule: rule.map(|entry| entry.as_map()),
+        rule: rule.map(|entry| entry.info()),
         source: None,
     }))
 }
 
-async fn get_rules(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+#[derive(Serialize)]
+pub(super) struct RulesResponse<T> {
+    pub rules: Vec<T>,
+}
+
+async fn get_rules(
+    State(state): State<Arc<AppState>>,
+) -> Json<RulesResponse<RuleInfo>> {
     let components = state.components();
     let rules = components.router.get_all_rules();
-    let mut r = HashMap::new();
-    r.insert(
-        "rules",
-        rules.iter().map(|r| r.as_map()).collect::<Vec<_>>(),
-    );
-    axum::response::Json(r)
+    Json(RulesResponse {
+        rules: rules.iter().map(|rule| rule.info()).collect(),
+    })
 }

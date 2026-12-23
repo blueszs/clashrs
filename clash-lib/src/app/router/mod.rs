@@ -378,6 +378,19 @@ pub struct RuleEntry {
     preview_line: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+pub struct RuleInfo {
+    #[serde(rename = "type")]
+    typ: String,
+    payload: String,
+    proxy: String,
+    size: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+}
+
 impl RuleEntry {
     pub fn matcher(&self) -> &dyn RuleMatcher {
         self.matcher.as_ref()
@@ -387,17 +400,16 @@ impl RuleEntry {
         self.interface.as_deref()
     }
 
-    pub fn as_map(
-        &self,
-    ) -> HashMap<String, Box<dyn erased_serde::Serialize + Send>> {
-        let mut map = self.matcher.as_map();
-        if let Some(interface) = &self.interface {
-            map.insert("interface".to_string(), Box::new(interface.clone()));
+    /// Describes the rule in API responses.
+    pub fn info(&self) -> RuleInfo {
+        RuleInfo {
+            typ: self.matcher.type_name().to_owned(),
+            payload: self.matcher.payload(),
+            proxy: self.matcher.target().to_owned(),
+            size: self.matcher.size(),
+            interface: self.interface.clone(),
+            preview: self.preview_line.clone(),
         }
-        if let Some(preview_line) = &self.preview_line {
-            map.insert("preview".to_string(), Box::new(preview_line.clone()));
-        }
-        map
     }
 }
 
@@ -627,7 +639,7 @@ mod tests {
             .await?;
         assert_eq!(target, "REJECT");
         let rule = rule.ok_or_else(|| anyhow::anyhow!("missing matching rule"))?;
-        let metadata = serde_json::to_value(rule.as_map())?;
+        let metadata = serde_json::to_value(rule.info())?;
         assert_eq!(metadata["preview"], specific);
 
         let mut tcp = make_session(Network::Tcp);
