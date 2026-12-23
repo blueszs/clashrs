@@ -123,7 +123,7 @@ pub async fn copy_bidirectional(
                 Err(err) => tracker.record_terminal(
                     ConnectStageName::ConnectionEnded,
                     ConnectStageOutcome::Failure,
-                    Some(err.to_string()),
+                    Some(err),
                 ),
             }
             res

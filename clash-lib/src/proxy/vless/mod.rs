@@ -88,10 +88,7 @@ impl Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyTransport,
             transport_started,
-            &wrapped
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::new(err.kind(), err.to_string())),
+            &wrapped,
         );
         let (s, vision_opts) = wrapped?;
 

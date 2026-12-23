@@ -143,7 +143,7 @@ pub async fn handle_tcp(
 ) -> io::Result<()> {
     let result = serve(sess, s, dispatcher.clone(), authenticator).await;
     if let Err(err) = &result {
-        dispatcher.record_failed_connection(sess, &err.to_string());
+        dispatcher.record_failed_connection(sess, err);
     }
     result
 }
@@ -156,11 +156,8 @@ async fn serve(
 ) -> io::Result<()> {
     let mut buf = BytesMut::new();
     let accepted = std::time::Instant::now();
-    sess.connect_diagnostics.record(
-        ConnectStageName::InboundAccepted,
-        accepted,
-        &Ok(()),
-    );
+    sess.connect_diagnostics
+        .record_success(ConnectStageName::InboundAccepted, accepted);
     let handshake_started = std::time::Instant::now();
     let handshake_result = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -174,10 +171,7 @@ async fn serve(
     sess.connect_diagnostics.record(
         ConnectStageName::InboundHandshake,
         handshake_started,
-        &handshake_result
-            .as_ref()
-            .map(|_| ())
-            .map_err(|err| io::Error::other(err.to_string())),
+        &handshake_result,
     );
     let (cmd, dst) = handshake_result?;
 

@@ -192,10 +192,10 @@ impl OutboundHandler for Handler {
             .proxy_stream(stream, sess, resolver)
             .await
             .inspect_err(|err| {
-                sess.connect_diagnostics.record(
+                sess.connect_diagnostics.record_failure(
                     ConnectStageName::ProxyHandshake,
                     handshake_started,
-                    &Err(io::Error::new(err.kind(), err.to_string())),
+                    err,
                 );
             })?;
         Ok(Connected::via(s, self, chain))

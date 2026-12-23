@@ -117,14 +117,7 @@ impl DirectUdpIo {
                 }
             }
             .await;
-            diagnostics.record(
-                ConnectStageName::DestinationDns,
-                started,
-                &result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(|err| io::Error::other(err.to_string())),
-            );
+            diagnostics.record(ConnectStageName::DestinationDns, started, &result);
             result
         })
     }

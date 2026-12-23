@@ -112,7 +112,7 @@ impl Tracker {
         &self,
         name: ConnectStageName,
         outcome: ConnectStageOutcome,
-        error: Option<String>,
+        error: Option<&(dyn std::error::Error + 'static)>,
     ) {
         if !self.terminal_recorded.swap(true, Ordering::AcqRel) {
             self.info

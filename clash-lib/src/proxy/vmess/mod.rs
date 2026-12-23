@@ -173,10 +173,7 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyTransport,
             transport_started,
-            &transport_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
+            &transport_result,
         );
         let stream = transport_result?;
         let handshake_started = std::time::Instant::now();
@@ -184,10 +181,7 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyHandshake,
             handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
+            &handshake_result,
         );
         let s = handshake_result?;
         Ok(Connected::via(s, self, chain))

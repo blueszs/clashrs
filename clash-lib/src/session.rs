@@ -1,4 +1,7 @@
-use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
+use crate::{
+    app::net::OutboundInterface,
+    common::{errors::FailureReason, socket_mark::SocketMark},
+};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -587,6 +590,7 @@ impl Session {
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
     ) {
+        self.connect_diagnostics.start_attempt();
         let attempt = (proxy.identity().clone(), proxy.proto());
         let mut attempted = self
             .attempted_proxies
@@ -616,6 +620,31 @@ pub struct ConnectStage {
     pub outcome: ConnectStageOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<FailureReason>,
+    /// How many proxies had been tried when it was recorded.
+    #[serde(skip)]
+    pub attempt: usize,
+}
+
+impl ConnectStage {
+    fn new(
+        name: ConnectStageName,
+        offset: Duration,
+        duration: Duration,
+        outcome: ConnectStageOutcome,
+        error: Option<&(dyn std::error::Error + 'static)>,
+    ) -> Self {
+        Self {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: duration.as_secs_f64() * 1_000.0,
+            outcome,
+            error: error.map(ToString::to_string),
+            failure_reason: error.map(FailureReason::of),
+            attempt: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -656,12 +685,14 @@ pub struct ConnectDiagnostics(Arc<Mutex<DiagnosticState>>);
 struct DiagnosticState {
     started: Instant,
     stages: Vec<ConnectStage>,
+    attempt: usize,
 }
 
 impl DiagnosticState {
     const MAX_STAGES: usize = 64;
 
-    fn push_stage(&mut self, stage: ConnectStage) {
+    fn push_stage(&mut self, mut stage: ConnectStage) {
+        stage.attempt = self.attempt;
         if self.stages.len() == Self::MAX_STAGES {
             let index = self
                 .stages
@@ -695,32 +726,56 @@ impl ConnectDiagnostics {
         Self(Arc::new(Mutex::new(DiagnosticState {
             started,
             stages: Vec::new(),
+            attempt: 0,
         })))
     }
 
-    pub fn record(
+    fn start_attempt(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt += 1;
+    }
+
+    pub fn record<T, E: std::error::Error + 'static>(
         &self,
         name: ConnectStageName,
         started: Instant,
-        result: &std::io::Result<()>,
+        result: &Result<T, E>,
     ) {
-        let (outcome, error) = match result {
-            Ok(()) => (ConnectStageOutcome::Success, None),
-            Err(err) => (ConnectStageOutcome::Failure, Some(err.to_string())),
-        };
+        match result {
+            Ok(_) => self.record_success(name, started),
+            Err(err) => self.record_failure(name, started, err),
+        }
+    }
+
+    pub fn record_success(&self, name: ConnectStageName, started: Instant) {
+        self.push_timed(name, started, ConnectStageOutcome::Success, None);
+    }
+
+    pub fn record_failure(
+        &self,
+        name: ConnectStageName,
+        started: Instant,
+        error: &(dyn std::error::Error + 'static),
+    ) {
+        self.push_timed(name, started, ConnectStageOutcome::Failure, Some(error));
+    }
+
+    fn push_timed(
+        &self,
+        name: ConnectStageName,
+        started: Instant,
+        outcome: ConnectStageOutcome,
+        error: Option<&(dyn std::error::Error + 'static)>,
+    ) {
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let duration = started.elapsed();
         let offset = state.started.elapsed().saturating_sub(duration);
-        state.push_stage(ConnectStage {
-            name,
-            offset_ms: offset.as_secs_f64() * 1_000.0,
-            duration_ms: duration.as_secs_f64() * 1_000.0,
-            outcome,
-            error,
-        });
+        state.push_stage(ConnectStage::new(name, offset, duration, outcome, error));
     }
 
     pub fn snapshot(&self) -> Vec<ConnectStage> {
@@ -746,6 +801,7 @@ impl ConnectDiagnostics {
         Self(Arc::new(Mutex::new(DiagnosticState {
             started: state.started,
             stages: state.stages.clone(),
+            attempt: state.attempt,
         })))
     }
 
@@ -753,20 +809,20 @@ impl ConnectDiagnostics {
         &self,
         name: ConnectStageName,
         outcome: ConnectStageOutcome,
-        error: Option<String>,
+        error: Option<&(dyn std::error::Error + 'static)>,
     ) {
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let offset = state.started.elapsed();
-        state.push_stage(ConnectStage {
+        state.push_stage(ConnectStage::new(
             name,
-            offset_ms: offset.as_secs_f64() * 1_000.0,
-            duration_ms: 0.0,
+            offset,
+            Duration::ZERO,
             outcome,
             error,
-        });
+        ));
     }
 
     pub fn record_event_at(
@@ -774,20 +830,20 @@ impl ConnectDiagnostics {
         name: ConnectStageName,
         at: Instant,
         outcome: ConnectStageOutcome,
-        error: Option<String>,
+        error: Option<&(dyn std::error::Error + 'static)>,
     ) {
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let offset = at.saturating_duration_since(state.started);
-        state.push_stage(ConnectStage {
+        state.push_stage(ConnectStage::new(
             name,
-            offset_ms: offset.as_secs_f64() * 1_000.0,
-            duration_ms: 0.0,
+            offset,
+            Duration::ZERO,
             outcome,
             error,
-        });
+        ));
     }
 
     /// Returns the offset in ms when this recorded the event, `None` when it
@@ -796,7 +852,7 @@ impl ConnectDiagnostics {
         &self,
         name: ConnectStageName,
         outcome: ConnectStageOutcome,
-        error: Option<String>,
+        error: Option<&(dyn std::error::Error + 'static)>,
     ) -> Option<f64> {
         let mut state = self
             .0
@@ -805,14 +861,15 @@ impl ConnectDiagnostics {
         if state.stages.iter().any(|stage| stage.name == name) {
             return None;
         }
-        let offset_ms = state.started.elapsed().as_secs_f64() * 1_000.0;
-        state.push_stage(ConnectStage {
+        let stage = ConnectStage::new(
             name,
-            offset_ms,
-            duration_ms: 0.0,
+            state.started.elapsed(),
+            Duration::ZERO,
             outcome,
             error,
-        });
+        );
+        let offset_ms = stage.offset_ms;
+        state.push_stage(stage);
         Some(offset_ms)
     }
 }

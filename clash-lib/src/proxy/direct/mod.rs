@@ -89,10 +89,7 @@ impl OutboundHandler for Handler {
                 sess.connect_diagnostics.record(
                     ConnectStageName::DestinationDns,
                     dns_started,
-                    &dns_result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|err| std::io::Error::other(err.to_string())),
+                    &dns_result,
                 );
                 dns_result?
             };
@@ -104,10 +101,7 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::TcpConnect,
             tcp_started,
-            &tcp_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| std::io::Error::other(err.to_string())),
+            &tcp_result,
         );
         let s = tcp_result?;
 

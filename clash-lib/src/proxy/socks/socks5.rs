@@ -3,7 +3,11 @@ use std::net::SocketAddr;
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::{common::errors::new_io_error, proxy::AnyStream, session::SocksAddr};
+use crate::{
+    common::errors::{ProxyError, new_io_error},
+    proxy::AnyStream,
+    session::SocksAddr,
+};
 
 pub const SOCKS5_VERSION: u8 = 0x05;
 
@@ -90,7 +94,7 @@ pub(crate) async fn client_handshake(
         s.read_exact(&mut buf[..2]).await?;
 
         if buf[1] != response_code::SUCCEEDED {
-            return Err(new_io_error("SOCKS5 authentication failed"));
+            return Err(ProxyError::AuthenticationFailed("SOCKS5".into()).into());
         }
     } else if method != auth_methods::NO_AUTH {
         return Err(new_io_error("unsupported SOCKS5 authentication method"));
@@ -134,4 +138,38 @@ pub(crate) async fn client_handshake(
     }
 
     SocksAddr::read_from(s).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::errors::FailureReason;
+
+    #[tokio::test]
+    async fn rejected_credentials_are_an_authentication_failure()
+    -> std::io::Result<()> {
+        let (client, mut server) = tokio::io::duplex(1024);
+        server
+            .write_all(&[
+                SOCKS5_VERSION,
+                auth_methods::USER_PASS,
+                1,
+                response_code::FAILURE,
+            ])
+            .await?;
+        let mut client: AnyStream = Box::new(client);
+        let result = client_handshake(
+            &mut client,
+            &SocksAddr::any_ipv4(),
+            socks_command::CONNECT,
+            Some("user".into()),
+            Some("wrong".into()),
+        )
+        .await;
+        assert_eq!(
+            result.err().map(|err| FailureReason::of(&err)),
+            Some(FailureReason::AuthenticationFailed)
+        );
+        Ok(())
+    }
 }

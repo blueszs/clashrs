@@ -171,7 +171,10 @@ mod tests {
             rule: "Match".into(),
             rule_payload: String::new(),
             error: "connection reset".into(),
-            failure: FailureClass::from_stages(&[], "connection reset"),
+            failure: FailureClass::from_stages(
+                &[],
+                Some(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ),
         }
     }
 

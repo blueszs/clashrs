@@ -91,18 +91,7 @@ pub use options::HandlerCommonOptions;
 #[cfg(test)]
 pub mod mocks;
 
-#[derive(thiserror::Error, Debug)]
-pub enum ProxyError {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("proxy error: {0}")]
-    General(String),
-    #[error("invalid url: {0}")]
-    InvalidUrl(String),
-    #[allow(dead_code)]
-    #[error("socks5 error: {0}")]
-    Socks5(String),
-}
+pub use crate::common::errors::ProxyError;
 
 /// A proxy stream: `AsyncRead + AsyncWrite`, plus an optional
 /// `underlying_socket()` capability.

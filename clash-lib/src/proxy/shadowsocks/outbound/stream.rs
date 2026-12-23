@@ -80,10 +80,7 @@ impl AsyncWrite for ShadowSocksStream {
                 diagnostics.record(
                     ConnectStageName::ProxyHandshake,
                     started,
-                    &result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|e| std::io::Error::new(e.kind(), e.to_string())),
+                    result,
                 );
             }
         }
