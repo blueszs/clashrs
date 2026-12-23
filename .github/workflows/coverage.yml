@@ -51,6 +51,8 @@ jobs:
           CLASH_DOCKER_TEST: ${{ startsWith(matrix.os, 'ubuntu') && 'true' || 'false' }}
           TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
           RUST_LOG: ts_control=debug,ts_runtime=debug,tailscale=debug
+          # Every test binary links the whole library, which link.exe does slowly.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
       - name: Show sccache hits
         if: ${{ !cancelled() }}
