@@ -71,6 +71,16 @@ pub struct Dispatcher {
     default_interface: SharedOutboundInterface,
 }
 
+pub(crate) struct DispatcherOptions {
+    pub outbound_manager: ThreadSafeOutboundManager,
+    pub router: ArcRouter,
+    pub resolver: ThreadSafeDNSResolver,
+    pub mode: RunMode,
+    pub statistics_manager: Arc<Manager>,
+    pub tcp_buffer_size: Option<usize>,
+    pub default_interface: SharedOutboundInterface,
+}
+
 impl Debug for Dispatcher {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dispatcher").finish()
@@ -82,25 +92,17 @@ impl Dispatcher {
         self.manager.record_failed_connection(sess, error);
     }
 
-    pub fn new(
-        outbound_manager: ThreadSafeOutboundManager,
-        router: ArcRouter,
-        resolver: ThreadSafeDNSResolver,
-        mode: RunMode,
-        statistics_manager: Arc<Manager>,
-        tcp_buffer_size: Option<usize>,
-        default_interface: SharedOutboundInterface,
-    ) -> Self {
+    pub(crate) fn new(options: DispatcherOptions) -> Self {
         Self {
-            default_interface,
-            outbound_manager,
-            router,
-            resolver,
-            mode: Arc::new(AtomicU8::new(mode as u8)),
-            manager: statistics_manager,
+            default_interface: options.default_interface,
+            outbound_manager: options.outbound_manager,
+            router: options.router,
+            resolver: options.resolver,
+            mode: Arc::new(AtomicU8::new(options.mode as u8)),
+            manager: options.statistics_manager,
             dial_failures: DialFailures::default(),
             tcp_buffer_size: relay_buffer_size(
-                tcp_buffer_size,
+                options.tcp_buffer_size,
                 cfg!(target_os = "ios"),
             ),
         }
@@ -224,6 +226,8 @@ impl Dispatcher {
             &Ok(()),
         );
 
+        sess.quality_run = self.manager.proxy_quality().run();
+        sess.record_proxy_attempt(handler.as_ref(), None);
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -237,10 +241,6 @@ impl Dispatcher {
                 .map(|_| ())
                 .map_err(|err| std::io::Error::other(err.to_string())),
         );
-        if let Err(err) = &connect_result {
-            self.manager
-                .record_failed_connection(&sess, err.to_string());
-        }
         match connect_result {
             Ok(rhs) => {
                 debug!("remote connection established {}", sess);
@@ -334,11 +334,15 @@ impl Dispatcher {
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
+                let failure = self
+                    .manager
+                    .record_failed_connection(&sess, err.to_string());
                 self.dial_failures.record(
                     &sess,
                     &outbound_name,
                     rule.map(|r| r.matcher()),
                     &err,
+                    failure,
                 );
                 if let Err(e) = lhs.shutdown().await {
                     warn!("error closing local connection {}: {}", sess, e)
@@ -416,6 +420,7 @@ impl Dispatcher {
                 let mut attempt_session = route.sess.clone();
                 attempt_session.connect_diagnostics =
                     route.sess.connect_diagnostics.fork();
+                attempt_session.attempted_proxies = Default::default();
                 let Some(handler) = outbound_handler(
                     &outbound_manager,
                     &route.outbound_name,
@@ -613,7 +618,7 @@ async fn select_outbound<'a>(
 
 /// Picks the outbound name (and matching rule) for `sess`, applying the
 /// rule's interface binding.
-async fn route_session<'a>(
+pub(crate) async fn route_session<'a>(
     sess: &mut Session,
     mode: RunMode,
     router: &'a ArcRouter,
@@ -651,7 +656,7 @@ async fn route_session<'a>(
 
 /// Looks up the handler for `outbound_name`; an unknown name falls back to
 /// DIRECT unless it is a tunnel's fixed proxy.
-async fn outbound_handler(
+pub(crate) async fn outbound_handler(
     mgr: &ThreadSafeOutboundManager,
     outbound_name: &str,
     tunnel: bool,
@@ -671,7 +676,9 @@ async fn outbound_handler(
 
 /// `handler` and the members selected below it. Ends at a plain outbound or at
 /// a group that picks its member on connect.
-async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
+pub(crate) async fn active_chain(
+    handler: &AnyOutboundHandler,
+) -> Vec<AnyOutboundHandler> {
     let mut chain = vec![];
     let mut next = Some(handler.clone());
     while let Some(handler) = next {
@@ -802,7 +809,7 @@ async fn route_udp_flow(
 #[allow(clippy::too_many_arguments)]
 async fn connect_udp_association(
     handler: AnyOutboundHandler,
-    sess: Session,
+    mut sess: Session,
     resolver: ThreadSafeDNSResolver,
     manager: Arc<Manager>,
     dial_failures: DialFailures,
@@ -812,6 +819,8 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
+    sess.quality_run = manager.proxy_quality().run();
+    sess.record_proxy_attempt(handler.as_ref(), None);
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
@@ -826,7 +835,7 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
-            manager.record_failed_connection(&sess, err.to_string());
+            let failure = manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
                 .and_then(|(router, index)| router.rule_at(*index));
@@ -835,6 +844,7 @@ async fn connect_udp_association(
                 handler.name(),
                 rule.map(|r| r.matcher()),
                 &err,
+                failure,
             );
             return;
         }
@@ -976,11 +986,7 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
-                sess.connect_diagnostics.record_event_once(
-                    ConnectStageName::FirstResponseReceived,
-                    ConnectStageOutcome::Success,
-                    None,
-                );
+                tracker.response_received();
                 tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.
@@ -1636,6 +1642,12 @@ mod tests {
             let io =
                 crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
             let mut handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
+            handler
+                .expect_name()
+                .return_const("test outbound".to_owned());
+            handler
+                .expect_proto()
+                .return_const(crate::proxy::OutboundType::Direct);
             handler.expect_connect_datagram().return_once(|_, _| {
                 Ok(crate::proxy::Connected::new(Box::new(io), "test"))
             });
@@ -2123,6 +2135,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                None,
             )
             .await,
         );
@@ -2148,15 +2161,15 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(
-            Arc::new(outbounds),
-            Arc::new(router),
+        let dispatcher = Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
             resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            Default::default(),
-        );
+            mode: RunMode::Rule,
+            statistics_manager: Manager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        });
 
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
@@ -2211,6 +2224,44 @@ mod tests {
         });
         assert_eq!(received().await?, "slow 1");
         assert_eq!(received().await?, "slow 2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diagnostics_route_respects_modes_and_explicit_proxy()
+    -> anyhow::Result<()> {
+        use crate::app::{dns::MockClashResolver, router::Router};
+
+        let router = Arc::new(Router::new(
+            vec!["MATCH,rule-outbound".parse()?],
+            HashMap::new(),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )?);
+        let default_interface = SharedOutboundInterface::default();
+        let cases = [
+            (RunMode::Rule, None, "rule-outbound", true),
+            (RunMode::Direct, None, "DIRECT", false),
+            (RunMode::Global, None, "GLOBAL", false),
+            (RunMode::Rule, Some("fixed-proxy"), "fixed-proxy", false),
+        ];
+
+        for (mode, proxy, expected_target, expected_rule) in cases {
+            let mut session = Session::default();
+            let (target, rule) = route_session(
+                &mut session,
+                mode,
+                &router,
+                &default_interface,
+                proxy,
+            )
+            .await;
+            assert_eq!(target, expected_target);
+            assert_eq!(rule.is_some(), expected_rule);
+        }
         Ok(())
     }
 
@@ -2299,6 +2350,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                None,
             )
             .await,
         );
@@ -2341,15 +2393,15 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(
-            Arc::new(outbounds),
-            Arc::new(router),
+        let dispatcher = Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
             resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            Default::default(),
-        );
+            mode: RunMode::Rule,
+            statistics_manager: Manager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        });
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
         let _close = dispatcher

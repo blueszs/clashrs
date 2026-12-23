@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod config;
 pub mod connection;
+pub mod diagnostic;
 pub mod dns;
 pub mod flows;
 pub mod group;

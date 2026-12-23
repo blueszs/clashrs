@@ -145,7 +145,7 @@ impl Runner for ApiRunner {
                     "/configs",
                     handlers::config::routes(components.clone(), global_state),
                 )
-                .nest("/rules", handlers::rule::routes(components.clone()))
+                .nest("/rules", handlers::rule::routes())
                 .nest("/group", handlers::group::routes(components.clone()))
                 .nest("/proxies", handlers::proxy::routes(components.clone()))
                 .nest(
@@ -162,7 +162,8 @@ impl Runner for ApiRunner {
                 )
                 .nest("/flows", handlers::flows::routes(components.clone()))
                 .nest("/cache", handlers::cache::routes(components.clone()))
-                .nest("/dns", handlers::dns::routes(components));
+                .nest("/dns", handlers::dns::routes(components.clone()))
+                .nest("/diagnostics", handlers::diagnostic::routes());
             let mut router = router
                 .layer(middleware::from_fn(
                     middlewares::fix_json_content_type::fix_content_type,

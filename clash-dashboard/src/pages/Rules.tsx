@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { getRules, getRuleProviders, updateRuleProvider, getRuleProviderRules, matchRuleProvider } from '../lib/api';
+import { getRules, getRuleProviders, updateRuleProvider, getRuleProviderRules, matchRuleProvider, previewCandidateRules } from '../lib/api';
 import { RefreshCw, Search } from 'lucide-react';
 import type { RuleProvider } from '../lib/api';
 import { intlLocale, useI18n } from '../i18n';
@@ -146,6 +146,13 @@ export function Rules() {
   const [search, setSearch] = useState('');
   const [updatingRuleProviders, setUpdatingRuleProviders] = useState<Set<string>>(new Set());
   const [expandedRuleProviders, setExpandedRuleProviders] = useState<Set<string>>(new Set());
+  const [previewHost, setPreviewHost] = useState('example.com');
+  const [previewPort, setPreviewPort] = useState('443');
+  const [previewNetwork, setPreviewNetwork] = useState<'tcp' | 'udp'>('tcp');
+  const [candidateText, setCandidateText] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<{ target: string; rule?: { type: string; payload: string } } | null>(null);
+  const [previewError, setPreviewError] = useState('');
+  const [previewing, setPreviewing] = useState(false);
 
   const { data, isLoading, isError } = useQuery({ queryKey: ['rules'], queryFn: getRules });
   const { data: ruleData, isLoading: ruleIsLoading, isError: ruleIsError } = useQuery({
@@ -155,6 +162,8 @@ export function Rules() {
   });
 
   const rules = data?.rules ?? [];
+  const currentRuleText = rules.map((rule) => rule.preview ?? `${rule.type},${rule.payload},${rule.proxy}`).join('\n');
+  const canPreview = candidateText !== null || data !== undefined;
   const filtered = rules.filter(
     (r) =>
       r.type.toLowerCase().includes(search.toLowerCase()) ||
@@ -190,6 +199,27 @@ export function Rules() {
     }
   }
 
+  async function runPreview(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canPreview) return;
+    const port = Number(previewPort);
+    if (!previewHost.trim() || !Number.isInteger(port) || port < 1 || port > 65535) return;
+    setPreviewing(true);
+    setPreviewError('');
+    setPreviewResult(null);
+    try {
+      const result = await previewCandidateRules(
+        previewHost.trim(), port, previewNetwork,
+        (candidateText ?? currentRuleText).split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+      );
+      setPreviewResult(result);
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
   function getBehaviorStyle(behavior?: string): { background: string; color: string } {
     switch (behavior?.toLowerCase()) {
       case 'domain':    return { background: 'rgba(52,199,89,0.12)',  color: '#34c759' };
@@ -221,6 +251,25 @@ export function Rules() {
           }}
         />
       </div>
+
+      <section className="liquid-glass-card rounded-xl p-4 space-y-3">
+        <div>
+          <h2 className="font-semibold text-[15px]" style={{ color: 'var(--color-text-primary)' }}>{t('rules.previewTitle')}</h2>
+          <p className="text-xs mt-1" style={{ color: 'var(--color-text-tertiary)' }}>{t('rules.previewHint')}</p>
+        </div>
+        <form onSubmit={runPreview} className="space-y-2">
+          <div className="flex flex-wrap gap-2">
+            <input aria-label={t('rules.previewHost')} value={previewHost} onChange={(e) => setPreviewHost(e.target.value)} className="flex-1 min-w-40 px-3 py-2 rounded-lg text-sm" style={{ background: 'var(--color-input-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text-primary)' }} />
+            <input aria-label={t('rules.previewPort')} type="number" min="1" max="65535" value={previewPort} onChange={(e) => setPreviewPort(e.target.value)} className="w-24 px-3 py-2 rounded-lg text-sm" style={{ background: 'var(--color-input-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text-primary)' }} />
+            <select aria-label={t('rules.previewNetwork')} value={previewNetwork} onChange={(e) => setPreviewNetwork(e.target.value as 'tcp' | 'udp')} className="px-3 py-2 rounded-lg text-sm" style={{ background: 'var(--color-input-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text-primary)' }}><option value="tcp">TCP</option><option value="udp">UDP</option></select>
+            <button disabled={previewing || !previewHost.trim() || !canPreview} className="px-4 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-50" style={{ background: '#0071e3' }}>{previewing ? t('rules.previewing') : t('rules.previewRun')}</button>
+          </div>
+          <textarea aria-label={t('rules.candidateRules')} value={candidateText ?? currentRuleText} onChange={(e) => setCandidateText(e.target.value)} rows={4} className="w-full px-3 py-2 rounded-lg font-mono text-xs" style={{ background: 'var(--color-input-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text-primary)' }} />
+          <p className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>{t('rules.candidateRulesHint')}</p>
+        </form>
+        {previewError && <p className="text-sm" style={{ color: '#ff3b30' }}>{previewError}</p>}
+        {previewResult && <div className="rounded-lg px-3 py-2 text-sm" style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-primary)' }}>{t('rules.previewExit')}: <strong>{previewResult.target}</strong>{previewResult.rule && <span className="ml-3">{previewResult.rule.type}: {previewResult.rule.payload}</span>}</div>}
+      </section>
 
       {isLoading ? (
         <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('rules.loadingRules')}</div>

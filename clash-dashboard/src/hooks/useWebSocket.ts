@@ -7,13 +7,18 @@ interface UseWebSocketReturn<T> {
   readyState: ReadyState;
 }
 
-export function useWebSocket<T = unknown>(url: string | null): UseWebSocketReturn<T> {
+export function useWebSocket<T = unknown>(
+  url: string | null,
+  onMessage?: (message: T) => void,
+): UseWebSocketReturn<T> {
   const [lastMessage, setLastMessage] = useState<T | null>(null);
   const [readyState, setReadyState] = useState<ReadyState>('CLOSED');
   const wsRef = useRef<WebSocket | null>(null);
   const retryCount = useRef(0);
   const retryTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unmounted = useRef(false);
+  const onMessageRef = useRef(onMessage);
+  onMessageRef.current = onMessage;
 
   const connect = useCallback(() => {
     if (!url) {
@@ -41,6 +46,7 @@ export function useWebSocket<T = unknown>(url: string | null): UseWebSocketRetur
       try {
         const data = JSON.parse(event.data) as T;
         setLastMessage(data);
+        onMessageRef.current?.(data);
       } catch {
         // ignore parse errors
       }

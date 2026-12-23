@@ -4,9 +4,10 @@ use crate::{
     ArcRunner, Error, Result,
     app::{
         dashboard,
-        dispatcher::{Dispatcher, StatisticsManager},
+        dispatcher::{Dispatcher, DispatcherOptions, StatisticsManager},
         dns,
         dns::{SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
+        events::EventPublisher,
         geo_update::{Database, GeoDatabases},
         http_client::HttpClient,
         inbound::manager::InboundManager,
@@ -42,6 +43,7 @@ enum Activation {
 }
 
 pub struct RuntimeComponents {
+    pub(crate) events: EventPublisher,
     geo_databases: GeoDatabases,
     pub(crate) geo_client: HttpClient,
     pub cache_store: profile::ThreadSafeCacheFile,
@@ -224,6 +226,7 @@ pub(crate) async fn create_components(
     config: InternalConfig,
     active: Option<&RuntimeComponents>,
 ) -> Result<RuntimeComponents> {
+    let events = EventPublisher::default();
     let config_facts = Arc::new(config::internal::facts::ConfigFacts::from(&config));
     let (selection, default_interface) = if config.tun.enable {
         let selection = tun_interface_selection(&config)?;
@@ -352,6 +355,7 @@ pub(crate) async fn create_components(
         outbound_registry.clone(),
         rule_dispatch.clone(),
         Some(default_interface.clone()),
+        events.clone(),
     )
     .await;
 
@@ -369,6 +373,7 @@ pub(crate) async fn create_components(
         config.general.routing_mark,
         config.general.unified_delay,
         default_interface.clone(),
+        events.clone(),
     );
     // An error from here on ends the background tasks that already run.
     let stop_on_error = proxy_health.shutdown_token().clone().drop_guard();
@@ -466,15 +471,21 @@ pub(crate) async fn create_components(
     };
 
     debug!("initializing dispatcher");
-    let dispatcher = Arc::new(Dispatcher::new(
-        outbound_manager.clone(),
-        router.clone(),
-        dns_resolver.clone(),
-        config.general.mode,
-        statistics_manager.clone(),
-        config.experimental.as_ref().and_then(|e| e.tcp_buffer_size),
-        dispatch_interface,
-    ));
+    if active.is_none() {
+        statistics_manager.set_event_publisher(events.clone());
+    }
+    let dispatcher = Arc::new(Dispatcher::new(DispatcherOptions {
+        outbound_manager: outbound_manager.clone(),
+        router: router.clone(),
+        resolver: dns_resolver.clone(),
+        mode: config.general.mode,
+        statistics_manager: statistics_manager.clone(),
+        tcp_buffer_size: config
+            .experimental
+            .as_ref()
+            .and_then(|e| e.tcp_buffer_size),
+        default_interface: dispatch_interface,
+    }));
 
     debug!("initializing authenticator");
     let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));
@@ -515,6 +526,7 @@ pub(crate) async fn create_components(
     stop_on_error.disarm();
     info!("all components initialized");
     Ok(RuntimeComponents {
+        events,
         default_interface,
         disable_keep_alive: config.general.disable_keep_alive,
         geo_databases,

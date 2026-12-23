@@ -74,6 +74,7 @@ pub async fn build_dns_resolver() -> anyhow::Result<Arc<dyn ClashResolver>> {
             Arc::new(RwLock::new(HashMap::new())),
             None,
             None,
+            None,
         )
         .await,
     );

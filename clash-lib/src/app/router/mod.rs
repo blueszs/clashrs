@@ -37,6 +37,7 @@ pub struct Router {
 
     country_mmdb: Option<MmdbLookup>,
     asn_mmdb: Option<MmdbLookup>,
+    geodata: Option<GeoDataLookup>,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
 }
 
@@ -97,6 +98,7 @@ impl Router {
 
             country_mmdb,
             asn_mmdb,
+            geodata,
             rule_providers,
         })
     }
@@ -129,13 +131,50 @@ impl Router {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&RuleEntry>) {
+        let Some(index) = self.match_entries(sess, &self.rules).await else {
+            return (MATCH, None);
+        };
+        let rule = &self.rules[index];
+        (rule.matcher.target(), Some(rule))
+    }
+
+    /// Preview a complete candidate rule list without changing the active
+    /// router or starting outbound connections.
+    pub async fn preview_rules(
+        &self,
+        sess: &mut Session,
+        rules: Vec<RuleType>,
+    ) -> Result<(String, Option<RuleEntry>), Error> {
+        let mut entries = rules
+            .into_iter()
+            .map(|rule| {
+                map_rule_entry(
+                    rule,
+                    self.country_mmdb.clone(),
+                    self.geodata.clone(),
+                    Some(&self.rule_providers),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(index) = self.match_entries(sess, &entries).await else {
+            return Ok((MATCH.to_owned(), None));
+        };
+        let entry = entries.swap_remove(index);
+        Ok((entry.matcher().target().to_owned(), Some(entry)))
+    }
+
+    async fn match_entries(
+        &self,
+        sess: &mut Session,
+        rules: &[RuleEntry],
+    ) -> Option<usize> {
         // Resolve at most once per call: after a failure, later IP rules
         // must not retry, or a DNS outage costs one timeout per rule.
         let mut resolve_attempted = false;
         let mut process_attempted = false;
         self.populate_geo(sess);
 
-        for r in self.rules.iter() {
+        for (index, r) in rules.iter().enumerate() {
             // Resolve IP when needed
             if !resolve_attempted
                 && r.matcher.should_resolve_ip()
@@ -168,11 +207,11 @@ impl Router {
                     r.matcher.target(),
                     r.matcher.type_name()
                 );
-                return (r.matcher.target(), Some(r));
+                return Some(index);
             }
         }
 
-        (MATCH, None)
+        None
     }
 
     /// Attach the country and ASN of the session's IP, if it has one.
@@ -336,6 +375,7 @@ impl Router {
 pub struct RuleEntry {
     matcher: Box<dyn RuleMatcher>,
     interface: Option<String>,
+    preview_line: Option<String>,
 }
 
 impl RuleEntry {
@@ -354,6 +394,9 @@ impl RuleEntry {
         if let Some(interface) = &self.interface {
             map.insert("interface".to_string(), Box::new(interface.clone()));
         }
+        if let Some(preview_line) = &self.preview_line {
+            map.insert("preview".to_string(), Box::new(preview_line.clone()));
+        }
         map
     }
 }
@@ -365,9 +408,12 @@ fn map_rule_entry(
     rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
 ) -> Result<RuleEntry, Error> {
     let interface = rule_type.interface().map(str::to_owned);
+    let preview_line = (!rule_type.preview_line().is_empty())
+        .then(|| rule_type.preview_line().to_owned());
     Ok(RuleEntry {
         matcher: map_rule_type(rule_type, mmdb, geodata, rule_provider_registry)?,
         interface,
+        preview_line,
     })
 }
 
@@ -552,6 +598,56 @@ mod tests {
         session::Session,
         tests::initialize,
     };
+
+    #[tokio::test]
+    async fn diagnostics_preview_matches_candidate_in_order_without_applying_it()
+    -> anyhow::Result<()> {
+        use crate::session::{Network, SocksAddr};
+
+        let router = super::Router::new(
+            vec!["MATCH,DIRECT".parse()?],
+            Default::default(),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )?;
+        let make_session = |network| Session {
+            network,
+            destination: SocksAddr::Domain("example.test".into(), 443),
+            ..Default::default()
+        };
+        let specific = "AND,((DOMAIN,example.test),(NETWORK,UDP)),REJECT";
+        let candidates: Vec<RuleType> =
+            vec![specific.parse()?, "MATCH,PROXY".parse()?];
+
+        let (target, rule) = router
+            .preview_rules(&mut make_session(Network::Udp), candidates.clone())
+            .await?;
+        assert_eq!(target, "REJECT");
+        let rule = rule.ok_or_else(|| anyhow::anyhow!("missing matching rule"))?;
+        let metadata = serde_json::to_value(rule.as_map())?;
+        assert_eq!(metadata["preview"], specific);
+
+        let mut tcp = make_session(Network::Tcp);
+        assert_eq!(router.preview_rules(&mut tcp, candidates).await?.0, "PROXY");
+        let (target, rule) = router
+            .preview_rules(&mut tcp, vec![specific.parse()?])
+            .await?;
+        assert_eq!(target, "MATCH");
+        assert!(rule.is_none());
+
+        let missing_provider = vec!["RULE-SET,missing,REJECT".parse()?];
+        assert!(
+            router
+                .preview_rules(&mut tcp, missing_provider)
+                .await
+                .is_err()
+        );
+        assert_eq!(router.match_route(&mut tcp).await.0, "DIRECT");
+        Ok(())
+    }
 
     #[test]
     fn test_interface_metadata_is_mapped() -> anyhow::Result<()> {

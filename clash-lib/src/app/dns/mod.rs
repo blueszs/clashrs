@@ -53,6 +53,35 @@ pub enum ResolverKind {
     System,
 }
 
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolverStats {
+    pub queries: u64,
+    pub cache_hits: u64,
+    pub upstream_queries: u64,
+    pub failures: u64,
+    pub fallback_queries: u64,
+    pub upstream_duration_us_total: u64,
+}
+
+impl ResolverStats {
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.queries > 0 {
+            self.cache_hits as f64 / self.queries as f64
+        } else {
+            0.0
+        }
+    }
+
+    pub fn upstream_duration_ms_average(&self) -> Option<f64> {
+        (self.upstream_queries > 0).then(|| {
+            self.upstream_duration_us_total as f64
+                / self.upstream_queries as f64
+                / 1_000.0
+        })
+    }
+}
+
 pub type ThreadSafeDNSResolver = Arc<dyn ClashResolver>;
 
 /// A implementation of "anti-poisoning" Resolver
@@ -62,6 +91,9 @@ pub type ThreadSafeDNSResolver = Arc<dyn ClashResolver>;
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ClashResolver: Sync + Send {
+    fn statistics(&self) -> Option<ResolverStats> {
+        None
+    }
     async fn resolve(
         &self,
         host: &str,

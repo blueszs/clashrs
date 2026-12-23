@@ -1,7 +1,9 @@
 use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
+        remote_content_manager::providers::{
+            ProviderVehicleType, proxy_provider::ArcProxyProvider,
+        },
     },
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
@@ -35,6 +37,25 @@ impl Group {
     /// The proxies of all its providers. `touch` marks the providers as used.
     async fn proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
         get_proxies_from_providers(&self.providers, touch).await
+    }
+
+    /// The proxy provider that `proxy` came from; `None` for the config's own
+    /// proxies and groups.
+    async fn provider_of(&self, proxy: &AnyOutboundHandler) -> Option<&str> {
+        for provider in &self.providers {
+            if provider.vehicle_type() == ProviderVehicleType::Compatible {
+                continue;
+            }
+            if provider
+                .proxies()
+                .await
+                .iter()
+                .any(|p| std::sync::Arc::ptr_eq(p, proxy))
+            {
+                return Some(provider.name());
+            }
+        }
+        None
     }
 }
 
@@ -98,6 +119,10 @@ async fn picked<G: SelectingGroup + ?Sized>(
         .pick(sess, udp)
         .await
         .ok_or_else(|| io::Error::other(format!("no proxy found for {name}")))?;
+    sess.record_proxy_attempt(
+        proxy.as_ref(),
+        group.group().provider_of(&proxy).await,
+    );
     debug!("{name} use proxy {}", proxy.name());
     Ok(proxy)
 }

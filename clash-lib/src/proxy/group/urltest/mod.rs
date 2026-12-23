@@ -295,12 +295,11 @@ impl Handler {
             .clone()
     }
 
-    fn set_current(&self, name: &str) {
+    /// The node it replaced, if this changed the current node.
+    fn set_current(&self, name: &str) -> Option<Option<String>> {
         let mut current =
             self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.as_deref() != Some(name) {
-            *current = Some(name.to_owned());
-        }
+        (current.as_deref() != Some(name)).then(|| current.replace(name.to_owned()))
     }
 
     /// Select fastest node, including adaptive tolerance + traffic skip + force
@@ -351,7 +350,9 @@ impl Handler {
 
         // Look the current node up by name. If it was removed (e.g. by a
         // provider refresh), treat it as dead so the fastest node takes over.
-        let (current_fastest_index, current_missing) = match self.current_name() {
+        let current_name = self.current_name();
+        let (current_fastest_index, current_missing) = match current_name.as_deref()
+        {
             None => (0, false),
             Some(name) => match proxies.iter().position(|p| p.name() == name) {
                 Some(index) => (index, false),
@@ -423,7 +424,14 @@ impl Handler {
                     from = %proxies[current_fastest_index].name(),
                     "force_switch: manual test triggered, selecting fastest"
                 );
-                self.set_current(proxies[fastest_index].name());
+                let to = proxies[fastest_index].name();
+                if let Some(Some(from)) = self.set_current(to) {
+                    self.proxy_health.publish_event(
+                        "proxy.group_switched",
+                        crate::app::events::EventSeverity::Info,
+                        serde_json::json!({ "group": self.name(), "from": from, "to": to, "reason": "manual_healthcheck" }),
+                    );
+                }
                 // Reset adaptive state
                 if let Ok(mut state) = self.adaptive_state.lock() {
                     state.rounds_since_switch = 0;
@@ -512,7 +520,7 @@ impl Handler {
         }
 
         let selected = &proxies[selected_index];
-        self.set_current(selected.name());
+        let replaced = self.set_current(selected.name());
         let selected_delay = if selected_index == fastest_index {
             fastest_delay
         } else {
@@ -533,6 +541,19 @@ impl Handler {
                 delay = ?selected_delay,
                 tolerance_ms = effective_tolerance,
                 "switched node"
+            );
+        }
+        if let Some(Some(from)) = replaced {
+            self.proxy_health.publish_event(
+                "proxy.group_switched",
+                crate::app::events::EventSeverity::Info,
+                serde_json::json!({
+                    "group": self.name(),
+                    "from": from,
+                    "to": selected.name(),
+                    "reason": if current_missing { "current_node_missing" } else if current_tripped { "circuit_breaker" } else { "latency" },
+                    "delayMs": u64::try_from(selected_delay.as_millis()).ok(),
+                }),
             );
         }
 
@@ -881,6 +902,7 @@ mod tests {
         ];
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
+        provider.expect_vehicle_type().return_const(crate::app::remote_content_manager::providers::ProviderVehicleType::Compatible);
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
             move || proxies.clone()

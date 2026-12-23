@@ -11,7 +11,7 @@ use hickory_proto::{
     rr::RecordType,
 };
 use http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -36,7 +36,33 @@ pub fn routes(
     let state = DNSState { components };
     Router::new()
         .route("/query", get(query_dns))
+        .route("/stats", get(dns_stats))
         .with_state(state)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DnsStats {
+    #[serde(flatten)]
+    stats: crate::app::dns::ResolverStats,
+    cache_hit_rate: f64,
+    upstream_duration_ms_average: Option<f64>,
+}
+
+async fn dns_stats(State(state): State<DNSState>) -> impl IntoResponse {
+    match state.resolver().statistics() {
+        Some(stats) => Json(DnsStats {
+            cache_hit_rate: stats.cache_hit_rate(),
+            upstream_duration_ms_average: stats.upstream_duration_ms_average(),
+            stats,
+        })
+        .into_response(),
+        None => (
+            StatusCode::NOT_IMPLEMENTED,
+            "DNS statistics are unavailable for the system resolver",
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

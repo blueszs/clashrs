@@ -16,6 +16,7 @@ use crate::app::{
         AppState,
         handlers::{flows::build_flow_records, memory::GetMemoryResponse},
     },
+    events::CoreEvent,
     logging::LogEvent,
 };
 
@@ -37,6 +38,7 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(log))
+        .route("/events", get(events))
         .route("/flows", get(flows))
         .with_state(state)
 }
@@ -128,6 +130,159 @@ async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Respon
     stream_logs(ws, state.log_source_tx.subscribe())
 }
 
+async fn events(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<EventQuery>,
+) -> Response {
+    let events = state.components().events.clone();
+    let rx = events.subscribe();
+    let reader = events.reader();
+    let revoked = events.subscribe_revocation();
+    let since = if query.run_id.as_deref() == Some(events.run_id()) {
+        query.since.unwrap_or(0)
+    } else {
+        0
+    };
+    stream_core_events(ws, rx, reader, revoked, since)
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    since: Option<u64>,
+    run_id: Option<String>,
+}
+
+fn stream_core_events(
+    ws: WebSocketUpgrade,
+    mut rx: Receiver<CoreEvent>,
+    events: crate::app::events::EventReader,
+    mut revoked: tokio::sync::watch::Receiver<bool>,
+    since: u64,
+) -> Response {
+    ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
+        move |mut socket| async move {
+            if *revoked.borrow() {
+                return;
+            }
+            let mut last_id = since;
+            let (history, oldest) = events.replay_after(last_id);
+            if send_event_replay(&mut socket, history, oldest, &mut last_id, &mut revoked)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if *revoked.borrow() {
+                return;
+            }
+            loop {
+                let incoming = tokio::select! {
+                    event = rx.recv() => (Some(event), None),
+                    message = socket.recv() => (None, Some(message)),
+                    _ = revoked.changed() => break,
+                };
+                if let Some(message) = incoming.1 {
+                    match message {
+                        Some(Ok(Message::Ping(payload))) => {
+                            if tokio::select! {
+                                result = socket.send(Message::Pong(payload)) => result.is_err(),
+                                _ = revoked.changed() => true,
+                            } {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_)))
+                        | Some(Ok(Message::Text(_)))
+                        | Some(Ok(Message::Binary(_))) => continue,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    }
+                }
+                let Some(event_result) = incoming.0 else {
+                    continue;
+                };
+                let event = match event_result {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(_)) => {
+                        let (history, oldest) = events.replay_after(last_id);
+                        if send_event_replay(
+                            &mut socket,
+                            history,
+                            oldest,
+                            &mut last_id,
+                            &mut revoked,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        if *revoked.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                if event.id <= last_id {
+                    continue;
+                }
+                last_id = event.id;
+                let Ok(body) = serde_json::to_string(&event) else {
+                    continue;
+                };
+                if tokio::select! {
+                    result = socket.send(Message::Text(body.into())) => result.is_err(),
+                    _ = revoked.changed() => true,
+                } {
+                    break;
+                }
+            }
+        },
+    )
+}
+
+async fn send_event_replay(
+    socket: &mut axum::extract::ws::WebSocket,
+    history: Vec<CoreEvent>,
+    oldest: Option<u64>,
+    last_id: &mut u64,
+    revoked: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), axum::Error> {
+    if let Some(oldest) = oldest
+        && oldest > last_id.saturating_add(1)
+    {
+        let gap = serde_json::json!({
+            "runId": history.first().map(|event| event.run_id.as_str()),
+            "id": oldest - 1,
+            "timestamp": chrono::Utc::now(),
+            "type": "events.gap",
+            "severity": "warning",
+            "source": "event_bus",
+            "data": { "firstAvailableId": oldest },
+        });
+        tokio::select! {
+            result = socket.send(Message::Text(gap.to_string().into())) => result?,
+            _ = revoked.changed() => return Ok(()),
+        }
+        *last_id = oldest - 1;
+    }
+    for event in history {
+        if event.id <= *last_id {
+            continue;
+        }
+        let Ok(body) = serde_json::to_string(&event) else {
+            continue;
+        };
+        tokio::select! {
+            result = socket.send(Message::Text(body.into())) => result?,
+            _ = revoked.changed() => return Ok(()),
+        }
+        *last_id = event.id;
+    }
+    Ok(())
+}
+
 fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {
     ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
         move |mut socket| async move {
@@ -181,6 +336,46 @@ mod tests {
             .await;
         server.abort();
         received
+    }
+
+    #[tokio::test]
+    async fn diagnostics_websocket_reports_gap_before_retained_history()
+    -> anyhow::Result<()> {
+        use crate::app::events::{EventPublisher, EventSeverity};
+
+        let publisher = EventPublisher::new(3);
+        for id in 1..=5 {
+            publisher.publish("test.event", EventSeverity::Info, "test", json!(id));
+        }
+        let run_id = publisher.run_id().to_owned();
+        let handler = move |ws| {
+            stream_core_events(
+                ws,
+                publisher.subscribe(),
+                publisher.reader(),
+                publisher.subscribe_revocation(),
+                1,
+            )
+        };
+        let received =
+            tokio::time::timeout(Duration::from_secs(3), messages(handler, 4))
+                .await??;
+        let frames = received
+            .iter()
+            .map(|body| serde_json::from_str::<serde_json::Value>(body))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0]["type"], "events.gap");
+        assert_eq!(frames[0]["id"], 2);
+        assert_eq!(frames[0]["data"]["firstAvailableId"], 3);
+        for (frame, id) in frames[1..].iter().zip(3..=5) {
+            assert_eq!(frame["runId"], run_id.as_str());
+            assert_eq!(frame["type"], "test.event");
+            assert_eq!(frame["id"], id);
+            assert_eq!(frame["data"], id);
+        }
+        assert_eq!(frames[0]["runId"], run_id.as_str());
+        Ok(())
     }
 
     /// `interval=0` used to panic, which aborts a release build.

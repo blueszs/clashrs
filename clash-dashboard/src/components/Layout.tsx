@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { getVersion } from '../lib/api';
 import {
   LayoutDashboard, Activity, Filter, Terminal,
-  Server, SlidersHorizontal, GitBranch, Shield, Sparkles,
+  Server, SlidersHorizontal, GitBranch, Shield, Sparkles, Stethoscope,
 } from 'lucide-react';
 import logoUrl from '../assets/logo.png';
 import { ThemeToggle } from './ThemeToggle';
@@ -17,6 +17,7 @@ const navItems: { to: string; label: MessageKey; icon: typeof LayoutDashboard; e
   { to: '/proxies', label: 'layout.navProxies', icon: Shield },
   { to: '/rules', label: 'layout.navRules', icon: Filter },
   { to: '/dns', label: 'layout.navDns', icon: Server },
+  { to: '/diagnostics', label: 'layout.navDiagnostics', icon: Stethoscope },
   { to: '/logs', label: 'layout.navLogs', icon: Terminal },
   { to: '/settings', label: 'layout.navSettings', icon: SlidersHorizontal },
 ];

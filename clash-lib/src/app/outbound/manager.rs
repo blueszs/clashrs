@@ -273,6 +273,14 @@ impl OutboundManager {
         r
     }
 
+    pub(crate) async fn proxy_health_status(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> Option<bool> {
+        let effective = crate::app::dispatcher::active_chain(proxy).await.pop()?;
+        self.proxy_health.observed_alive(&effective).await
+    }
+
     async fn apply_common_proxy_fields(
         &self,
         m: &mut HashMap<String, Box<dyn Serialize + Send>>,

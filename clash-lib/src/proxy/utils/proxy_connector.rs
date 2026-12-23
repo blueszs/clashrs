@@ -156,6 +156,7 @@ pub struct ProxyConnector {
     /// The destination that the relay carries. The other addresses it dials
     /// are the servers of its proxies.
     destination: SocksAddr,
+    attempted_proxies: crate::session::AttemptedProxies,
 }
 
 impl ProxyConnector {
@@ -168,6 +169,7 @@ impl ProxyConnector {
             proxy,
             connector,
             destination: relayed.destination.clone(),
+            attempted_proxies: relayed.attempted_proxies.clone(),
         }
     }
 
@@ -205,7 +207,11 @@ impl RemoteConnector for ProxyConnector {
     ) -> std::io::Result<ConnectedStream> {
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
         let resolver = self.resolver(resolver, &destination);
-        let sess = hop_session(Network::Tcp, destination, iface, so_mark);
+        let sess = Session {
+            attempted_proxies: self.attempted_proxies.clone(),
+            ..hop_session(Network::Tcp, destination, iface, so_mark)
+        };
+        sess.record_proxy_attempt(self.proxy.as_ref(), None);
 
         trace!(
             "proxy connector `{}` connecting to {}:{}",
@@ -236,7 +242,11 @@ impl RemoteConnector for ProxyConnector {
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedDatagram> {
         let resolver = self.resolver(resolver, &destination);
-        let sess = hop_session(Network::Udp, destination, iface, so_mark);
+        let sess = Session {
+            attempted_proxies: self.attempted_proxies.clone(),
+            ..hop_session(Network::Udp, destination, iface, so_mark)
+        };
+        sess.record_proxy_attempt(self.proxy.as_ref(), None);
         match &self.connector {
             Some(connector) => {
                 self.proxy

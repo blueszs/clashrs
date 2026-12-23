@@ -43,6 +43,8 @@ impl EnhancedResolver {
     /// Only asks `main`: no policies, cache or fake IPs.
     pub(super) fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
         Self {
+            stats: Default::default(),
+            events: None,
             pending_lookups: Default::default(),
             ipv6: Default::default(),
             hosts: None,
@@ -100,6 +102,7 @@ impl EnhancedResolver {
         outbounds: crate::proxy::utils::OutboundHandlerRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
         interface: Option<SharedOutboundInterface>,
+        events: Option<crate::app::events::EventPublisher>,
     ) -> Self {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
         let main_uses_proxy = uses_proxy(&cfg);
@@ -239,6 +242,8 @@ impl EnhancedResolver {
             });
 
         Self {
+            stats: Default::default(),
+            events,
             pending_lookups: Default::default(),
             ipv6,
             main: make_clients(

@@ -10,6 +10,7 @@ import { Rules } from './pages/Rules';
 import { Logs } from './pages/Logs';
 import { DNS } from './pages/DNS';
 import { Settings } from './pages/Settings';
+import { Diagnostics } from './pages/Diagnostics';
 
 import { I18nProvider } from './i18n';
 
@@ -40,6 +41,7 @@ export default function App() {
               <Route path="rules" element={<Rules />} />
               <Route path="logs" element={<Logs />} />
               <Route path="dns" element={<DNS />} />
+              <Route path="diagnostics" element={<Diagnostics />} />
               <Route path="chat" element={<Suspense><Chat /></Suspense>} />
               <Route path="settings" element={<Settings />} />
             </Route>

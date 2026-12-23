@@ -6,6 +6,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use super::statistics_manager::FailureClass;
 use crate::{app::router::RuleMatcher, session::Session};
 
 /// One failed outbound connect, kept for rule suggestions.
@@ -20,6 +21,8 @@ pub struct DialFailure {
     pub rule: String,
     pub rule_payload: String,
     pub error: String,
+    #[serde(flatten)]
+    pub failure: FailureClass,
 }
 
 /// Recent failures of one dispatcher, so they are about its rules and proxies.
@@ -35,6 +38,7 @@ impl DialFailures {
         outbound: &str,
         rule: Option<&dyn RuleMatcher>,
         error: &dyn std::fmt::Display,
+        failure: FailureClass,
     ) {
         let entry = DialFailure {
             time: Utc::now(),
@@ -45,6 +49,7 @@ impl DialFailures {
             rule: rule.map(|r| r.type_name().to_owned()).unwrap_or_default(),
             rule_payload: rule.map(|r| r.payload()).unwrap_or_default(),
             error: error.to_string(),
+            failure,
         };
         let mut ring = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if ring.len() >= Self::CAP {

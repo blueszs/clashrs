@@ -59,6 +59,7 @@ export interface Rule {
   payload: string;
   proxy: string;
   size?: number;
+  preview?: string;
 }
 
 export interface Connection {
@@ -137,6 +138,9 @@ export interface ConnectionDiagnostic {
   rulePayload?: string;
   asn?: string;
   error?: string;
+  failureStage?: string;
+  failureCategory?: string;
+  failureReason?: string;
   stages?: ConnectStage[];
   connectTrace?: ConnectStage[];
 }
@@ -146,6 +150,77 @@ export interface ConnectionDiagnosticDetail {
   status: 'active' | 'closed' | 'failed';
   stages: ConnectStage[];
   error?: string;
+  failureStage?: string;
+  failureCategory?: string;
+  failureReason?: string;
+}
+
+export interface ProxyQuality {
+  proxyId: string;
+  name: string;
+  provider?: string;
+  type: string;
+  isGroup: boolean;
+  sampleCount: number;
+  successes: number;
+  failures: number;
+  successRate: number;
+  connectSamples: number;
+  connectDurationMsAverage?: number;
+  firstResponseSamples: number;
+  firstResponseMsAverage?: number;
+  lastSuccessAt?: string;
+  lastFailureAt?: string;
+}
+
+export interface ProxyQualityReport {
+  runId: string;
+  startedAt: string;
+  updatedAt?: string;
+  sampleCapacity: number;
+  proxies: ProxyQuality[];
+}
+
+export interface DnsStats {
+  queries: number;
+  cacheHits: number;
+  cacheHitRate: number;
+  upstreamQueries: number;
+  failures: number;
+  fallbackQueries: number;
+  upstreamDurationUsTotal: number;
+  upstreamDurationMsAverage: number | null;
+}
+
+export interface NetworkDiagnostic {
+  host: string;
+  network: string;
+  stages: Array<{
+    name: string;
+    status: string;
+    durationMs: number;
+    address?: string;
+    target?: string;
+    outbound?: string;
+    rule?: { type: string; payload: string };
+    error?: string;
+  }>;
+}
+
+export interface RulePreview {
+  target: string;
+  rule?: { type: string; payload: string };
+  source?: string;
+}
+
+export interface CoreEvent {
+  runId: string;
+  id: number;
+  timestamp: string;
+  type: string;
+  severity: 'info' | 'warning' | 'error';
+  source: string;
+  data: Record<string, unknown>;
 }
 
 export interface TrafficData {
@@ -312,6 +387,17 @@ export const matchRuleProvider = (name: string, target: string) =>
 
 // Rules
 export const getRules = () => request<{ rules: Rule[] }>('/rules');
+export const previewCandidateRules = (host: string, port: number, network: 'tcp' | 'udp', rules: string[]) =>
+  request<RulePreview>('/rules/preview', {
+    method: 'POST',
+    body: JSON.stringify({ host, port, network, rules }),
+  });
+
+// Diagnostics
+export const getProxyQuality = () => request<ProxyQualityReport>('/diagnostics/proxies/quality');
+export const getDnsStats = () => request<DnsStats>('/dns/stats');
+export const diagnoseNetwork = (host: string, port: number, network: 'tcp' | 'udp') =>
+  request<NetworkDiagnostic>(`/diagnostics/network?host=${encodeURIComponent(host)}&port=${port}&network=${network}`);
 
 // Connections
 export const getConnections = () => request<ConnectionsData>('/connections');

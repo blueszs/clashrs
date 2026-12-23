@@ -1,11 +1,34 @@
 use std::{io, time::Duration};
 
-use http::{HeaderMap, header};
+use http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 
 use crate::{
-    app::outbound::manager::ThreadSafeOutboundManager, proxy::AnyOutboundHandler,
+    app::outbound::manager::ThreadSafeOutboundManager,
+    proxy::AnyOutboundHandler,
+    session::{Network, Session, SocksAddr},
 };
+
+/// A destination to route, as the diagnostic endpoints take it.
+#[derive(Deserialize)]
+pub struct TargetQuery {
+    pub host: String,
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub network: Network,
+}
+
+impl TargetQuery {
+    pub fn session(self) -> Result<Session, (StatusCode, String)> {
+        let destination = SocksAddr::try_from((self.host, self.port.unwrap_or(443)))
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        Ok(Session {
+            network: self.network,
+            destination,
+            ..Default::default()
+        })
+    }
+}
 
 /// Shared query-string parameters for all latency-test endpoints.
 #[derive(Deserialize)]
@@ -99,7 +122,64 @@ pub fn is_request_websocket(header: &HeaderMap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_latency_test_url;
+    use super::{
+        Network, SocksAddr, StatusCode, TargetQuery, resolve_latency_test_url,
+    };
+
+    #[test]
+    fn diagnostics_target_preserves_ip_literals_and_applies_defaults()
+    -> anyhow::Result<()> {
+        use serde_json::{from_value, json};
+
+        let cases = [
+            (
+                json!({ "host": "example.test" }),
+                Network::Tcp,
+                SocksAddr::Domain("example.test".into(), 443),
+            ),
+            (
+                json!({ "host": "192.0.2.1", "port": 53, "network": "udp" }),
+                Network::Udp,
+                SocksAddr::Ip("192.0.2.1:53".parse()?),
+            ),
+            (
+                json!({ "host": "2001:db8::1" }),
+                Network::Tcp,
+                SocksAddr::Ip("[2001:db8::1]:443".parse()?),
+            ),
+        ];
+        for (input, network, destination) in cases {
+            let session = from_value::<TargetQuery>(input)?
+                .session()
+                .map_err(|(_, err)| anyhow::anyhow!(err))?;
+            assert_eq!(session.network, network);
+            assert_eq!(session.destination, destination);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_target_checks_domain_size_and_rejects_invalid_network() {
+        use serde_json::{from_value, json};
+
+        let target = |size| TargetQuery {
+            host: "a".repeat(size),
+            port: None,
+            network: Network::Tcp,
+        };
+        assert!(target(255).session().is_ok());
+        assert_eq!(
+            target(256).session().err().map(|(status, _)| status),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert!(
+            from_value::<TargetQuery>(json!({
+                "host": "example.test",
+                "network": "icmp",
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn empty_or_whitespace_group_url_falls_back_to_request_url() {

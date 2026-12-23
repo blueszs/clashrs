@@ -109,7 +109,14 @@ function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow[
             ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.loadingTimeline')}</span>
             : diagnostic.isError
               ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.timelineLoadError')}</span>
-              : <TraceStages stages={diagnostic.data.stages} />}
+              : <>
+                {(diagnostic.data.failureCategory || diagnostic.data.failureStage) && (
+                  <div className="mb-2 text-xs" style={{ color: '#ff3b30' }}>
+                    {diagnostic.data.failureCategory ?? ''}{diagnostic.data.failureStage ? ` · ${diagnostic.data.failureStage.replaceAll('_', ' ')}` : ''}{diagnostic.data.failureReason ? ` · ${diagnostic.data.failureReason.replaceAll('_', ' ')}` : ''}
+                  </div>
+                )}
+                <TraceStages stages={diagnostic.data.stages} />
+              </>}
         </div>
       )}
     </div>

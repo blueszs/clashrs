@@ -93,6 +93,9 @@ fn redact_rule(row: &mut Value, kind: &str, payload: &str) {
         && is_process_rule(ty, value)
     {
         row[payload] = json!("");
+        if let Some(row) = row.as_object_mut() {
+            row.remove("preview");
+        }
     }
 }
 
@@ -1639,8 +1642,11 @@ mod tests {
 
     #[test]
     fn mcp_rule_views_hide_process_conditions_only() {
-        let mut rule =
-            json!({"type": "ProcessPath", "payload": "/home/alice/bin/client"});
+        let mut rule = json!({
+            "type": "ProcessPath",
+            "payload": "/home/alice/bin/client",
+            "preview": "PROCESS-PATH,/home/alice/bin/client,DIRECT",
+        });
         redact_rule(&mut rule, "type", "payload");
         assert_eq!(rule, json!({"type": "ProcessPath", "payload": ""}));
         let mut domain = json!({"type": "Domain", "payload": "example.org"});

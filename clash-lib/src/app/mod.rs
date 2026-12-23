@@ -2,6 +2,7 @@ pub mod api;
 pub mod dashboard;
 pub mod dispatcher;
 pub mod dns;
+pub mod events;
 pub(crate) mod geo_update;
 pub mod geodata;
 pub mod http_client;

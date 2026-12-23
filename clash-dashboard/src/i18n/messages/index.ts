@@ -12,6 +12,7 @@ import { logs } from './logs';
 import { dns } from './dns';
 import { chat } from './chat';
 import { mcp } from './mcp';
+import { diagnostics } from './diagnostics';
 
 const catalog = {
   common,
@@ -27,6 +28,7 @@ const catalog = {
   dns,
   chat,
   mcp,
+  diagnostics,
 };
 
 type Catalog = typeof catalog;

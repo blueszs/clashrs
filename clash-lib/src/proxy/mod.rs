@@ -225,7 +225,7 @@ impl<T> Connected<T> {
 pub type ConnectedStream = Connected<AnyStream>;
 pub type ConnectedDatagram = Connected<AnyDatagram>;
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboundType {
     Shadowsocks,
     Vmess,
@@ -253,6 +253,20 @@ pub enum OutboundType {
 
     Direct,
     Reject,
+}
+
+impl OutboundType {
+    pub fn is_group(self) -> bool {
+        matches!(
+            self,
+            Self::UrlTest
+                | Self::Selector
+                | Self::Relay
+                | Self::LoadBalance
+                | Self::Smart
+                | Self::Fallback
+        )
+    }
 }
 
 impl Display for OutboundType {

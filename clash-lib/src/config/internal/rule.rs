@@ -63,6 +63,7 @@ impl RuleOptions {
 pub struct RuleType {
     kind: RuleKind,
     options: RuleOptions,
+    preview_line: Option<String>,
 }
 
 #[derive(Clone)]
@@ -152,6 +153,7 @@ impl From<RuleKind> for RuleType {
         Self {
             kind,
             options: RuleOptions::default(),
+            preview_line: None,
         }
     }
 }
@@ -312,6 +314,10 @@ impl RuleType {
         &self.options
     }
 
+    pub fn preview_line(&self) -> &str {
+        self.preview_line.as_deref().unwrap_or_default()
+    }
+
     pub fn into_parts(self) -> (RuleKind, RuleOptions) {
         (self.kind, self.options)
     }
@@ -398,6 +404,7 @@ impl RuleType {
         target: &str,
         params: Option<Vec<&str>>,
     ) -> Result<Self, Error> {
+        let source_params = params.clone().unwrap_or_default();
         let options = RuleOptions::parse(params)?;
 
         let kind = match proto {
@@ -537,7 +544,28 @@ impl RuleType {
             )));
         }
 
-        Ok(Self { kind, options })
+        let mut preview_line = if proto == "MATCH" {
+            format!("{proto},{target}")
+        } else {
+            format!("{proto},{payload},{target}")
+        };
+        for param in source_params {
+            preview_line.push(',');
+            preview_line.push_str(param);
+        }
+        // Composite rules may span lines; keep the preview one rule per line.
+        if preview_line.contains('\n') {
+            preview_line = preview_line
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        Ok(Self {
+            kind,
+            options,
+            preview_line: Some(preview_line),
+        })
     }
 }
 
@@ -616,6 +644,20 @@ mod tests {
         ] {
             assert!(process_path_warning(path).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_multiline_composite_previews_as_one_line() -> Result<(), Error> {
+        let rule = RuleType::try_from(
+            "AND,((DOMAIN,example.com),\n  (NETWORK,UDP)),REJECT".to_string(),
+        )?;
+        assert_eq!(
+            rule.preview_line(),
+            "AND,((DOMAIN,example.com), (NETWORK,UDP)),REJECT"
+        );
+        let reparsed = RuleType::try_from(rule.preview_line().to_owned())?;
+        assert_eq!(reparsed.preview_line(), rule.preview_line());
+        Ok(())
     }
 
     #[test]

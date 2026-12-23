@@ -28,4 +28,11 @@ impl AppState {
     pub fn statistics_manager(&self) -> Arc<StatisticsManager> {
         self.components.read().unwrap().statistics_manager.clone()
     }
+
+    pub(crate) fn components(&self) -> Arc<RuntimeComponents> {
+        self.components
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }

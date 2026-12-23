@@ -533,12 +533,22 @@ pub async fn start(
             new_components.apply_runtime_settings().await;
             new_components.start_listeners();
             tokio::task::yield_now().await;
-            *shared_components.write().unwrap() = new_components.clone();
-
-            if new_controller_cfg != current_controller_cfg {
+            new_components.events.clear_history();
+            let restart_controller = new_controller_cfg != current_controller_cfg;
+            if restart_controller {
+                // Drain requests authorized by the old controller policy
+                // before exposing the replacement runtime through shared state.
                 info!("controller config changed, restarting API server");
                 api_runner.shutdown();
                 let _ = api_runner.join().await;
+            }
+            *shared_components.write().unwrap() = new_components.clone();
+            new_components
+                .statistics_manager
+                .set_event_publisher(new_components.events.clone());
+            old_components.events.revoke();
+
+            if restart_controller {
                 let new_api_runner = Arc::new(app::api::ApiRunner::new(
                     new_controller_cfg.clone(),
                     log_tx.clone(),

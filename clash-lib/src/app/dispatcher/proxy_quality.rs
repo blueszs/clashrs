@@ -1,0 +1,399 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::{proxy::OutboundType, session::ProxyRef};
+
+/// Samples kept across all proxies, so memory stays bounded however many
+/// proxies there are.
+#[cfg(target_vendor = "apple")]
+const SAMPLE_CAPACITY: usize = 2048;
+#[cfg(not(target_vendor = "apple"))]
+const SAMPLE_CAPACITY: usize = 16384;
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQuality {
+    pub proxy_id: uuid::Uuid,
+    pub name: String,
+    pub provider: Option<String>,
+    #[serde(rename = "type")]
+    pub proto: OutboundType,
+    pub is_group: bool,
+    pub sample_count: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub success_rate: f64,
+    pub connect_samples: u64,
+    pub connect_duration_ms_average: Option<f64>,
+    pub first_response_samples: u64,
+    pub first_response_ms_average: Option<f64>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_failure_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    connect_duration_ms_total: f64,
+    #[serde(skip)]
+    first_response_ms_total: f64,
+}
+
+impl ProxyQuality {
+    fn new(proxy: &ProxyRef) -> Self {
+        Self {
+            proxy_id: proxy.id,
+            name: proxy.name.clone(),
+            provider: proxy.provider.clone(),
+            proto: proxy.proto,
+            is_group: proxy.proto.is_group(),
+            sample_count: 0,
+            successes: 0,
+            failures: 0,
+            success_rate: 0.0,
+            connect_samples: 0,
+            connect_duration_ms_average: None,
+            first_response_samples: 0,
+            first_response_ms_average: None,
+            last_success_at: None,
+            last_failure_at: None,
+            connect_duration_ms_total: 0.0,
+            first_response_ms_total: 0.0,
+        }
+    }
+
+    fn summary(&self) -> Self {
+        let mut stats = self.clone();
+        stats.sample_count = stats.successes + stats.failures;
+        if stats.sample_count > 0 {
+            stats.success_rate = stats.successes as f64 / stats.sample_count as f64;
+        }
+        stats.connect_duration_ms_average = (stats.connect_samples > 0)
+            .then(|| stats.connect_duration_ms_total / stats.connect_samples as f64);
+        stats.first_response_ms_average =
+            (stats.first_response_samples > 0).then(|| {
+                stats.first_response_ms_total / stats.first_response_samples as f64
+            });
+        stats
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQualitySample {
+    #[serde(skip)]
+    proxy_id: uuid::Uuid,
+    /// The connection.
+    pub id: uuid::Uuid,
+    pub recorded_at: DateTime<Utc>,
+    pub success: bool,
+    pub connect_duration_ms: Option<f64>,
+    pub first_response_ms: Option<f64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQualityReport {
+    /// Changes when the statistics start over, on restart or reload.
+    pub run_id: String,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub sample_capacity: usize,
+    pub proxies: Vec<ProxyQuality>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQualityHistory {
+    pub run_id: String,
+    pub proxy: ProxyQuality,
+    /// Oldest first. Older samples leave the shared ring first.
+    pub samples: Vec<ProxyQualitySample>,
+}
+
+struct State {
+    run_id: String,
+    started_at: DateTime<Utc>,
+    updated_at: Option<DateTime<Utc>>,
+    proxies: HashMap<uuid::Uuid, ProxyQuality>,
+    samples: VecDeque<ProxyQualitySample>,
+}
+
+impl State {
+    fn record(
+        &mut self,
+        proxy: &ProxyRef,
+        connection: uuid::Uuid,
+        connect_ms: Option<f64>,
+        success: bool,
+    ) {
+        let now = Utc::now();
+        let entry = self
+            .proxies
+            .entry(proxy.id)
+            .or_insert_with(|| ProxyQuality::new(proxy));
+        if success {
+            entry.successes += 1;
+            entry.last_success_at = Some(now);
+        } else {
+            entry.failures += 1;
+            entry.last_failure_at = Some(now);
+        }
+        if let Some(duration) = connect_ms {
+            entry.connect_samples += 1;
+            entry.connect_duration_ms_total += duration;
+        }
+        if self.samples.len() >= SAMPLE_CAPACITY {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ProxyQualitySample {
+            proxy_id: proxy.id,
+            id: connection,
+            recorded_at: now,
+            success,
+            connect_duration_ms: connect_ms,
+            first_response_ms: None,
+        });
+        self.updated_at = Some(now);
+    }
+}
+
+/// Connect outcomes per proxy for the current run.
+#[derive(Default)]
+pub struct ProxyQualityStats {
+    /// Bumped with each new run, so writers check it without the lock.
+    run: AtomicU64,
+    state: Mutex<State>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            run_id: String::new(),
+            started_at: Utc::now(),
+            updated_at: None,
+            proxies: HashMap::new(),
+            samples: VecDeque::new(),
+        }
+    }
+}
+
+impl ProxyQualityStats {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state, if `run` is still the current run.
+    fn state_of(&self, run: u64) -> Option<MutexGuard<'_, State>> {
+        let state = self.lock();
+        (run == self.run()).then_some(state)
+    }
+
+    /// The current run, to pass back when recording.
+    pub fn run(&self) -> u64 {
+        self.run.load(Ordering::Acquire)
+    }
+
+    /// Starts over when `run_id` is a new run.
+    pub fn start_run(&self, run_id: &str) {
+        let mut state = self.lock();
+        if state.run_id != run_id {
+            *state = State {
+                run_id: run_id.to_owned(),
+                ..Default::default()
+            };
+            self.run.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Outcomes from an earlier run are dropped.
+    pub fn record(
+        &self,
+        run: u64,
+        proxies: &[ProxyRef],
+        connection: uuid::Uuid,
+        connect_ms: Option<f64>,
+        success: bool,
+    ) {
+        let Some(mut state) = self.state_of(run) else {
+            return;
+        };
+        for proxy in proxies {
+            state.record(proxy, connection, connect_ms, success);
+        }
+    }
+
+    pub fn record_first_response(
+        &self,
+        run: u64,
+        proxies: &[ProxyRef],
+        connection: uuid::Uuid,
+        duration_ms: f64,
+    ) {
+        let Some(mut state) = self.state_of(run) else {
+            return;
+        };
+        for proxy in proxies {
+            let id = proxy.id;
+            let Some(entry) = state.proxies.get_mut(&id) else {
+                continue;
+            };
+            entry.first_response_samples += 1;
+            entry.first_response_ms_total += duration_ms;
+            if let Some(sample) = state
+                .samples
+                .iter_mut()
+                .rev()
+                .find(|s| s.id == connection && s.proxy_id == id)
+            {
+                sample.first_response_ms = Some(duration_ms);
+            }
+        }
+    }
+
+    pub fn report(&self) -> ProxyQualityReport {
+        let state = self.lock();
+        ProxyQualityReport {
+            run_id: state.run_id.clone(),
+            started_at: state.started_at,
+            updated_at: state.updated_at,
+            sample_capacity: SAMPLE_CAPACITY,
+            proxies: state.proxies.values().map(ProxyQuality::summary).collect(),
+        }
+    }
+
+    pub fn history(&self, proxy_id: uuid::Uuid) -> Option<ProxyQualityHistory> {
+        let state = self.lock();
+        let proxy = state.proxies.get(&proxy_id)?.summary();
+        Some(ProxyQualityHistory {
+            run_id: state.run_id.clone(),
+            proxy,
+            samples: state
+                .samples
+                .iter()
+                .filter(|s| s.proxy_id == proxy_id)
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(name: &str, provider: Option<&str>) -> ProxyRef {
+        ProxyRef::new(name, provider, OutboundType::Shadowsocks)
+    }
+
+    #[test]
+    fn same_name_in_two_providers_is_two_proxies() {
+        let stats = ProxyQualityStats::default();
+        stats.start_run("run");
+        let run = stats.run();
+        let a = proxy("hk", Some("a"));
+        let b = proxy("hk", Some("b"));
+        let id = uuid::Uuid::new_v4();
+        stats.record(run, std::slice::from_ref(&a), id, Some(10.0), true);
+        stats.record(run, std::slice::from_ref(&b), id, None, false);
+        assert_eq!(stats.report().proxies.len(), 2);
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.id, proxy("hk", Some("a")).id);
+        let history = stats.history(a.id);
+        assert_eq!(
+            history.map(|h| (h.proxy.successes, h.samples.len())),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn diagnostics_quality_attributes_response_to_latest_attempt_in_current_run()
+    -> anyhow::Result<()> {
+        let stats = ProxyQualityStats::default();
+        let leaf = proxy("node", Some("provider"));
+        let group = ProxyRef::new("group", None, OutboundType::Fallback);
+        let chain = [group.clone(), leaf];
+        let connection = uuid::Uuid::new_v4();
+
+        stats.start_run("old");
+        let old_run = stats.run();
+        stats.record(old_run, &chain, connection, Some(99.0), true);
+        stats.start_run("current");
+        let run = stats.run();
+        stats.record(run, &chain, connection, None, false);
+        stats.record(run, &chain, connection, Some(10.0), true);
+        let later = uuid::Uuid::new_v4();
+        stats.record(run, &chain, later, Some(30.0), true);
+        stats.record_first_response(old_run, &chain, connection, 99.0);
+        stats.record_first_response(run, &chain, connection, 40.0);
+        stats.record_first_response(run, &chain, later, 60.0);
+
+        stats.start_run("current");
+        assert_eq!(stats.run(), run);
+        for proxy in &chain {
+            let history = stats.history(proxy.id).ok_or_else(|| {
+                anyhow::anyhow!("missing history for {}", proxy.name)
+            })?;
+            assert_eq!(history.run_id, "current");
+            let summary = history.proxy;
+            assert_eq!(summary.is_group, proxy.id == group.id);
+            assert_eq!(
+                (summary.sample_count, summary.successes, summary.failures),
+                (3, 2, 1)
+            );
+            assert_eq!(summary.success_rate, 2.0 / 3.0);
+            assert_eq!(summary.connect_samples, 2);
+            assert_eq!(summary.connect_duration_ms_average, Some(20.0));
+            assert_eq!(summary.first_response_samples, 2);
+            assert_eq!(summary.first_response_ms_average, Some(50.0));
+            assert_eq!(
+                history
+                    .samples
+                    .iter()
+                    .map(|s| (s.id, s.success, s.first_response_ms))
+                    .collect::<Vec<_>>(),
+                [
+                    (connection, false, None),
+                    (connection, true, Some(40.0)),
+                    (later, true, Some(60.0)),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn samples_stay_within_capacity_and_old_runs_are_dropped() {
+        let stats = ProxyQualityStats::default();
+        stats.start_run("old");
+        let old = stats.run();
+        stats.start_run("run");
+        let run = stats.run();
+        let p = proxy("p", None);
+        let record = |run| {
+            stats.record(
+                run,
+                std::slice::from_ref(&p),
+                uuid::Uuid::new_v4(),
+                None,
+                true,
+            )
+        };
+        for _ in 0..SAMPLE_CAPACITY + 10 {
+            record(run);
+        }
+        record(old);
+        assert_eq!(
+            stats
+                .history(p.id)
+                .map(|h| (h.proxy.successes, h.samples.len())),
+            Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
+        );
+        stats.start_run("next");
+        assert!(stats.report().proxies.is_empty());
+    }
+}
