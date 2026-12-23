@@ -11,6 +11,8 @@
 os = "ubuntu-latest"
 target = "x86_64-unknown-linux-gnu"
 release-name = "x86_64-unknown-linux-gnu"
+# Coverage runs the tests.
+skip-test = true
 tool = "cross"
 extra-args = "--config=.github/docker-tests.toml -F plus,naive-static,naive-download"
 rustflags = "-Z unstable-options -C linker-features=+lld --cfg tokio_unstable"
@@ -132,6 +134,8 @@ skip-test = true
 os = "windows-latest"
 target = "x86_64-pc-windows-msvc"
 release-name = "x86_64-pc-windows-msvc"
+# Coverage runs the tests.
+skip-test = true
 postfix = ".exe"
 extra-args = "-F plus,naive-static,naive-download"
 nasm = true
@@ -187,6 +191,8 @@ skip-test = true
 os = "macos-15-intel"
 target = "x86_64-apple-darwin"
 release-name = "x86_64-apple-darwin"
+# Coverage runs the tests.
+skip-test = true
 extra-args = "-F plus,naive-static,naive-download"
 
 [[target]]

@@ -31,7 +31,7 @@ jobs:
       ${{ !(github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'chore: bump version to v')) }}
     permissions:
       contents: write
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@ea24813170e1e82f3c42d05a0bcf43e915c6a1a3
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@a0ffa46e298e8871be337d22d01090faf515f228
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
@@ -43,8 +43,10 @@ jobs:
             || '.github/target.toml' }}
       rustflags: ""
       enable-upterm: false
-      enable-sccache: true
-      sccache-max-size: "500M"
+      # Nothing on master compiles with these flags, so there is no cache to reuse,
+      # and saving one would push Coverage's out of the repository's quota.
+      enable-sccache: false
+      enable-rust-cache: false
       build-release: &publishes-release ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) }}
       only-clippy-tests-on-pr: ${{ github.event_name != 'merge_group' }}
       # A failed target should drop the entry from the queue right away.

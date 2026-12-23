@@ -1,5 +1,9 @@
 name: Set up Rust compiler cache
-description: Restore the host target's sccache disk cache using the rust-build workflow's keys.
+description: Restore the host target's sccache disk cache, and save it on master.
+inputs:
+  key-prefix:
+    description: Name of the build. Builds with different compiler flags cannot share a cache.
+    required: true
 runs:
   using: composite
   steps:
@@ -15,18 +19,31 @@ runs:
           Windows) dir="$USERPROFILE/.sccache" ;;
         esac
         echo "dir=$dir" >> "$GITHUB_OUTPUT"
-        echo "target=$host" >> "$GITHUB_OUTPUT"
+        release=$(rustc -vV | sed -n 's/^release: //p' | tr -d '\r')
+        echo "target=$host-$release" >> "$GITHUB_OUTPUT"
         echo "SCCACHE_DIR=$dir" >> "$GITHUB_ENV"
-        echo "SCCACHE_CACHE_SIZE=500M" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        # On Linux the server and its stats are gone with the cross container.
+        echo "SCCACHE_LOG=sccache::compiler=debug" >> "$GITHUB_ENV"
+        echo "SCCACHE_ERROR_LOG=$dir.log" >> "$GITHUB_ENV"
 
+    # Only master saves, as pull requests cannot read each other's caches.
     - uses: actions/cache@v4
+      if: github.ref == 'refs/heads/master'
       with:
         path: ${{ steps.cache.outputs.dir }}
-        key: rust-build-sccache-${{ steps.cache.outputs.target }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.run_id }}
+        key: ${{ inputs.key-prefix }}-sccache-${{ steps.cache.outputs.target }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
-          rust-build-sccache-${{ steps.cache.outputs.target }}-${{ hashFiles('**/Cargo.lock') }}-
-          rust-build-sccache-${{ steps.cache.outputs.target }}-
+          ${{ inputs.key-prefix }}-sccache-${{ steps.cache.outputs.target }}-
+
+    - uses: actions/cache/restore@v4
+      if: github.ref != 'refs/heads/master'
+      with:
+        path: ${{ steps.cache.outputs.dir }}
+        key: ${{ inputs.key-prefix }}-sccache-${{ steps.cache.outputs.target }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ inputs.key-prefix }}-sccache-${{ steps.cache.outputs.target }}-
 
     - uses: taiki-e/install-action@v2
       with:

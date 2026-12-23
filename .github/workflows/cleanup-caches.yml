@@ -2,14 +2,13 @@ name: Cleanup caches
 
 on:
   schedule:
-    # Daily at 03:17 UTC. The reusable build workflow keys sccache caches by
-    # github.run_id, so every run stores a fresh per-target cache and the
-    # repository's cache storage grows until GitHub evicts it.
+    # Daily at 03:17 UTC. Every Cargo.lock change stores a new set of sccache
+    # caches; delete the old ones before they push the new ones out of the quota.
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       retention_days:
-        description: "Delete caches created more than this many days ago"
+        description: "Delete caches last used more than this many days ago"
         required: false
         default: "5"
         type: string
@@ -47,7 +46,7 @@ jobs:
               kept=$((kept + 1))
             fi
           done < <(gh api --paginate "/repos/${repo}/actions/caches?per_page=100" \
-                     --jq '.actions_caches[] | [.id, .created_at] | @tsv')
+                     --jq '.actions_caches[] | [.id, .last_accessed_at] | @tsv')
           {
             echo "### Cache cleanup"
             echo ""

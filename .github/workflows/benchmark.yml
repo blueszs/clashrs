@@ -71,6 +71,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: ./.workflow-actions/.github/actions/setup-sccache
+        with:
+          key-prefix: benchmark
 
       - name: Test the TUN benchmark scripts
         run: |

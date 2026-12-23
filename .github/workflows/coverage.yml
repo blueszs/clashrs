@@ -20,17 +20,22 @@ jobs:
       ${{ !(github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'chore: bump version to v')) }}
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
+      # A failed platform should drop the entry from the queue right away.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         os: >-
-          ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && !contains(github.event.pull_request.labels.*.name, 'ci:full')
-              && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-15-intel", "windows-latest", "ubuntu-latest"]') }}
+          ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+              && fromJSON('["ubuntu-latest"]')
+              || github.event_name == 'merge_group' && fromJSON('["windows-latest", "ubuntu-latest"]')
+              || fromJSON('["macos-15-intel", "windows-latest", "ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: true
 
       - uses: ./.github/actions/setup-sccache
+        with:
+          key-prefix: coverage
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -40,12 +45,18 @@ jobs:
         with:
           tool: cross
           command: "llvm-cov"
-          args: --workspace -F "plus" --codecov --output-path codecov.json
+          args: --workspace -F "plus,naive-static,naive-download" --codecov --output-path codecov.json
         env:
           CROSS_CONTAINER_OPTS: "--network host"
           CLASH_DOCKER_TEST: ${{ startsWith(matrix.os, 'ubuntu') && 'true' || 'false' }}
           TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
           RUST_LOG: ts_control=debug,ts_runtime=debug,tailscale=debug
+
+      - name: Show sccache hits
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          grep -ohE ': Cache (hit|miss)' "$SCCACHE_ERROR_LOG" | sort | uniq -c || true
 
       - name: Upload coverage to Codecov
         if: github.event_name != 'merge_group'

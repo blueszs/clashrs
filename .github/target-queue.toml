@@ -9,6 +9,8 @@
 os = "ubuntu-latest"
 target = "x86_64-unknown-linux-gnu"
 release-name = "x86_64-unknown-linux-gnu"
+# Coverage runs the tests.
+skip-test = true
 tool = "cross"
 # Cronet's archives carry SHT_CREL (LLVM compact relocations), which the image's
 # binutils 2.42 cannot read. x86_64-gnu already defaults to LLD since Rust 1.90,
@@ -45,6 +47,8 @@ extra-args = "--config=.github/docker-tests.toml -F plus,naive-static,naive-down
 os = "windows-latest"
 target = "x86_64-pc-windows-msvc"
 release-name = "x86_64-pc-windows-msvc"
+# Coverage runs the tests.
+skip-test = true
 postfix = ".exe"
 extra-args = "-F plus,naive-static,naive-download"
 nasm = true
