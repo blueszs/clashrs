@@ -55,9 +55,6 @@ mcp:
 
   For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/).
 
-## 💰 Sponsors
-
-- [Fast Access Cloud](https://fast-access.cloud/)
 
 ## 🤝 Contributing & Community
 
