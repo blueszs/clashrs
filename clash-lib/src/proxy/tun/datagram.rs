@@ -111,20 +111,55 @@ pub(crate) async fn handle_inbound_datagram(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, proxy::utils::test_utils::noop::NoopResolver};
+    use crate::{
+        Config,
+        app::{dns::EnhancedResolver, profile::ThreadSafeCacheFile},
+    };
+    use anyhow::Context;
+    use futures::{SinkExt, StreamExt};
+    use hickory_proto::{
+        op::{Message, Query},
+        rr::{Name, RecordType},
+    };
+    use std::time::Duration;
+    use tokio::{sync::mpsc, time::timeout};
 
     #[tokio::test]
-    async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open() {
+    async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open()
+    -> anyhow::Result<()> {
         crate::setup_default_crypto_provider();
-        let cwd = tempfile::tempdir().unwrap();
-        let config = Config::Str("{}".into()).try_parse().unwrap();
+        let cwd = tempfile::tempdir()?;
+        let config = Config::Str("{}".into()).try_parse()?;
         let components =
             crate::create_components(cwd.path().into(), "cache.db", config, None)
-                .await
-                .unwrap();
-        let (_stack, _tcp, udp) = oxi_tun::NetStack::new();
-        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+                .await?;
+
+        // A separate resolver lets us observe the last query reference going
+        // away independently of the dispatcher's own resolver.
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let config = Config::Str(format!(
+            "dns: {{enable: true, nameserver: ['{}']}}",
+            upstream.local_addr()?
+        ))
+        .try_parse()?;
+        let cache = ThreadSafeCacheFile::new(
+            cwd.path().join("dns.db").to_str().context("cache path")?,
+            false,
+        );
+        let resolver = Arc::new(
+            EnhancedResolver::new(
+                config.dns,
+                cache,
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .await,
+        );
         let worker = Arc::downgrade(&resolver);
+        let (stack, _tcp, udp) = oxi_tun::NetStack::new();
+        let (mut input, mut output) = stack.split();
         let mut handler = Box::pin(handle_inbound_datagram(
             udp,
             components.dispatcher,
@@ -133,8 +168,48 @@ mod tests {
             None,
             TunDnsHijack::Udp53,
         ));
-        assert!(futures::poll!(&mut handler).is_pending());
+        let (out, mut sent) = mpsc::channel(1);
+        let (_, mut client) =
+            oxi_tun::UdpSocket::new(mpsc::unbounded_channel().1, out).split();
+        let mut query = Message::query();
+        query.add_query(Query::query(
+            Name::from_ascii("pending.example.")?,
+            RecordType::A,
+        ));
+        let src: std::net::SocketAddr = "192.0.2.1:1234".parse()?;
+        let dst: std::net::SocketAddr = "192.0.2.53:53".parse()?;
+        client.send((query.to_vec()?, src, dst).into()).await?;
+        input
+            .send(sent.recv().await.context("missing query")?)
+            .await?;
+
+        let mut buf = [0; 2048];
+        let (size, peer) = timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                () = &mut handler => anyhow::bail!("UDP handler exited before DNS exchange"),
+                result = upstream.recv_from(&mut buf) => Ok::<_, anyhow::Error>(result?),
+            }
+        }).await??;
+        let received = Message::from_vec(&buf[..size])?;
+        assert_eq!(received.queries, query.queries);
         drop(handler);
-        assert!(worker.upgrade().is_none());
+        // Aborted tasks can retain their resolver until Tokio next polls them.
+        timeout(Duration::from_secs(1), async {
+            while worker.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        let mut late =
+            Message::response(received.metadata.id, received.metadata.op_code);
+        late.add_queries(received.queries);
+        upstream.send_to(&late.to_vec()?, peer).await?;
+        assert!(
+            timeout(Duration::from_millis(100), output.next())
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 }

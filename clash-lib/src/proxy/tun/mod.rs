@@ -1,9 +1,9 @@
+mod bindings;
 mod datagram;
 mod dns;
 mod handler;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests;
-mod network_watch;
 mod options;
 pub(crate) use oxi_tun::validate_device_id;
 pub mod runner;

@@ -13,16 +13,17 @@ use tracing::{error, info};
 #[cfg(unix)]
 use crate::device::ExternalDevice;
 use crate::{
-    Error, HandlerFactory, NetworkChanges, TunOptions,
+    Error, HandlerFactory, NetworkBindings, TunOptions,
     device::{self, Opened},
     forward::run,
+    network_watch::NetworkWatch,
 };
 
 /// Registration stays active through route cleanup. Each forwarding task
 /// subscribes to network changes once, across all stack generations.
 pub trait TunHost: HandlerFactory + Clone {
     type Registration: Send + 'static;
-    type Network: NetworkChanges;
+    type Network: NetworkBindings;
 
     fn register(&self, index: u32) -> Self::Registration;
     fn network_changes(&self) -> Self::Network;
@@ -208,7 +209,7 @@ impl<H: TunHost> Driver for System<H> {
         run(
             device.clone(),
             self.host.clone(),
-            self.host.network_changes(),
+            NetworkWatch::new(self.host.network_changes()),
             cancel,
         )
     }

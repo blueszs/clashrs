@@ -12,12 +12,16 @@ use crate::Error;
 pub(crate) struct TunRunner {
     inner: Tun<ClashHost>,
     #[cfg(test)]
+    pub(super) host: ClashHost,
+    #[cfg(test)]
     activation: tokio::sync::Mutex<()>,
 }
 
 impl TunRunner {
     pub(super) fn with_host(cfg: TunOptions, host: ClashHost) -> Self {
         Self {
+            #[cfg(test)]
+            host: host.clone(),
             #[cfg(test)]
             activation: tokio::sync::Mutex::new(()),
             inner: Tun::new(cfg, host),

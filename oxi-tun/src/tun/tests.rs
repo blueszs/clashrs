@@ -21,8 +21,24 @@ impl TunHost for Host {
     }
 }
 
-impl NetworkChanges for Host {
-    async fn rebound(&mut self) {
+impl NetworkBindings for Host {
+    type Source = Self;
+
+    fn open(&mut self) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    async fn affects_outbound(&self, _: u32) -> bool {
+        false
+    }
+
+    async fn refresh(&mut self, _: bool) -> crate::BindingChange {
+        crate::BindingChange::Unchanged
+    }
+}
+
+impl crate::LinkEvents for Host {
+    async fn next(&mut self) -> io::Result<u32> {
         pending().await
     }
 }

@@ -17,7 +17,7 @@ use tun_rs::{
 };
 use watfaq_netstack::{NetStack, Packet, TcpListener, TcpStream, UdpSocket};
 
-use crate::Error;
+use crate::{Error, NetworkBindings, network_watch::NetworkWatch};
 
 /// The host decides synchronously whether the stream needs a separate
 /// forwarding task, a local session polled by the listener, or neither.
@@ -50,16 +50,11 @@ pub trait HandlerFactory: Send + Sync + 'static {
     fn handler(&self) -> impl Future<Output = Self::Handler> + Send;
 }
 
-/// Resolves after a replacement binding has been published.
-pub trait NetworkChanges: Send + 'static {
-    fn rebound(&mut self) -> impl Future<Output = ()> + Send;
-}
-
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
 pub(crate) async fn run(
     device: Arc<AsyncDevice>,
     host: impl HandlerFactory,
-    network: impl NetworkChanges,
+    network: NetworkWatch<impl NetworkBindings>,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
     forward(
@@ -74,7 +69,7 @@ pub(crate) async fn run(
 async fn forward<D>(
     mut frame: impl FnMut() -> D,
     host: impl HandlerFactory,
-    mut network: impl NetworkChanges,
+    mut network: NetworkWatch<impl NetworkBindings>,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error>
 where

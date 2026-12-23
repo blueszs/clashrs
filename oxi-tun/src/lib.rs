@@ -2,6 +2,7 @@
 
 mod device;
 mod forward;
+mod network_watch;
 mod options;
 mod routes;
 #[cfg(windows)]
@@ -11,7 +12,8 @@ mod tun;
 #[cfg(unix)]
 pub use device::ExternalDevice;
 pub use device::validate_device_id;
-pub use forward::{HandlerFactory, NetworkChanges, TcpAction, TunHandler};
+pub use forward::{HandlerFactory, TcpAction, TunHandler};
+pub use network_watch::{BindingChange, LinkEvents, NetworkBindings};
 #[cfg(windows)]
 pub use options::AdapterDns;
 #[cfg(any(windows, target_os = "linux"))]

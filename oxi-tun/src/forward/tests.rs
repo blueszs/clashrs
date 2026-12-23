@@ -119,11 +119,35 @@ async fn only_consecutive_read_errors_stop_the_device() {
     assert!(matches!(input.next().await, Some(Ok(_))));
 }
 
-struct Rebind(Arc<Notify>);
+#[derive(Clone, Default)]
+struct Rebind {
+    change: Arc<Notify>,
+    published: Arc<std::sync::atomic::AtomicUsize>,
+}
 
-impl NetworkChanges for Rebind {
-    async fn rebound(&mut self) {
-        self.0.notified().await;
+impl crate::LinkEvents for Rebind {
+    async fn next(&mut self) -> io::Result<u32> {
+        self.change.notified().await;
+        Ok(1)
+    }
+}
+
+impl NetworkBindings for Rebind {
+    type Source = Self;
+
+    fn open(&mut self) -> io::Result<Self> {
+        Ok(self.clone())
+    }
+
+    async fn affects_outbound(&self, _: u32) -> bool {
+        true
+    }
+
+    async fn refresh(&mut self, affected: bool) -> crate::BindingChange {
+        assert!(affected);
+        self.published
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::BindingChange::Rebound
     }
 }
 
@@ -143,6 +167,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Probe {
+    binding: usize,
     local: Session,
     forwarded: Session,
     rejected: CancellationToken,
@@ -177,13 +202,16 @@ impl TunHandler for Probe {
     }
 }
 
-struct Host(mpsc::UnboundedSender<Probe>);
+struct Host(mpsc::UnboundedSender<Probe>, Rebind);
 
 impl HandlerFactory for Host {
     type Handler = Probe;
 
     async fn handler(&self) -> Probe {
-        let probe = Probe::default();
+        let probe = Probe {
+            binding: self.1.published.load(std::sync::atomic::Ordering::SeqCst),
+            ..Probe::default()
+        };
         let _ = self.0.send(probe.clone());
         probe
     }
@@ -215,7 +243,7 @@ enum Exit {
 async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
     let (handlers, mut generations) = mpsc::unbounded_channel();
     let (devices, mut inputs) = mpsc::unbounded_channel();
-    let rebind = Arc::new(Notify::new());
+    let rebind = Rebind::default();
     let stop = CancellationToken::new();
     let task = tokio::spawn(forward(
         move || {
@@ -223,13 +251,14 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
             let _ = devices.send(tx);
             MemoryTun::new(rx)
         },
-        Host(handlers),
-        Rebind(rebind.clone()),
+        Host(handlers, rebind.clone()),
+        NetworkWatch::new(rebind.clone()),
         stop.clone(),
     ));
 
-    for first in [true, false] {
+    for generation in 0..3 {
         let probe = generations.recv().await.context("missing handler")?;
+        assert_eq!(probe.binding, generation);
         let input = inputs.recv().await.context("missing device")?;
         input.send(Ok(datagram(b"start")?))?;
         probe.udp.started.cancelled().await;
@@ -243,8 +272,8 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
         probe.forwarded.started.cancelled().await;
         assert!(!probe.local.dropped.is_cancelled());
         assert!(!probe.forwarded.dropped.is_cancelled());
-        if first {
-            rebind.notify_one();
+        if generation < 2 {
+            rebind.change.notify_one();
         } else {
             match exit {
                 Exit::Stop => stop.cancel(),
@@ -262,6 +291,7 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
         input.closed().await;
     }
     let result = task.await?;
+    assert_eq!(Arc::strong_count(&rebind.change), 1);
     match exit {
         Exit::Stop => result?,
         Exit::ReadError => assert!(
@@ -275,7 +305,7 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rebind_and_exit_cancel_tcp_and_udp_sessions() -> anyhow::Result<()> {
     for exit in [Exit::Stop, Exit::ReadError, Exit::Udp] {
         tokio::time::timeout(Duration::from_secs(5), exercise_generations(exit))
@@ -300,7 +330,7 @@ async fn stop_interrupts_pending_handler_creation() -> anyhow::Result<()> {
     let mut runner = std::pin::pin!(forward(
         || MemoryTun::new(mpsc::unbounded_channel().1),
         Waiting(dropped.clone()),
-        Rebind(Arc::new(Notify::new())),
+        NetworkWatch::new(Rebind::default()),
         stop.clone(),
     ));
     assert!(futures::poll!(&mut runner).is_pending());
