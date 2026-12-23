@@ -774,7 +774,7 @@ fn make_outbound_registry(
     for (name, server) in entries {
         let h: Arc<dyn crate::proxy::OutboundHandler> =
             Arc::new(SocksHandler::new(SocksHandlerOptions {
-                name: name.to_string(),
+                name: (*name).into(),
                 common_opts: HandlerCommonOptions::default(),
                 server: server.to_string(),
                 port: 1080,
@@ -2255,7 +2255,7 @@ async fn diagnostics_dns_counts_shared_policy_nameservers_per_resolver()
 async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
     for net in [DNSNetMode::Tcp, DNSNetMode::DoT, DNSNetMode::DoH] {
         let mut proxy = crate::proxy::mocks::MockDummyOutboundHandler::new();
-        proxy.expect_name().return_const("mock".to_owned());
+        proxy.expect_identity().return_const("mock".into());
         proxy
             .expect_connect_stream()
             .returning(|_, _| Err(std::io::ErrorKind::TimedOut.into()));

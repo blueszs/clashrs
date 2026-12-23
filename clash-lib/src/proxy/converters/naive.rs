@@ -177,7 +177,7 @@ mod tests {
              synthetic-user\npassword: synthetic-secret\n{extra}"
         );
         let parsed: OutboundProxyProtocol = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(parsed.name(), "test");
+        assert_eq!(*parsed.name(), "test");
         assert_eq!(parsed.to_string(), "Naive");
         let OutboundProxyProtocol::Naive(config) = parsed else {
             panic!("wrong protocol")

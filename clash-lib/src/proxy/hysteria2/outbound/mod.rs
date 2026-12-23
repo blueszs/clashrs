@@ -20,7 +20,7 @@ use crate::{
         },
         utils::{DialCache, new_udp_socket},
     },
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 use anyhow::anyhow;
 use bytes::{Bytes, BytesMut};
@@ -63,7 +63,7 @@ pub enum Obfs {
 
 #[derive(Clone)]
 pub struct HystOption {
-    pub name: String,
+    pub name: ProxyName,
     pub addr: SocksAddr,
     pub ports: Option<PortGenerator>,
     pub sni: String,
@@ -428,7 +428,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait::async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -455,7 +455,7 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<ConnectedStream> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        Ok(Connected::new(hy_stream, self.name()))
+        Ok(Connected::new(hy_stream, self))
     }
 
     /// connect to remote target via UDP
@@ -469,7 +469,7 @@ impl OutboundHandler for Handler {
             .next_session_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
-        Ok(Connected::new(Box::new(hy_datagram), self.name()))
+        Ok(Connected::new(Box::new(hy_datagram), self))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -869,7 +869,7 @@ mod tests {
         );
 
         let opts = HystOption {
-            name: "test-hysteria".to_owned(),
+            name: "test-hysteria".into(),
             sni: "example.org".to_owned(),
             addr: (ip, port).into(),
             alpn: vec![],
@@ -942,7 +942,7 @@ mod resolve_tests {
     #[tokio::test]
     async fn server_lookup_bypasses_fake_ip() {
         let handler = Handler::new(HystOption {
-            name: "hy2".to_owned(),
+            name: "hy2".into(),
             addr: SocksAddr::Domain("hy2.test".to_owned(), 443),
             ports: None,
             sni: "hy2.test".to_owned(),

@@ -2,7 +2,7 @@ use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fmt::{Debug, Display, Formatter},
@@ -515,32 +515,72 @@ pub struct Session {
     pub(crate) quality_run: u64,
 }
 
-pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
+pub(crate) type AttemptedProxies =
+    Arc<Mutex<Vec<(ProxyName, crate::proxy::OutboundType)>>>;
 
-/// A proxy as told apart in statistics: names are only unique per provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyRef {
-    /// Stable across restarts and reloads.
-    pub id: uuid::Uuid,
+/// Names a proxy or group. Two proxy providers can each have a proxy named
+/// "hk", so a name alone can't tell them apart. A plain string in the config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ProxyName {
     pub name: String,
-    /// The proxy provider it came from; `None` for the config's own proxies.
+    /// `None` for the config's own proxies and groups.
     pub provider: Option<String>,
-    pub proto: crate::proxy::OutboundType,
 }
 
-impl ProxyRef {
-    pub fn new(
-        name: &str,
-        provider: Option<&str>,
-        proto: crate::proxy::OutboundType,
-    ) -> Self {
-        let key = format!("{}\0{name}", provider.unwrap_or_default());
+impl ProxyName {
+    pub fn new(name: &str, provider: Option<&str>) -> Self {
         Self {
-            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
             name: name.to_owned(),
             provider: provider.map(str::to_owned),
-            proto,
         }
+    }
+}
+
+impl std::ops::Deref for ProxyName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Display for ProxyName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<ProxyName> for String {
+    fn from(proxy: ProxyName) -> Self {
+        proxy.name
+    }
+}
+
+impl PartialEq<&str> for ProxyName {
+    fn eq(&self, name: &&str) -> bool {
+        **self == **name
+    }
+}
+
+impl From<&str> for ProxyName {
+    fn from(name: &str) -> Self {
+        Self::new(name, None)
+    }
+}
+
+impl From<String> for ProxyName {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            provider: None,
+        }
+    }
+}
+
+impl<T: crate::proxy::OutboundHandler + ?Sized> From<&T> for ProxyName {
+    fn from(proxy: &T) -> Self {
+        proxy.identity().clone()
     }
 }
 
@@ -548,35 +588,20 @@ impl Session {
     pub(crate) fn record_proxy_attempt(
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
-        provider: Option<&str>,
     ) {
+        let attempt = (proxy.identity().clone(), proxy.proto());
         let mut attempted = self
             .attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attempted
-            .iter()
-            .any(|p| p.name == proxy.name() && p.provider.as_deref() == provider)
-        {
-            attempted.push(ProxyRef::new(proxy.name(), provider, proxy.proto()));
+        if !attempted.contains(&attempt) {
+            attempted.push(attempt);
         }
     }
 
-    /// The attempts that make up `chain`. A name tried more than once, as
-    /// after a retry, is the last attempt with it, since that one connected.
-    pub(crate) fn proxies_in_chain(&self, chain: &[String]) -> Vec<ProxyRef> {
-        let attempted = self
-            .attempted_proxies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        chain
-            .iter()
-            .filter_map(|name| attempted.iter().rev().find(|p| &p.name == name))
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
+    pub(crate) fn attempted_proxies(
+        &self,
+    ) -> Vec<(ProxyName, crate::proxy::OutboundType)> {
         self.attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -908,30 +933,6 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_retried_name_counts_its_last_attempt() {
-        let attempt = |name: &str, provider: &str| {
-            ProxyRef::new(
-                name,
-                Some(provider),
-                crate::proxy::OutboundType::Shadowsocks,
-            )
-        };
-        let sess = Session::default();
-        sess.attempted_proxies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend([
-                attempt("hk", "a"),
-                attempt("other", "a"),
-                attempt("hk", "b"),
-            ]);
-        assert_eq!(
-            sess.proxies_in_chain(&["hk".to_owned()]),
-            [attempt("hk", "b")]
-        );
-    }
 
     #[test]
     fn stage_cap_keeps_the_first_packet_and_response() {

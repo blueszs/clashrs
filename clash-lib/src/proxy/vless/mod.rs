@@ -13,7 +13,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream,
         datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -24,7 +24,7 @@ mod stream;
 mod vision;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -123,7 +123,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -211,7 +211,7 @@ impl OutboundHandler for Handler {
 
         let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -239,7 +239,7 @@ impl OutboundHandler for Handler {
             "vless",
         );
 
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

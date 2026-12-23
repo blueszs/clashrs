@@ -1,16 +1,14 @@
 use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::{
-            ProviderVehicleType, proxy_provider::ArcProxyProvider,
-        },
+        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
     },
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType,
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize;
@@ -27,7 +25,7 @@ pub mod urltest;
 /// What all groups have in common.
 #[derive(Default)]
 pub struct Group {
-    pub name: String,
+    pub name: ProxyName,
     pub icon: Option<String>,
     pub test_url: Option<String>,
     pub providers: Vec<ArcProxyProvider>,
@@ -37,25 +35,6 @@ impl Group {
     /// The proxies of all its providers. `touch` marks the providers as used.
     async fn proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
         get_proxies_from_providers(&self.providers, touch).await
-    }
-
-    /// The proxy provider that `proxy` came from; `None` for the config's own
-    /// proxies and groups.
-    async fn provider_of(&self, proxy: &AnyOutboundHandler) -> Option<&str> {
-        for provider in &self.providers {
-            if provider.vehicle_type() == ProviderVehicleType::Compatible {
-                continue;
-            }
-            if provider
-                .proxies()
-                .await
-                .iter()
-                .any(|p| std::sync::Arc::ptr_eq(p, proxy))
-            {
-                return Some(provider.name());
-            }
-        }
-        None
     }
 }
 
@@ -119,10 +98,7 @@ async fn picked<G: SelectingGroup + ?Sized>(
         .pick(sess, udp)
         .await
         .ok_or_else(|| io::Error::other(format!("no proxy found for {name}")))?;
-    sess.record_proxy_attempt(
-        proxy.as_ref(),
-        group.group().provider_of(&proxy).await,
-    );
+    sess.record_proxy_attempt(proxy.as_ref());
     debug!("{name} use proxy {}", proxy.name());
     Ok(proxy)
 }
@@ -131,7 +107,7 @@ impl<G: SelectingGroup> DialWithConnector for G {}
 
 #[async_trait]
 impl<G: SelectingGroup> OutboundHandler for G {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.group().name
     }
 
@@ -149,7 +125,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let stream = self.open_stream(sess, resolver).await?;
-        Ok(stream.through(self.name()))
+        Ok(stream.through(self))
     }
 
     async fn connect_datagram(
@@ -160,7 +136,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         let proxy = picked(self, sess, true).await?;
         let res = proxy.connect_datagram(sess, resolver).await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through(self.name()))
+        Ok(res?.through(self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -184,7 +160,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
             .connect_stream_with_connector(sess, resolver, connector)
             .await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through_hop(self.name()))
+        Ok(res?.through_hop(self))
     }
 
     async fn connect_datagram_with_connector(
@@ -204,7 +180,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
             .connect_datagram_with_connector(sess, resolver, connector)
             .await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through_hop(self.name()))
+        Ok(res?.through_hop(self))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {

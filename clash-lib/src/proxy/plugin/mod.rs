@@ -28,7 +28,7 @@ use crate::{
         Plugins,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 /// Compiles the plugins a configuration declares. Compiling a large component
@@ -197,7 +197,7 @@ impl DialWithConnector for Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.cfg.name
     }
 
@@ -227,7 +227,7 @@ impl OutboundHandler for Handler {
             .connect_stream(dialer, &sess.destination)
             .await?;
         let chain = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(Connected::via(s, self.name(), chain.unwrap_or_default()))
+        Ok(Connected::via(s, self, chain.unwrap_or_default()))
     }
 
     async fn connect_datagram(
@@ -247,11 +247,7 @@ impl OutboundHandler for Handler {
         }
         let d = instance.connect_datagram(dialer).await?;
         let chain = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(Connected::via(
-            Box::new(d),
-            self.name(),
-            chain.unwrap_or_default(),
-        ))
+        Ok(Connected::via(Box::new(d), self, chain.unwrap_or_default()))
     }
 
     async fn support_connector(&self) -> ConnectorType {

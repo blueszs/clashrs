@@ -87,7 +87,7 @@ mod tests {
         crate::setup_default_crypto_provider();
         let config = OutboundVmess {
             common_opts: CommonConfigOptions {
-                name: "test-vmess-xhttp".to_string(),
+                name: "test-vmess-xhttp".into(),
                 server: "example.com".to_string(),
                 port: 443,
                 ..Default::default()

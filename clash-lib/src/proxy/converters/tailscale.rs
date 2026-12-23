@@ -27,7 +27,7 @@ mod tests {
     #[test]
     fn tailscale_accepts_tsnet_auth_fields() {
         let result = Handler::try_from(OutboundTailscale {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             auth_key: Some("tskey-auth-xxxx".to_owned()),
             client_name: Some("my-app".to_owned()),
             ..Default::default()

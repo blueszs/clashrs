@@ -9,7 +9,7 @@ use crate::{
         ConnectedDatagram, ConnectedStream, ConnectorType, DialWithConnector,
         OutboundHandler, OutboundType,
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 pub struct NoopResolver;
@@ -75,7 +75,7 @@ impl ClashResolver for NoopResolver {
 
 #[derive(Debug)]
 pub struct NoopOutboundHandler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 #[async_trait]
@@ -87,7 +87,7 @@ impl DialWithConnector for NoopOutboundHandler {
 
 #[async_trait]
 impl OutboundHandler for NoopOutboundHandler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 

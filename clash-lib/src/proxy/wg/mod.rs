@@ -16,7 +16,7 @@ use crate::{
     },
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -39,7 +39,7 @@ mod stack;
 mod wireguard;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -57,7 +57,7 @@ pub struct HandlerOptions {
 }
 
 struct Inner {
-    dialer_chain: Vec<String>,
+    dialer_chain: Vec<crate::session::ProxyName>,
     device_manager: Arc<device::DeviceManager>,
     wg_handle: tokio::task::JoinHandle<()>,
     device_manager_handle: tokio::task::JoinHandle<()>,
@@ -252,7 +252,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -320,7 +320,7 @@ impl OutboundHandler for Handler {
         let socket = inner.device_manager.new_tcp_socket(remote).await;
         let chain = inner.dialer_chain.clone();
         let socket = Guarded::new(socket, inner);
-        Ok(Connected::via(Box::new(socket), self.name(), chain))
+        Ok(Connected::via(Box::new(socket), self, chain))
     }
 
     /// connect to remote target via UDP
@@ -340,7 +340,7 @@ impl OutboundHandler for Handler {
             .new_udp_socket(resolver)
             .await
             .with_guard(inner);
-        Ok(Connected::via(Box::new(socket), self.name(), chain))
+        Ok(Connected::via(Box::new(socket), self, chain))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -424,7 +424,7 @@ mod tests {
         let runner = get_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "wg".to_owned(),
+            name: "wg".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or("127.0.0.1".to_owned()),
             port: 10002,

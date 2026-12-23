@@ -30,7 +30,7 @@ use crate::{
         tuic::types::ServerAddr,
         utils::{DialCache, new_udp_socket_blocking},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 use self::types::{CongestionControl, UdpRelayMode};
@@ -42,7 +42,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     pub uuid: Uuid,
@@ -110,7 +110,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -377,7 +377,7 @@ impl Handler {
         .await
         .map_err(|_| anyhow::anyhow!("TUIC stream connect timed out"))?
         .map_err(|e| anyhow::anyhow!("TUIC stream connect: {e}"))?;
-        Ok(proxy::Connected::new(Box::new(io), self.name()))
+        Ok(proxy::Connected::new(Box::new(io), self))
     }
 
     async fn do_connect_datagram(
@@ -387,7 +387,7 @@ impl Handler {
     ) -> Result<ConnectedDatagram> {
         let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
         let quic_udp = datagram::new_datagram(outbound, ctx, sess);
-        Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
+        Ok(proxy::Connected::new(Box::new(quic_udp), self))
     }
 }
 
@@ -427,7 +427,7 @@ mod tests {
         ip: &str,
     ) -> anyhow::Result<HandlerOptions> {
         Ok(HandlerOptions {
-            name: "test-tuic".to_owned(),
+            name: "test-tuic".into(),
             server: server.to_owned(),
             port,
             common_opts: Default::default(),

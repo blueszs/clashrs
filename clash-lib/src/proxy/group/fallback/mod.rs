@@ -145,10 +145,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::{
-            events::EventPublisher,
-            remote_content_manager::providers::ProviderVehicleType,
-        },
+        app::events::EventPublisher,
         proxy::{
             mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
             utils::test_utils::noop::NoopResolver,
@@ -157,7 +154,7 @@ mod tests {
 
     fn member(name: &'static str) -> AnyOutboundHandler {
         let mut proxy = MockDummyOutboundHandler::new();
-        proxy.expect_name().return_const(name.to_owned());
+        proxy.expect_identity().return_const(name.into());
         Arc::new(proxy)
     }
 
@@ -175,13 +172,10 @@ mod tests {
         let proxies = [member("primary"), member("backup")];
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
         provider.expect_proxies().return_const(proxies.to_vec());
         let group = Handler::new(
             Group {
-                name: "fallback".to_owned(),
+                name: "fallback".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },

@@ -10,7 +10,7 @@ use crate::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, direct,
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 pub type OutboundHandlerRegistry = Arc<RwLock<HashMap<String, AnyOutboundHandler>>>;
@@ -26,7 +26,7 @@ pub(crate) static FALLBACK_DIRECT: std::sync::LazyLock<AnyOutboundHandler> =
 /// clients to reference proxy groups and providers that are initialized
 /// after the DNS resolver itself.
 pub struct SharedOutboundHandler {
-    name: String,
+    name: ProxyName,
     registry: OutboundHandlerRegistry,
 }
 
@@ -40,15 +40,21 @@ pub fn direct_only_registry() -> OutboundHandlerRegistry {
 }
 
 impl SharedOutboundHandler {
-    pub fn new(name: String, registry: OutboundHandlerRegistry) -> Self {
-        Self { name, registry }
+    pub fn new(
+        name: impl Into<ProxyName>,
+        registry: OutboundHandlerRegistry,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            registry,
+        }
     }
 
     /// DIRECT is never inserted into the registry. Any other name passed
     /// config validation, so a miss means its group is not loaded yet: fail
     /// rather than dial around it.
     async fn get_inner(&self) -> io::Result<AnyOutboundHandler> {
-        if let Some(h) = self.registry.read().await.get(&self.name).cloned() {
+        if let Some(h) = self.registry.read().await.get(&*self.name).cloned() {
             return Ok(h);
         }
         if self.name == PROXY_DIRECT {
@@ -72,7 +78,7 @@ impl DialWithConnector for SharedOutboundHandler {}
 
 #[async_trait]
 impl OutboundHandler for SharedOutboundHandler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 

@@ -40,7 +40,7 @@ pub struct WireguardTunnel {
     peer: Mutex<Tunn>,
     pub(crate) endpoint: SocketAddr,
     /// The proxies that carry the tunnel.
-    pub(crate) dialer_chain: Vec<String>,
+    pub(crate) dialer_chain: Vec<crate::session::ProxyName>,
     allowed_ips: Vec<IpNet>,
     reserved_bits: [u8; 3],
 

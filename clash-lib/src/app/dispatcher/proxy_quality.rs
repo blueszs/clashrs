@@ -3,11 +3,12 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use portable_atomic::AtomicU64;
 use serde::Serialize;
 
-use crate::{proxy::OutboundType, session::ProxyRef};
+use crate::{proxy::OutboundType, session::ProxyName};
 
 /// Samples kept across all proxies, so memory stays bounded however many
 /// proxies there are.
@@ -19,7 +20,7 @@ const SAMPLE_CAPACITY: usize = 16384;
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyQuality {
-    pub proxy_id: uuid::Uuid,
+    pub proxy_id: String,
     pub name: String,
     pub provider: Option<String>,
     #[serde(rename = "type")]
@@ -39,61 +40,96 @@ pub struct ProxyQuality {
     pub upload_total: u64,
     pub download_total: u64,
     pub active_connections: u64,
-    #[serde(skip)]
-    connect_duration_ms_total: f64,
-    #[serde(skip)]
-    first_response_ms_total: f64,
 }
 
-impl ProxyQuality {
-    fn new(proxy: &ProxyRef) -> Self {
+/// Identifies a proxy in API paths: base64url of `provider\0name`, or of the
+/// name alone without a provider.
+fn proxy_id(proxy: &ProxyName) -> String {
+    URL_SAFE_NO_PAD.encode(match &proxy.provider {
+        Some(provider) => format!("{provider}\0{}", proxy.name),
+        None => proxy.name.clone(),
+    })
+}
+
+/// The proxy that [`proxy_id`] made `id` from.
+pub(crate) fn parse_proxy_id(id: &str) -> Option<ProxyName> {
+    let key = String::from_utf8(URL_SAFE_NO_PAD.decode(id).ok()?).ok()?;
+    Some(match key.split_once('\0') {
+        Some((provider, name)) => ProxyName::new(name, Some(provider)),
+        None => key.into(),
+    })
+}
+
+/// What is counted for one proxy.
+struct Totals {
+    proto: OutboundType,
+    successes: u64,
+    failures: u64,
+    connect_samples: u64,
+    connect_duration_ms: f64,
+    first_response_samples: u64,
+    first_response_ms: f64,
+    last_success_at: Option<DateTime<Utc>>,
+    last_failure_at: Option<DateTime<Utc>>,
+    /// Bytes of closed connections.
+    upload_total: u64,
+    download_total: u64,
+}
+
+impl Totals {
+    fn new(proto: OutboundType) -> Self {
         Self {
-            proxy_id: proxy.id,
-            name: proxy.name.clone(),
-            provider: proxy.provider.clone(),
-            proto: proxy.proto,
-            is_group: proxy.proto.is_group(),
-            sample_count: 0,
+            proto,
             successes: 0,
             failures: 0,
-            success_rate: 0.0,
             connect_samples: 0,
-            connect_duration_ms_average: None,
+            connect_duration_ms: 0.0,
             first_response_samples: 0,
-            first_response_ms_average: None,
+            first_response_ms: 0.0,
             last_success_at: None,
             last_failure_at: None,
             upload_total: 0,
             download_total: 0,
-            active_connections: 0,
-            connect_duration_ms_total: 0.0,
-            first_response_ms_total: 0.0,
         }
     }
 
-    fn summary(&self, live: &LiveTraffic) -> Self {
-        let mut stats = self.clone();
-        if let Some(live) = live.get(&self.proxy_id) {
-            stats.upload_total += live.upload;
-            stats.download_total += live.download;
-            stats.active_connections = live.connections;
+    fn summary(&self, proxy: &ProxyName, live: &LiveTraffic) -> ProxyQuality {
+        let live = live.get(proxy).copied().unwrap_or_default();
+        let average =
+            |total: f64, count: u64| (count > 0).then(|| total / count as f64);
+        let sample_count = self.successes + self.failures;
+        ProxyQuality {
+            proxy_id: proxy_id(proxy),
+            name: proxy.name.clone(),
+            provider: proxy.provider.clone(),
+            proto: self.proto,
+            is_group: self.proto.is_group(),
+            sample_count,
+            successes: self.successes,
+            failures: self.failures,
+            success_rate: average(self.successes as f64, sample_count)
+                .unwrap_or_default(),
+            connect_samples: self.connect_samples,
+            connect_duration_ms_average: average(
+                self.connect_duration_ms,
+                self.connect_samples,
+            ),
+            first_response_samples: self.first_response_samples,
+            first_response_ms_average: average(
+                self.first_response_ms,
+                self.first_response_samples,
+            ),
+            last_success_at: self.last_success_at,
+            last_failure_at: self.last_failure_at,
+            upload_total: self.upload_total + live.upload,
+            download_total: self.download_total + live.download,
+            active_connections: live.connections,
         }
-        stats.sample_count = stats.successes + stats.failures;
-        if stats.sample_count > 0 {
-            stats.success_rate = stats.successes as f64 / stats.sample_count as f64;
-        }
-        stats.connect_duration_ms_average = (stats.connect_samples > 0)
-            .then(|| stats.connect_duration_ms_total / stats.connect_samples as f64);
-        stats.first_response_ms_average =
-            (stats.first_response_samples > 0).then(|| {
-                stats.first_response_ms_total / stats.first_response_samples as f64
-            });
-        stats
     }
 }
 
 /// Traffic of open connections per proxy, which closed totals lack.
-pub type LiveTraffic = HashMap<uuid::Uuid, OpenTraffic>;
+pub type LiveTraffic<'a> = HashMap<&'a ProxyName, OpenTraffic>;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct OpenTraffic {
@@ -106,7 +142,7 @@ pub struct OpenTraffic {
 #[serde(rename_all = "camelCase")]
 pub struct ProxyQualitySample {
     #[serde(skip)]
-    proxy_id: uuid::Uuid,
+    proxy: ProxyName,
     /// The connection.
     pub id: uuid::Uuid,
     pub recorded_at: DateTime<Utc>,
@@ -139,14 +175,14 @@ struct State {
     run_id: String,
     started_at: DateTime<Utc>,
     updated_at: Option<DateTime<Utc>>,
-    proxies: HashMap<uuid::Uuid, ProxyQuality>,
+    proxies: HashMap<ProxyName, Totals>,
     samples: VecDeque<ProxyQualitySample>,
 }
 
 impl State {
     fn record(
         &mut self,
-        proxy: &ProxyRef,
+        (proxy, proto): &(ProxyName, OutboundType),
         connection: uuid::Uuid,
         connect_ms: Option<f64>,
         success: bool,
@@ -154,8 +190,8 @@ impl State {
         let now = Utc::now();
         let entry = self
             .proxies
-            .entry(proxy.id)
-            .or_insert_with(|| ProxyQuality::new(proxy));
+            .entry(proxy.clone())
+            .or_insert_with(|| Totals::new(*proto));
         if success {
             entry.successes += 1;
             entry.last_success_at = Some(now);
@@ -165,13 +201,13 @@ impl State {
         }
         if let Some(duration) = connect_ms {
             entry.connect_samples += 1;
-            entry.connect_duration_ms_total += duration;
+            entry.connect_duration_ms += duration;
         }
         if self.samples.len() >= SAMPLE_CAPACITY {
             self.samples.pop_front();
         }
         self.samples.push_back(ProxyQualitySample {
-            proxy_id: proxy.id,
+            proxy: proxy.clone(),
             id: connection,
             recorded_at: now,
             success,
@@ -234,7 +270,7 @@ impl ProxyQualityStats {
     pub fn record(
         &self,
         run: u64,
-        proxies: &[ProxyRef],
+        proxies: &[(ProxyName, OutboundType)],
         connection: uuid::Uuid,
         connect_ms: Option<f64>,
         success: bool,
@@ -250,25 +286,24 @@ impl ProxyQualityStats {
     pub fn record_first_response(
         &self,
         run: u64,
-        proxies: &[ProxyRef],
+        proxies: &[(ProxyName, OutboundType)],
         connection: uuid::Uuid,
         duration_ms: f64,
     ) {
         let Some(mut state) = self.state_of(run) else {
             return;
         };
-        for proxy in proxies {
-            let id = proxy.id;
-            let Some(entry) = state.proxies.get_mut(&id) else {
+        for (proxy, _) in proxies {
+            let Some(entry) = state.proxies.get_mut(proxy) else {
                 continue;
             };
             entry.first_response_samples += 1;
-            entry.first_response_ms_total += duration_ms;
+            entry.first_response_ms += duration_ms;
             if let Some(sample) = state
                 .samples
                 .iter_mut()
                 .rev()
-                .find(|s| s.id == connection && s.proxy_id == id)
+                .find(|s| s.id == connection && s.proxy == *proxy)
             {
                 sample.first_response_ms = Some(duration_ms);
             }
@@ -279,15 +314,15 @@ impl ProxyQualityStats {
     pub fn record_closed(
         &self,
         run: u64,
-        proxies: &[ProxyRef],
+        proxies: &[(ProxyName, OutboundType)],
         upload: u64,
         download: u64,
     ) {
         let Some(mut state) = self.state_of(run) else {
             return;
         };
-        for proxy in proxies {
-            if let Some(entry) = state.proxies.get_mut(&proxy.id) {
+        for (proxy, _) in proxies {
+            if let Some(entry) = state.proxies.get_mut(proxy) {
                 entry.upload_total += upload;
                 entry.download_total += download;
             }
@@ -296,9 +331,9 @@ impl ProxyQualityStats {
 
     /// `live` gets the run read under the state lock, so a reload cannot
     /// slip in between and mix runs.
-    pub fn report(
+    pub fn report<'a>(
         &self,
-        live: impl FnOnce(u64) -> LiveTraffic,
+        live: impl FnOnce(u64) -> LiveTraffic<'a>,
     ) -> ProxyQualityReport {
         let state = self.lock();
         let live = live(self.run());
@@ -307,24 +342,28 @@ impl ProxyQualityStats {
             started_at: state.started_at,
             updated_at: state.updated_at,
             sample_capacity: SAMPLE_CAPACITY,
-            proxies: state.proxies.values().map(|p| p.summary(&live)).collect(),
+            proxies: state
+                .proxies
+                .iter()
+                .map(|(proxy, totals)| totals.summary(proxy, &live))
+                .collect(),
         }
     }
 
-    pub fn history(
+    pub fn history<'a>(
         &self,
-        proxy_id: uuid::Uuid,
-        live: impl FnOnce(u64) -> LiveTraffic,
+        proxy: &ProxyName,
+        live: impl FnOnce(u64) -> LiveTraffic<'a>,
     ) -> Option<ProxyQualityHistory> {
         let state = self.lock();
-        let proxy = state.proxies.get(&proxy_id)?.summary(&live(self.run()));
+        let totals = state.proxies.get(proxy)?;
         Some(ProxyQualityHistory {
             run_id: state.run_id.clone(),
-            proxy,
+            proxy: totals.summary(proxy, &live(self.run())),
             samples: state
                 .samples
                 .iter()
-                .filter(|s| s.proxy_id == proxy_id)
+                .filter(|s| s.proxy == *proxy)
                 .cloned()
                 .collect(),
         })
@@ -335,8 +374,26 @@ impl ProxyQualityStats {
 mod tests {
     use super::*;
 
-    fn proxy(name: &str, provider: Option<&str>) -> ProxyRef {
-        ProxyRef::new(name, provider, OutboundType::Shadowsocks)
+    fn proxy(name: &str, provider: Option<&str>) -> (ProxyName, OutboundType) {
+        (ProxyName::new(name, provider), OutboundType::Shadowsocks)
+    }
+
+    #[test]
+    fn a_proxy_id_names_its_proxy_in_a_url() {
+        for proxy in [
+            ProxyName::new("香港 01/?>", Some("sub-a")),
+            ProxyName::new("香港 01/?>", Some("sub-b")),
+            ProxyName::from("香港 01/?>"),
+        ] {
+            let id = proxy_id(&proxy);
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            );
+            assert_eq!(parse_proxy_id(&id), Some(proxy));
+        }
+        assert_eq!(parse_proxy_id("not base64!"), None);
+        assert_eq!(parse_proxy_id("_w"), None, "not UTF-8");
     }
 
     #[test]
@@ -350,9 +407,7 @@ mod tests {
         stats.record(run, std::slice::from_ref(&a), id, Some(10.0), true);
         stats.record(run, std::slice::from_ref(&b), id, None, false);
         assert_eq!(stats.report(|_| LiveTraffic::new()).proxies.len(), 2);
-        assert_ne!(a.id, b.id);
-        assert_eq!(a.id, proxy("hk", Some("a")).id);
-        let history = stats.history(a.id, |_| LiveTraffic::new());
+        let history = stats.history(&a.0, |_| LiveTraffic::new());
         assert_eq!(
             history.map(|h| (h.proxy.successes, h.samples.len())),
             Some((1, 1))
@@ -364,7 +419,7 @@ mod tests {
     -> anyhow::Result<()> {
         let stats = ProxyQualityStats::default();
         let leaf = proxy("node", Some("provider"));
-        let group = ProxyRef::new("group", None, OutboundType::Fallback);
+        let group = (ProxyName::from("group"), OutboundType::Fallback);
         let chain = [group.clone(), leaf];
         let connection = uuid::Uuid::new_v4();
 
@@ -383,14 +438,13 @@ mod tests {
 
         stats.start_run("current");
         assert_eq!(stats.run(), run);
-        for proxy in &chain {
-            let history =
-                stats.history(proxy.id, |_| LiveTraffic::new()).ok_or_else(
-                    || anyhow::anyhow!("missing history for {}", proxy.name),
-                )?;
+        for (proxy, _) in &chain {
+            let history = stats
+                .history(proxy, |_| LiveTraffic::new())
+                .ok_or_else(|| anyhow::anyhow!("missing history for {proxy}"))?;
             assert_eq!(history.run_id, "current");
             let summary = history.proxy;
-            assert_eq!(summary.is_group, proxy.id == group.id);
+            assert_eq!(summary.is_group, *proxy == group.0);
             assert_eq!(
                 (summary.sample_count, summary.successes, summary.failures),
                 (3, 2, 1)
@@ -434,7 +488,7 @@ mod tests {
         let report = stats.report(|r| {
             asked = Some(r);
             LiveTraffic::from([(
-                p.id,
+                &p.0,
                 OpenTraffic {
                     upload: 10,
                     download: 20,
@@ -476,7 +530,7 @@ mod tests {
         record(old);
         assert_eq!(
             stats
-                .history(p.id, |_| LiveTraffic::new())
+                .history(&p.0, |_| LiveTraffic::new())
                 .map(|h| (h.proxy.successes, h.samples.len())),
             Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
         );

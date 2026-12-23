@@ -135,7 +135,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                     String::from(PROXY_DIRECT),
                     OutboundProxy::ProxyServer(OutboundProxyProtocol::Direct(
                         OutboundDirect {
-                            name: PROXY_DIRECT.to_string(),
+                            name: PROXY_DIRECT.into(),
                         },
                     )),
                 ),
@@ -143,13 +143,13 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                     String::from(PROXY_REJECT),
                     OutboundProxy::ProxyServer(OutboundProxyProtocol::Reject(
                         OutboundReject {
-                            name: PROXY_REJECT.to_string(),
+                            name: PROXY_REJECT.into(),
                         },
                     )),
                 ),
             ]),
             |mut rv, protocol| {
-                let name = protocol.name().to_owned();
+                let name = protocol.name().to_string();
                 if rv.contains_key(name.as_str()) {
                     return Err(Error::InvalidConfig(format!(
                         "duplicated proxy name: {name}"

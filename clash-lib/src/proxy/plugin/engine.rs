@@ -246,7 +246,7 @@ pub struct DialerInner {
     pub closed: CancellationToken,
     /// The proxies that carry the plugin's connections. Empty if those differ:
     /// the host can't tell which one the plugin uses.
-    pub chain: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    pub chain: Arc<std::sync::Mutex<Option<Vec<crate::session::ProxyName>>>>,
 }
 
 impl DialerInner {

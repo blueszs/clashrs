@@ -14,7 +14,7 @@ use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 use super::{
@@ -23,7 +23,7 @@ use super::{
 };
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     pub udp: bool,
@@ -336,7 +336,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -380,7 +380,7 @@ impl OutboundHandler for Handler {
         .map_err(timed_out)
         .flatten()
         .inspect_err(|_| engine.dial_failed())?;
-        Ok(Connected::new(Box::new(io), self.name()))
+        Ok(Connected::new(Box::new(io), self))
     }
 
     async fn connect_datagram(
@@ -411,7 +411,7 @@ impl OutboundHandler for Handler {
                 deadline,
                 self.cancel.child_token(),
             )),
-            self.name(),
+            self,
         ))
     }
 

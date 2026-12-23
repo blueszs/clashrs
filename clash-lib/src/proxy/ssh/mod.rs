@@ -29,7 +29,7 @@ use crate::{
     common::errors::new_io_error,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 use super::{
@@ -42,7 +42,7 @@ impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
 
 #[derive(Debug)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -163,7 +163,7 @@ fn has_hardware_aes() -> bool {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -297,11 +297,7 @@ impl OutboundHandler for Handler {
             io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
         })?
         .map_err(io::Error::other)?;
-        Ok(Connected::via(
-            Box::new(channel.into_stream()),
-            self.name(),
-            chain,
-        ))
+        Ok(Connected::via(Box::new(channel.into_stream()), self, chain))
     }
 
     /// connect to remote target via UDP
@@ -588,7 +584,7 @@ mod tests {
         };
 
         let opts = HandlerOptions {
-            name: "test-ssh".to_owned(),
+            name: "test-ssh".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 2222,

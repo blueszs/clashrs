@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::app::{
     api::{AppState, handlers::utils::TargetQuery},
-    dispatcher::{outbound_handler, route_session},
+    dispatcher::{outbound_handler, proxy_quality::parse_proxy_id, route_session},
 };
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -26,9 +26,11 @@ async fn proxy_quality(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 
 async fn proxy_quality_history(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.statistics_manager().proxy_quality_history(id) {
+    match parse_proxy_id(&id)
+        .and_then(|proxy| state.statistics_manager().proxy_quality_history(&proxy))
+    {
         Some(history) => Json(history).into_response(),
         None => axum::http::StatusCode::NOT_FOUND.into_response(),
     }

@@ -624,7 +624,7 @@ async fn dials_go_through_the_dialer_proxy() {
         ..Default::default()
     };
     let opened = h.connect_stream(&sess, resolver()).await.unwrap();
-    assert_eq!(opened.chain, [h.name(), "upstream"]);
+    assert_eq!(opened.names(), [h.name(), "upstream"]);
     let mut s = opened.io;
     s.write_all(b"ping").await.unwrap();
     let mut got = [0; 4];
@@ -652,7 +652,7 @@ async fn dials_over_different_proxies_name_none() -> std::io::Result<()> {
     };
     dialer.opened(Connected::new((), "a"));
     dialer.opened(Connected::new((), "a"));
-    assert_eq!(chain(), Some(vec!["a".to_owned()]));
+    assert_eq!(chain(), Some(vec!["a".into()]));
     dialer.opened(Connected::new((), "b"));
     dialer.opened(Connected::new((), "b"));
     assert_eq!(chain(), Some(vec![]));

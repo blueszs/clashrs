@@ -43,8 +43,8 @@ impl OutboundProxyProtocol {
         plugins: &Plugins,
     ) -> Result<AnyOutboundHandler, Error> {
         Ok(match self {
-            Self::Direct(d) => Arc::new(direct::Handler::new(&d.name)),
-            Self::Reject(r) => Arc::new(reject::Handler::new(&r.name)),
+            Self::Direct(d) => Arc::new(direct::Handler::new(d.name)),
+            Self::Reject(r) => Arc::new(reject::Handler::new(r.name)),
             #[cfg(feature = "shadowsocks")]
             Self::Ss(c) => {
                 Arc::new(super::shadowsocks::outbound::Handler::try_from(c)?)
@@ -86,5 +86,31 @@ impl OutboundProxyProtocol {
             #[cfg(feature = "plugin")]
             Self::Plugin(c) => Arc::new(super::plugin::Handler::new(c, plugins)?),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proxy::utils::test_utils::noop::NoopResolver,
+        session::{ProxyName, Session},
+    };
+
+    #[tokio::test]
+    async fn a_connection_names_the_provider_of_its_proxy() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let entry = serde_yaml::from_str("{name: hk, type: direct}")?;
+        let proxy = OutboundProxyProtocol::from_provider(entry, "a")?;
+        let handler = proxy.into_handler(None, &Default::default())?;
+        let sess = Session {
+            destination: listener.local_addr()?.into(),
+            ..Default::default()
+        };
+        let stream = handler
+            .connect_stream(&sess, Arc::new(NoopResolver))
+            .await?;
+        assert_eq!(stream.chain, [ProxyName::new("hk", Some("a"))]);
+        Ok(())
     }
 }

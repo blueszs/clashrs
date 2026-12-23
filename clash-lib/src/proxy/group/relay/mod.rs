@@ -14,7 +14,7 @@ use crate::{
             ProxyConnector, RemoteConnector, provider_helper::any_provider_empty,
         },
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 pub struct Handler {
@@ -67,7 +67,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.group.name
     }
 
@@ -132,18 +132,15 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let (last, connector) = self.last_hop(sess).await?;
-        sess.record_proxy_attempt(
-            last.as_ref(),
-            self.group.provider_of(&last).await,
-        );
+        sess.record_proxy_attempt(last.as_ref());
         let Some(connector) = connector else {
             let stream = last.connect_stream(sess, resolver).await?;
-            return Ok(stream.through(self.name()));
+            return Ok(stream.through(self));
         };
         Ok(last
             .connect_stream_with_connector(sess, resolver, connector.as_ref())
             .await?
-            .through(self.name()))
+            .through(self))
     }
 
     async fn connect_datagram(
@@ -152,18 +149,15 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         let (last, connector) = self.last_hop(sess).await?;
-        sess.record_proxy_attempt(
-            last.as_ref(),
-            self.group.provider_of(&last).await,
-        );
+        sess.record_proxy_attempt(last.as_ref());
         let Some(connector) = connector else {
             let datagram = last.connect_datagram(sess, resolver).await?;
-            return Ok(datagram.through(self.name()));
+            return Ok(datagram.through(self));
         };
         Ok(last
             .connect_datagram_with_connector(sess, resolver, connector.as_ref())
             .await?
-            .through(self.name()))
+            .through(self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -324,7 +318,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::remote_content_manager::providers::ProviderVehicleType,
         proxy::{
             mocks::MockDummyProxyProvider,
             utils::test_utils::{
@@ -363,7 +356,7 @@ mod tests {
 
         debug!("container ip: {:?}", container_ip);
         let ss_opts = crate::proxy::shadowsocks::outbound::HandlerOptions {
-            name: "test-ss".to_owned(),
+            name: "test-ss".into(),
             common_opts: Default::default(),
             server: container_ip.unwrap_or(LOCAL_ADDR.to_owned()),
             port,
@@ -381,9 +374,6 @@ mod tests {
 
         provider.expect_touch().returning(|| ());
         provider.expect_healthcheck().returning(|| ());
-        provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
 
         provider
             .expect_proxies()
@@ -405,7 +395,7 @@ mod tests {
         let container_ip = container.container_ip();
 
         let ss_opts = crate::proxy::shadowsocks::outbound::HandlerOptions {
-            name: "test-ss".to_owned(),
+            name: "test-ss".into(),
             common_opts: Default::default(),
             server: container_ip.unwrap_or(LOCAL_ADDR.to_owned()),
             port,
@@ -423,9 +413,6 @@ mod tests {
 
         provider.expect_touch().returning(|| ());
         provider.expect_healthcheck().returning(|| ());
-        provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
 
         provider
             .expect_proxies()

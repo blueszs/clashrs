@@ -13,7 +13,7 @@ use crate::{
         },
     },
     proxy::{ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 mock! {
@@ -45,8 +45,8 @@ mock! {
 
     #[async_trait::async_trait]
     impl OutboundHandler for DummyOutboundHandler {
-        /// The name of the outbound handler
-        fn name(&self) -> &str;
+        /// Its name, and the proxy provider that loaded it
+        fn identity(&self) -> &ProxyName;
 
         /// The protocol of the outbound handler
         /// only contains Type information, do not rely on the underlying value

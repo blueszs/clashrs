@@ -2,6 +2,7 @@ use crate::{
     Error,
     common::{http::HttpHeaders, utils::default_bool_true},
     config::utils,
+    session::ProxyName,
 };
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_yaml::Value;
@@ -96,38 +97,53 @@ pub enum OutboundProxyProtocol {
     Plugin(OutboundPlugin),
 }
 
-impl OutboundProxyProtocol {
-    pub fn name(&self) -> &str {
-        match &self {
-            OutboundProxyProtocol::Direct(direct) => &direct.name,
-            OutboundProxyProtocol::Reject(reject) => &reject.name,
+/// Borrows the name field, whichever protocol it is.
+macro_rules! name_field {
+    ($proxy:expr, $($borrow:tt)+) => {
+        match $proxy {
+            OutboundProxyProtocol::Direct(direct) => $($borrow)+ direct.name,
+            OutboundProxyProtocol::Reject(reject) => $($borrow)+ reject.name,
             #[cfg(feature = "shadowsocks")]
-            OutboundProxyProtocol::Ss(ss) => &ss.common_opts.name,
-            OutboundProxyProtocol::Socks5(socks5) => &socks5.common_opts.name,
-            OutboundProxyProtocol::Anytls(anytls) => &anytls.common_opts.name,
-            OutboundProxyProtocol::Trojan(trojan) => &trojan.common_opts.name,
-            OutboundProxyProtocol::Vmess(vmess) => &vmess.common_opts.name,
-            OutboundProxyProtocol::Vless(vless) => &vless.common_opts.name,
+            OutboundProxyProtocol::Ss(ss) => $($borrow)+ ss.common_opts.name,
+            OutboundProxyProtocol::Socks5(socks5) => $($borrow)+ socks5.common_opts.name,
+            OutboundProxyProtocol::Anytls(anytls) => $($borrow)+ anytls.common_opts.name,
+            OutboundProxyProtocol::Trojan(trojan) => $($borrow)+ trojan.common_opts.name,
+            OutboundProxyProtocol::Vmess(vmess) => $($borrow)+ vmess.common_opts.name,
+            OutboundProxyProtocol::Vless(vless) => $($borrow)+ vless.common_opts.name,
             #[cfg(feature = "wireguard")]
-            OutboundProxyProtocol::Wireguard(wireguard) => {
-                &wireguard.common_opts.name
-            }
+            OutboundProxyProtocol::Wireguard(wireguard) => $($borrow)+ wireguard.common_opts.name,
             #[cfg(feature = "onion")]
-            OutboundProxyProtocol::Tor(tor) => &tor.name,
+            OutboundProxyProtocol::Tor(tor) => $($borrow)+ tor.name,
             #[cfg(feature = "tuic")]
-            OutboundProxyProtocol::Tuic(tuic) => &tuic.common_opts.name,
+            OutboundProxyProtocol::Tuic(tuic) => $($borrow)+ tuic.common_opts.name,
             #[cfg(feature = "naive")]
-            OutboundProxyProtocol::Naive(naive) => &naive.common_opts.name,
-            OutboundProxyProtocol::Hysteria2(hysteria2) => &hysteria2.name,
+            OutboundProxyProtocol::Naive(naive) => $($borrow)+ naive.common_opts.name,
+            OutboundProxyProtocol::Hysteria2(hysteria2) => $($borrow)+ hysteria2.name,
             #[cfg(feature = "ssh")]
-            OutboundProxyProtocol::Ssh(ssh) => &ssh.common_opts.name,
+            OutboundProxyProtocol::Ssh(ssh) => $($borrow)+ ssh.common_opts.name,
             #[cfg(feature = "shadowquic")]
-            OutboundProxyProtocol::ShadowQuic(sq) => &sq.common_opts.name,
+            OutboundProxyProtocol::ShadowQuic(sq) => $($borrow)+ sq.common_opts.name,
             #[cfg(feature = "tailscale")]
-            OutboundProxyProtocol::Tailscale(ts) => &ts.name,
+            OutboundProxyProtocol::Tailscale(ts) => $($borrow)+ ts.name,
             #[cfg(feature = "plugin")]
-            OutboundProxyProtocol::Plugin(p) => &p.name,
+            OutboundProxyProtocol::Plugin(p) => $($borrow)+ p.name,
         }
+    };
+}
+
+impl OutboundProxyProtocol {
+    pub fn name(&self) -> &ProxyName {
+        name_field!(self, &)
+    }
+
+    /// An entry of this proxy provider.
+    pub fn from_provider(
+        mapping: HashMap<String, Value>,
+        provider: &str,
+    ) -> Result<Self, Error> {
+        let mut proxy = Self::try_from(mapping)?;
+        name_field!(&mut proxy, &mut).provider = Some(provider.to_owned());
+        Ok(proxy)
     }
 }
 
@@ -209,7 +225,7 @@ pub fn builtin_types() -> &'static [&'static str] {
 #[cfg(feature = "plugin")]
 #[derive(Debug, Clone)]
 pub struct OutboundPlugin {
-    pub name: String,
+    pub name: ProxyName,
     /// The plugin serving this proxy: the entry's `type`.
     pub plugin: String,
     pub server: Option<String>,
@@ -229,7 +245,7 @@ impl OutboundPlugin {
         let name = field("name")?.ok_or("missing field `name`")?;
         let plugin = field("type")?.ok_or("missing field `type`")?;
         Ok(Self {
-            name,
+            name: name.into(),
             plugin,
             server: field("server")?,
             connect_via: field("dialer-proxy")?.or(field("connect-via")?),
@@ -290,7 +306,7 @@ impl Display for OutboundProxyProtocol {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct CommonConfigOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     /// this can be a proxy name or a group name
@@ -331,13 +347,13 @@ pub struct OutboundNaive {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundDirect {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundReject {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 #[cfg(feature = "shadowsocks")]
@@ -544,7 +560,7 @@ pub struct OutboundWireguard {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTor {
-    pub name: String,
+    pub name: ProxyName,
     pub interface: Option<String>,
     pub routing_mark: Option<crate::common::socket_mark::SocketMark>,
 }
@@ -647,7 +663,7 @@ pub struct OutboundSsh {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTailscale {
-    pub name: String,
+    pub name: ProxyName,
     pub state_dir: Option<String>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
@@ -704,7 +720,7 @@ pub struct Totp {
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundHysteria2 {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     /// port hopping

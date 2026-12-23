@@ -11,7 +11,7 @@ use crate::{
         direct::datagram::DirectUdpIo,
         utils::{new_tcp_stream_happy_eyeballs, new_udp_socket},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use futures::TryFutureExt;
 
 #[derive(Clone)]
 pub struct Handler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 impl Debug for Handler {
@@ -35,10 +35,8 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-        }
+    pub fn new(name: impl Into<ProxyName>) -> Self {
+        Self { name: name.into() }
     }
 }
 
@@ -46,7 +44,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
@@ -115,7 +113,7 @@ impl OutboundHandler for Handler {
         );
         let s = tcp_result?;
 
-        Ok(Connected::new(Box::new(s), self.name()))
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -135,7 +133,7 @@ impl OutboundHandler for Handler {
                 resolver,
                 sess.connect_diagnostics.clone(),
             ))),
-            self.name(),
+            self,
         ))
     }
 
@@ -158,7 +156,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -175,7 +173,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        Ok(Connected::via(d, self.name(), chain))
+        Ok(Connected::via(d, self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

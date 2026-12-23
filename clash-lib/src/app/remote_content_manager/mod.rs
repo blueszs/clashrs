@@ -962,7 +962,7 @@ mod tests {
             mocks::MockDummyOutboundHandler,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
-        session::Session,
+        session::{ProxyName, Session},
         tests::initialize,
     };
     use chrono::Utc;
@@ -1169,8 +1169,8 @@ mod tests {
 
         let mut mock_handler = MockDummyOutboundHandler::new();
         mock_handler
-            .expect_name()
-            .return_const(PROXY_DIRECT.to_owned());
+            .expect_identity()
+            .return_const(PROXY_DIRECT.into());
         mock_handler
             .expect_proto()
             .return_const(crate::proxy::OutboundType::Direct);
@@ -1370,7 +1370,7 @@ mod tests {
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let mut handler = MockDummyOutboundHandler::new();
-        handler.expect_name().return_const("dead".to_owned());
+        handler.expect_identity().return_const("dead".into());
         handler
             .expect_proto()
             .return_const(crate::proxy::OutboundType::Direct);
@@ -1395,14 +1395,14 @@ mod tests {
 
     /// Connects after a delay to a server that never answers.
     #[derive(Debug)]
-    struct SlowHandler(Duration);
+    struct SlowHandler(ProxyName, Duration);
 
     impl DialWithConnector for SlowHandler {}
 
     #[async_trait::async_trait]
     impl OutboundHandler for SlowHandler {
-        fn name(&self) -> &str {
-            "slow"
+        fn identity(&self) -> &ProxyName {
+            &self.0
         }
 
         fn proto(&self) -> OutboundType {
@@ -1418,11 +1418,11 @@ mod tests {
             _sess: &Session,
             _resolver: ThreadSafeDNSResolver,
         ) -> std::io::Result<ConnectedStream> {
-            tokio::time::sleep(self.0).await;
+            tokio::time::sleep(self.1).await;
             let io = tokio_test::io::Builder::new()
                 .wait(Duration::from_secs(60))
                 .build();
-            Ok(Connected::new(Box::new(io), "slow"))
+            Ok(Connected::new(Box::new(io), self))
         }
 
         async fn connect_datagram(
@@ -1445,7 +1445,7 @@ mod tests {
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let timeout = Duration::from_secs(5);
         for url in ["http://example.com/", "https://example.com/"] {
-            let slow = Arc::new(SlowHandler(Duration::from_secs(4)));
+            let slow = Arc::new(SlowHandler("slow".into(), Duration::from_secs(4)));
             let start = tokio::time::Instant::now();
             assert!(manager.url_test(slow, url, Some(timeout)).await.is_err());
             let elapsed = start.elapsed();

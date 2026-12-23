@@ -278,11 +278,7 @@ mod tests {
     fn proxies(names: &[&str]) -> Vec<AnyOutboundHandler> {
         names
             .iter()
-            .map(|n| {
-                Arc::new(NoopOutboundHandler {
-                    name: n.to_string(),
-                }) as _
-            })
+            .map(|n| Arc::new(NoopOutboundHandler { name: (*n).into() }) as _)
             .collect()
     }
 

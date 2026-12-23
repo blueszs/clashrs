@@ -387,7 +387,7 @@ impl OutboundManager {
                     .into_handler(Some(cwd), plugins)
                     .unwrap_or_else(|e| {
                         error!("outbound {name} rejects all traffic: {e}");
-                        Arc::new(reject::Handler::new(&name))
+                        Arc::new(reject::Handler::new(name))
                     })
             })
             .collect()
@@ -451,7 +451,7 @@ impl OutboundManager {
 
         let global = selector::Handler::new(
             Group {
-                name: PROXY_GLOBAL.to_owned(),
+                name: PROXY_GLOBAL.into(),
                 providers,
                 ..Default::default()
             },
@@ -501,7 +501,7 @@ impl OutboundManager {
         for outbound_group in outbound_groups.iter() {
             let name = outbound_group.name().to_owned();
             let group = Group {
-                name: name.clone(),
+                name: name.as_str().into(),
                 icon: outbound_group.icon().cloned(),
                 test_url: outbound_group.health_check().url.map(str::to_owned),
                 providers: self.build_group_providers(outbound_group, handlers)?,
@@ -903,9 +903,9 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("no group {group}"))?;
             let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
             let stream = group.connect_stream(&sess, resolver.clone()).await?;
-            assert_eq!(stream.chain, expected);
+            assert_eq!(stream.names(), expected);
             let datagram = group.connect_datagram(&sess, resolver).await?;
-            assert_eq!(datagram.chain, expected);
+            assert_eq!(datagram.names(), expected);
         }
         Ok(())
     }
@@ -1070,12 +1070,12 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("no group {name}"))?;
                 let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
                 let stream = group.connect_stream(&sess, resolver.clone()).await?;
-                assert_eq!(stream.chain, expected, "{kind}");
+                assert_eq!(stream.names(), expected, "{kind}");
                 assert_eq!(group.support_udp().await, udp, "{kind}");
                 let datagram = group.connect_datagram(&sess, resolver).await;
                 assert_eq!(datagram.is_ok(), udp, "{kind}");
                 if let Ok(datagram) = datagram {
-                    assert_eq!(datagram.chain, expected, "{kind}");
+                    assert_eq!(datagram.names(), expected, "{kind}");
                 }
             }
             let all = serde_json::to_value(mgr.get_proxies().await)?;
@@ -1221,7 +1221,7 @@ mod tests {
     #[tokio::test]
     async fn test_group_healthcheck_url() {
         let mut node1 = MockDummyOutboundHandler::new();
-        node1.expect_name().return_const("node-1".to_owned());
+        node1.expect_identity().return_const("node-1".into());
         let node1 = Arc::new(node1);
         let plain_outbounds: Vec<AnyOutboundHandler> = vec![node1];
         let groups = vec![
@@ -1290,8 +1290,8 @@ mod tests {
     async fn test_get_outbound_finds_provider_proxy() {
         let mut direct_node = MockDummyOutboundHandler::new();
         direct_node
-            .expect_name()
-            .return_const("direct-node".to_owned());
+            .expect_identity()
+            .return_const("direct-node".into());
         let plain_outbounds: Vec<AnyOutboundHandler> = vec![Arc::new(direct_node)];
 
         let mut mgr = OutboundManager::new(OutboundManagerOptions {
@@ -1308,7 +1308,7 @@ mod tests {
             .return_const("sub-provider".to_owned());
         mock_provider.expect_proxies().returning(|| {
             let mut node = MockDummyOutboundHandler::new();
-            node.expect_name().return_const("sub-node-1".to_owned());
+            node.expect_identity().return_const("sub-node-1".into());
             vec![Arc::new(node)]
         });
 
@@ -1364,7 +1364,7 @@ mod tests {
             ))
             .unwrap();
             let mut node = MockDummyOutboundHandler::new();
-            node.expect_name().return_const("node".to_owned());
+            node.expect_identity().return_const("node".into());
             let _manager = OutboundManager::new(OutboundManagerOptions {
                 plain_outbounds: vec![Arc::new(node)],
                 proxy_providers: HashMap::from([(

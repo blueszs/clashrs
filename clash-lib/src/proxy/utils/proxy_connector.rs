@@ -211,7 +211,7 @@ impl RemoteConnector for ProxyConnector {
             attempted_proxies: self.attempted_proxies.clone(),
             ..hop_session(Network::Tcp, destination, iface, so_mark)
         };
-        sess.record_proxy_attempt(self.proxy.as_ref(), None);
+        sess.record_proxy_attempt(self.proxy.as_ref());
 
         trace!(
             "proxy connector `{}` connecting to {}:{}",
@@ -246,7 +246,7 @@ impl RemoteConnector for ProxyConnector {
             attempted_proxies: self.attempted_proxies.clone(),
             ..hop_session(Network::Udp, destination, iface, so_mark)
         };
-        sess.record_proxy_attempt(self.proxy.as_ref(), None);
+        sess.record_proxy_attempt(self.proxy.as_ref());
         match &self.connector {
             Some(connector) => {
                 self.proxy

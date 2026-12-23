@@ -12,7 +12,7 @@ use crate::{
     common::utils,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 
 use self::datagram::TrojanUdpCodec;
@@ -28,7 +28,7 @@ use super::{
 mod datagram;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -99,7 +99,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -192,7 +192,7 @@ impl OutboundHandler for Handler {
                 .map_err(|err| io::Error::other(err.to_string())),
         );
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -217,7 +217,7 @@ impl OutboundHandler for Handler {
 
         let d = FramedDatagram::new(stream, TrojanUdpCodec, "trojan");
 
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -374,7 +374,7 @@ mod tests {
         let container = get_ws_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-trojan-ws".to_owned(),
+            name: "test-trojan-ws".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,
@@ -435,7 +435,7 @@ mod tests {
         let runner = get_grpc_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-trojan-grpc".to_owned(),
+            name: "test-trojan-grpc".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,

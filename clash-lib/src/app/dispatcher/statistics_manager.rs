@@ -23,7 +23,7 @@ use super::proxy_quality::{
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     session::{
-        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
+        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyName, Session,
     },
 };
 
@@ -97,7 +97,7 @@ pub struct TrackerInfo {
     pub(crate) last_activity: AtomicU64,
     /// The proxies of `proxy_chain`, as told apart in quality statistics.
     #[serde(skip)]
-    pub(crate) quality_proxies: Vec<ProxyRef>,
+    pub(crate) quality_proxies: Vec<(ProxyName, crate::proxy::OutboundType)>,
 }
 
 /// Key durations of a connection, so lists can be sorted without fetching
@@ -527,11 +527,11 @@ impl Manager {
 
     pub(crate) fn proxy_quality_history(
         &self,
-        proxy_id: uuid::Uuid,
+        proxy: &ProxyName,
     ) -> Option<ProxyQualityHistory> {
         let connections = self.lock_connections();
-        self.proxy_quality.history(proxy_id, |run| {
-            Self::open_traffic(&connections, run, Some(proxy_id))
+        self.proxy_quality.history(proxy, |run| {
+            Self::open_traffic(&connections, run, Some(proxy))
         })
     }
 
@@ -542,11 +542,11 @@ impl Manager {
     }
 
     /// Traffic of open connections in `run`, for `only` if given.
-    fn open_traffic(
-        connections: &ConnectionMap,
+    fn open_traffic<'a>(
+        connections: &'a ConnectionMap,
         run: u64,
-        only: Option<uuid::Uuid>,
-    ) -> LiveTraffic {
+        only: Option<&ProxyName>,
+    ) -> LiveTraffic<'a> {
         let mut live = LiveTraffic::new();
         for (info, _) in connections.values() {
             if info.session_holder.quality_run != run {
@@ -554,11 +554,11 @@ impl Manager {
             }
             let upload = info.upload_total.load(Ordering::Acquire);
             let download = info.download_total.load(Ordering::Acquire);
-            for proxy in &info.quality_proxies {
-                if only.is_some_and(|id| id != proxy.id) {
+            for (proxy, _) in &info.quality_proxies {
+                if only.is_some_and(|only| only != proxy) {
                     continue;
                 }
-                let entry = live.entry(proxy.id).or_default();
+                let entry = live.entry(proxy).or_default();
                 entry.upload += upload;
                 entry.download += download;
                 entry.connections += 1;
@@ -1463,21 +1463,19 @@ mod tests {
             quality_run: mgr.proxy_quality().run(),
             ..Default::default()
         };
-        let proxy =
-            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        let proxy = ProxyName::from("p");
         sess.attempted_proxies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(proxy.clone());
+            .push((proxy.clone(), crate::proxy::OutboundType::Shadowsocks));
         mgr.proxy_quality().start_run("new");
         mgr.record_failed_connection(&sess, "connection refused");
-        assert!(mgr.proxy_quality_history(proxy.id).is_none());
+        assert!(mgr.proxy_quality_history(&proxy).is_none());
 
         sess.quality_run = mgr.proxy_quality().run();
         mgr.record_failed_connection(&sess, "connection refused");
         assert_eq!(
-            mgr.proxy_quality_history(proxy.id)
-                .map(|h| h.proxy.failures),
+            mgr.proxy_quality_history(&proxy).map(|h| h.proxy.failures),
             Some(1)
         );
     }
@@ -1486,8 +1484,7 @@ mod tests {
     async fn proxy_traffic_counts_open_and_closed_connections_once() {
         let mgr = Manager::new();
         mgr.proxy_quality().start_run("run");
-        let proxy =
-            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        let proxy = ProxyName::from("p");
         let open = |upload, download| {
             let info = Arc::new(TrackerInfo {
                 uuid: uuid::Uuid::new_v4(),
@@ -1495,7 +1492,10 @@ mod tests {
                     quality_run: mgr.proxy_quality().run(),
                     ..Default::default()
                 },
-                quality_proxies: vec![proxy.clone()],
+                quality_proxies: vec![(
+                    proxy.clone(),
+                    crate::proxy::OutboundType::Shadowsocks,
+                )],
                 ..Default::default()
             });
             info.upload_total.store(upload, Ordering::Release);
@@ -1505,7 +1505,7 @@ mod tests {
             info.uuid
         };
         let traffic = || {
-            mgr.proxy_quality_history(proxy.id).map(|h| {
+            mgr.proxy_quality_history(&proxy).map(|h| {
                 (
                     h.proxy.upload_total,
                     h.proxy.download_total,

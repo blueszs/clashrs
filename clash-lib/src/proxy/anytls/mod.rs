@@ -12,7 +12,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, transport::TransportLayer,
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 
 use super::{
@@ -92,7 +92,7 @@ pub(crate) fn relay_buffer_size() -> usize {
 }
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -169,7 +169,7 @@ impl Handler {
         };
         while let Some(session) = self.pool.take(&route) {
             match session.open_stream(destination, put_back()).await {
-                Ok(stream) => return Ok(Connected::new(stream, self.name())),
+                Ok(stream) => return Ok(Connected::new(stream, self)),
                 Err(err) => {
                     debug!("anytls {} idle session failed: {err}", self.name())
                 }
@@ -180,7 +180,7 @@ impl Handler {
             .await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, put_back()).await?;
-        Ok(Connected::via(stream, self.name(), chain))
+        Ok(Connected::via(stream, self, chain))
     }
 
     /// Opens a stream to `destination` on a session of its own, because the
@@ -196,7 +196,7 @@ impl Handler {
             self.dial(sess, resolver, connector).await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, drop).await?;
-        Ok(Connected::via(stream, self.name(), chain))
+        Ok(Connected::via(stream, self, chain))
     }
 
     async fn dial(
@@ -260,7 +260,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -453,7 +453,7 @@ mod tests {
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
         use crate::proxy::transport::{TLSOptions, TlsClient, TransportLayer};
         Handler::new(HandlerOptions {
-            name: "test".to_owned(),
+            name: "test".into(),
             common_opts: Default::default(),
             server: "127.0.0.1".to_owned(),
             port: 10002,
@@ -865,7 +865,7 @@ mod tests {
         let runner = get_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-anytls".to_owned(),
+            name: "test-anytls".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,

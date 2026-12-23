@@ -155,15 +155,15 @@ mod tests {
 
         mock_provider.expect_proxies().returning(|| {
             let mut proxy1 = MockDummyOutboundHandler::new();
-            proxy1.expect_name().return_const("provider1".to_owned());
+            proxy1.expect_identity().return_const("provider1".into());
             let mut proxy2 = MockDummyOutboundHandler::new();
-            proxy2.expect_name().return_const("provider2".to_owned());
+            proxy2.expect_identity().return_const("provider2".into());
             vec![Arc::new(proxy1), Arc::new(proxy2)]
         });
 
         let handler = super::Handler::new(
             Group {
-                name: "test".to_owned(),
+                name: "test".into(),
                 providers: vec![Arc::new(mock_provider)],
                 ..Default::default()
             },
@@ -214,7 +214,7 @@ mod tests {
                 .into_iter()
                 .map(|n| {
                     let mut p = MockDummyOutboundHandler::new();
-                    p.expect_name().return_const(n.to_owned());
+                    p.expect_identity().return_const(n.into());
                     Arc::new(p) as _
                 })
                 .collect()
@@ -222,7 +222,7 @@ mod tests {
 
         let handler = super::Handler::new(
             Group {
-                name: "test".to_owned(),
+                name: "test".into(),
                 providers: vec![Arc::new(mock_provider)],
                 ..Default::default()
             },
@@ -258,7 +258,7 @@ mod tests {
                     .iter()
                     .map(|n| {
                         let mut p = MockDummyOutboundHandler::new();
-                        p.expect_name().return_const((*n).to_owned());
+                        p.expect_identity().return_const((*n).into());
                         Arc::new(p) as _
                     })
                     .collect()
@@ -268,7 +268,7 @@ mod tests {
         let loaded = Arc::new(AtomicBool::new(false));
         let handler = super::Handler::new(
             Group {
-                name: "test".to_owned(),
+                name: "test".into(),
                 providers: vec![
                     provider(&["DIRECT"], Arc::new(AtomicBool::new(true))),
                     provider(&["a", "b"], loaded.clone()),
@@ -295,7 +295,7 @@ mod tests {
 
         let handler = super::Handler::new(
             Group {
-                name: "test-empty".to_owned(),
+                name: "test-empty".into(),
                 providers: vec![Arc::new(mock_provider)],
                 ..Default::default()
             },

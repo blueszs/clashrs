@@ -460,10 +460,7 @@ impl Handler {
                             }),
                         );
                     }
-                    sess.record_proxy_attempt(
-                        proxy.as_ref(),
-                        self.group.provider_of(&proxy).await,
-                    );
+                    sess.record_proxy_attempt(proxy.as_ref());
 
                     let start = Instant::now();
                     match proxy.connect_stream(sess, resolver.clone()).await {
@@ -716,10 +713,7 @@ mod selection_tests {
 
     use super::*;
     use crate::{
-        app::{
-            events::EventPublisher, profile::ThreadSafeCacheFile,
-            remote_content_manager::providers::ProviderVehicleType,
-        },
+        app::{events::EventPublisher, profile::ThreadSafeCacheFile},
         proxy::{
             mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
             utils::test_utils::noop::NoopResolver,
@@ -733,7 +727,7 @@ mod selection_tests {
     /// neither of them.
     fn member(name: &'static str, capable: bool) -> AnyOutboundHandler {
         let mut proxy = MockDummyOutboundHandler::new();
-        proxy.expect_name().return_const(name.to_owned());
+        proxy.expect_identity().return_const(name.into());
         proxy.expect_proto().return_const(OutboundType::Shadowsocks);
         proxy.expect_support_udp().return_const(capable);
         proxy.expect_support_connector().returning(move || {
@@ -763,9 +757,6 @@ mod selection_tests {
     ) -> Handler {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
         let proxies = [member("slow", slow_capable), member("fast", true)];
         provider.expect_proxies().return_const(proxies.to_vec());
         let health = ProxyHealth::new(
@@ -781,7 +772,7 @@ mod selection_tests {
                 .await;
         }
         let group = Group {
-            name: "smart".to_owned(),
+            name: "smart".into(),
             providers: vec![Arc::new(provider)],
             ..Default::default()
         };
@@ -991,10 +982,7 @@ mod selection_tests {
 mod tests {
     use super::*;
     use crate::{
-        app::{
-            dns::SystemResolver, profile::ThreadSafeCacheFile,
-            remote_content_manager::providers::ProviderVehicleType,
-        },
+        app::{dns::SystemResolver, profile::ThreadSafeCacheFile},
         proxy::{
             mocks::MockDummyProxyProvider,
             utils::test_utils::{
@@ -1034,7 +1022,7 @@ mod tests {
         let docker_runner = get_ss_runner(ss_port).await?;
 
         let ss_opts = crate::proxy::shadowsocks::outbound::HandlerOptions {
-            name: "test-ss-for-smart".to_owned(),
+            name: "test-ss-for-smart".into(),
             common_opts: Default::default(),
             server: docker_runner
                 .container_ip()
@@ -1053,13 +1041,10 @@ mod tests {
         provider.expect_touch().returning(|| ());
         provider.expect_healthcheck().returning(|| ());
         provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
-        provider
             .expect_proxies()
             .returning(move || vec![ss_handler.clone()]);
         let group = Group {
-            name: "test-smart-group".to_string(),
+            name: "test-smart-group".into(),
             providers: vec![Arc::new(provider)],
             ..Default::default()
         };
