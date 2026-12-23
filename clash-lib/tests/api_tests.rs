@@ -1530,6 +1530,22 @@ async fn test_update_proxy_selector() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn smart_decision_needs_a_smart_group() -> anyhow::Result<()> {
+    let (_clash, api_port) = start_unique_client();
+    for (group, status) in [
+        ("url-test", http::StatusCode::BAD_REQUEST),
+        ("missing", http::StatusCode::NOT_FOUND),
+    ] {
+        let url = format!(
+            "http://127.0.0.1:{api_port}/group/{group}/decision?host=example.com"
+        );
+        let response = send_http_request(url.parse()?, auth_get(&url)).await?;
+        assert_eq!(response.status(), status, "{group}");
+    }
+    Ok(())
+}
+
 /// Helper to start the standard client clash instance.
 fn start_client_clash() -> (ClashInstance, u16) {
     start_unique_client()

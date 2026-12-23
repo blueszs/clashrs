@@ -21,7 +21,7 @@ use crate::{
     app::{
         api::{
             AppState,
-            handlers::utils::{DelayRequest, group_url_test},
+            handlers::utils::{DelayRequest, TargetQuery, group_url_test},
         },
         outbound::manager::ThreadSafeOutboundManager,
     },
@@ -50,6 +50,7 @@ pub fn routes(
             Router::new()
                 .route("/", get(super::proxy::get_proxy))
                 .route("/delay", get(get_group_delay))
+                .route("/decision", get(get_smart_decision))
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     find_group_by_name,
@@ -105,5 +106,29 @@ async fn get_group_delay(
             Json(HashMap::from([(name, actual.as_millis())])).into_response()
         }
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+/// Why a smart group picks the proxy it picks for a destination, when a rule
+/// sends the connection to the group itself. Behind another hop of a relay,
+/// a group only considers members that can connect through that hop.
+async fn get_smart_decision(
+    Extension(proxy): Extension<AnyOutboundHandler>,
+    Query(target): Query<TargetQuery>,
+) -> Response {
+    let sess = match target.session() {
+        Ok(sess) => sess,
+        Err(err) => return err.into_response(),
+    };
+    let Some(group) = proxy.try_as_group_handler() else {
+        return (StatusCode::NOT_FOUND, "not a group").into_response();
+    };
+    match group.smart_decision(&sess).await {
+        Some(decision) => Json(decision).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            format!("group {} is not a smart group", proxy.name()),
+        )
+            .into_response(),
     }
 }

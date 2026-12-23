@@ -228,6 +228,12 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// urltest, it returns the fastest proxy, etc.
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler>;
 
+    /// Why a smart group picks what it picks for `sess`; `None` for other
+    /// groups.
+    async fn smart_decision(&self, _sess: &Session) -> Option<smart::SmartDecision> {
+        None
+    }
+
     /// used in the API responses.
     async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
         let all = self.get_proxies().await;

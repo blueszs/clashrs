@@ -13,13 +13,16 @@ use std::{collections::HashSet, io, sync::Arc, time::Instant};
 use tracing::{debug, info};
 
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, remote_content_manager::ProxyHealth},
+    app::{
+        dns::ThreadSafeDNSResolver, events::EventSeverity,
+        remote_content_manager::ProxyHealth,
+    },
     proxy::{
         AnyOutboundHandler, ConnectedStream, ConnectorType, OutboundHandler,
         OutboundType,
         group::{Group, GroupProxyAPIResponse, SelectingGroup},
     },
-    session::Session,
+    session::{Network, Session},
 };
 
 pub mod penalty;
@@ -58,6 +61,58 @@ impl SmartError {
             Self::AllProxiesFailed(names) => {
                 debug!("all proxies failed: {:?}", names)
             }
+        }
+    }
+}
+
+/// Why a smart group picks the proxy it picks for a destination.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartDecision {
+    pub group: String,
+    pub site: String,
+    pub selected: Option<String>,
+    /// `lowest_score`, `site_preference` (the proxy that last connected to
+    /// the site, with its stickiness discount), `no_healthy_candidate` or
+    /// `no_candidates`.
+    pub reason: &'static str,
+    /// Best first.
+    pub candidates: Vec<SmartCandidate>,
+}
+
+/// A member as the smart group scores it. Lower scores are better.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartCandidate {
+    pub name: String,
+    pub score: f64,
+    pub alive: bool,
+    /// Grows with each failure and decays over time.
+    pub penalty: f64,
+    /// Whether the site's stickiness discount applied.
+    pub sticky: bool,
+    pub site_history: Option<SiteHistory>,
+    pub ip_history: Option<SiteHistory>,
+}
+
+/// Recent results of one member for one site or IP.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteHistory {
+    pub samples: usize,
+    pub success_rate: f64,
+    pub last_success_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<&stats::SiteStats> for SiteHistory {
+    fn from(stats: &stats::SiteStats) -> Self {
+        Self {
+            samples: stats.success_history.len(),
+            success_rate: stats.success_rate(),
+            last_success_at: stats
+                .last_success_secs
+                .and_then(|secs| i64::try_from(secs).ok())
+                .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0)),
         }
     }
 }
@@ -174,15 +229,10 @@ impl Handler {
         self.best_of(sess, proxies).await
     }
 
-    /// [`Self::best_of`] the members that carry UDP, or that can connect
-    /// through another proxy
-    async fn pick_capable(
-        &self,
-        sess: &Session,
-        udp: bool,
-    ) -> Option<AnyOutboundHandler> {
+    /// The members that carry UDP, or that can connect through another proxy
+    async fn capable(&self, udp: bool, touch: bool) -> Vec<AnyOutboundHandler> {
         let mut proxies = Vec::new();
-        for proxy in self.group.proxies(true).await {
+        for proxy in self.group.proxies(touch).await {
             let capable = if udp {
                 proxy.support_udp().await
             } else {
@@ -192,60 +242,56 @@ impl Handler {
                 proxies.push(proxy);
             }
         }
-        self.best_of(sess, proxies).await
+        proxies
     }
 
-    /// Smart proxy selection considering all available metrics
-    ///
-    /// Implements comprehensive proxy selection algorithm that considers:
-    /// - Site preferences and stickiness
-    /// - Historical performance metrics
-    /// - Custom weight configuration
-    /// - Penalty scores
-    /// - Real-time health status
-    ///
-    /// # Arguments
-    /// * `sess` - Session information for the connection
-    /// * `proxies` - The candidates
-    ///
-    /// # Returns
-    /// Selected proxy handler, or None if no suitable proxy available
+    /// The lowest-scored of `proxies`
     async fn best_of(
         &self,
         sess: &Session,
         proxies: Vec<AnyOutboundHandler>,
     ) -> Option<AnyOutboundHandler> {
-        if proxies.is_empty() {
-            debug!("{} no proxies available", self.name());
-            return None;
-        }
+        let selected = self.scored(sess, proxies).await.into_iter().next()?;
+        debug!("{} selected proxy: {}", self.name(), selected.1.name);
+        Some(selected.0)
+    }
 
+    /// Scores `proxies` for the session's site, best (lowest) first.
+    ///
+    /// Considers site stickiness, the site's and IP's history (delay,
+    /// success rate, trend, stability), penalties and health.
+    async fn scored(
+        &self,
+        sess: &Session,
+        proxies: Vec<AnyOutboundHandler>,
+    ) -> Vec<(AnyOutboundHandler, SmartCandidate)> {
         let site = sess.destination.host();
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
 
-        debug!(
-            "{} selecting proxy for site: {}, ip: {:?}",
-            self.name(),
-            site,
-            dest_ip
-        );
-
-        // Phase 1: Batch-fetch all proxy metrics from proxy_health WITHOUT
-        // holding the smart_state lock.  This avoids blocking other tasks
-        // that need smart_state while we await async proxy_health calls.
-        struct ProxyMetrics {
-            proxy: AnyOutboundHandler,
-            name: String,
-            delay: f64,
-            packet_loss: f64,
-            rtt: f64,
-            alive: bool,
+        // Phase 1: fetch health without holding the smart_state lock, so
+        // other tasks that need smart_state are not blocked on these awaits.
+        let mut metrics_list = Vec::with_capacity(proxies.len());
+        for proxy in proxies {
+            let health = self.proxy_health.health_metrics(&proxy).await;
+            metrics_list.push((proxy, health));
         }
 
-        let mut metrics_list: Vec<ProxyMetrics> = Vec::new();
-        for proxy in proxies {
-            let name = proxy.name().to_string();
-            let health = self.proxy_health.health_metrics(&proxy).await;
+        let site_tuning = self.proxy_health.get_site_tuning(sess);
+        let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
+        let packet_loss_weight = site_tuning.packet_loss_weight.unwrap_or(1000.0);
+        let rtt_weight = site_tuning.rtt_weight.unwrap_or(1.0);
+        let alive_penalty = site_tuning.alive_penalty.unwrap_or(5000.0);
+        let bandwidth_weight = self.opts.bandwidth_weight.unwrap_or(0.0);
+
+        // Phase 2: lock smart_state for pure in-memory scoring.
+        let mut state_guard = self.smart_state.lock().await;
+        state_guard.cleanup_stale_if_due();
+        let stickiness = self.opts.site_stickiness.unwrap_or(0.8).clamp(0.0, 1.0);
+        let last_used = state_guard.last_used_for(&site);
+
+        let mut candidates = Vec::with_capacity(metrics_list.len());
+        for (proxy, health) in metrics_list {
+            let name = proxy.name();
             let delay = health
                 .last_delay
                 .map(|d| d.as_millis_f64())
@@ -254,198 +300,98 @@ impl Handler {
             let rtt = health.rtt.unwrap_or(9999.0);
             let alive = health.alive;
 
-            debug!(
-                "{} proxy {} metrics - delay: {:.1}ms, loss: {:.1}%, rtt: {:.1}ms, \
-                 alive: {}",
-                self.name(),
-                name,
-                delay,
-                packet_loss * 100.0,
-                rtt,
-                alive
-            );
-
-            metrics_list.push(ProxyMetrics {
-                proxy,
-                name,
-                delay,
-                packet_loss,
-                rtt,
-                alive,
-            });
-        }
-
-        let site_tuning = self.proxy_health.get_site_tuning(sess);
-
-        let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
-        let packet_loss_weight = site_tuning.packet_loss_weight.unwrap_or(1000.0);
-        let rtt_weight = site_tuning.rtt_weight.unwrap_or(1.0);
-        let alive_penalty = site_tuning.alive_penalty.unwrap_or(5000.0);
-        let bandwidth_weight = self.opts.bandwidth_weight.unwrap_or(0.0);
-
-        debug!(
-            "{} using tuning weights - delay: {:.2}, loss: {:.1}, rtt: {:.2}, \
-             alive_penalty: {:.1}, bandwidth: {:.2}",
-            self.name(),
-            delay_weight,
-            packet_loss_weight,
-            rtt_weight,
-            alive_penalty,
-            bandwidth_weight
-        );
-
-        // Phase 2: Lock smart_state for pure in-memory scoring computation.
-        let mut state_guard = self.smart_state.lock().await;
-        state_guard.cleanup_stale_if_due();
-        let stickiness = self.opts.site_stickiness.unwrap_or(0.8).clamp(0.0, 1.0);
-        let last_used = state_guard.last_used_for(&site);
-
-        let mut candidates: Vec<(f64, AnyOutboundHandler, String)> = Vec::new();
-
-        for m in metrics_list {
-            let name = &m.name;
-
-            // Get historical performance data
-            let site_stats = state_guard.get_site_stats(name, &site).map(|s| {
-                (
-                    s.get_delay_score(),
-                    s.success_rate(),
-                    s.get_trend(),
-                    s.latency_stability(),
-                )
-            });
-
-            let ip_stats = dest_ip.as_ref().and_then(|ip| {
-                state_guard.get_site_stats(name, ip).map(|s| {
-                    (
-                        s.get_delay_score(),
-                        s.success_rate(),
-                        s.get_trend(),
-                        s.latency_stability(),
-                    )
-                })
-            });
-
-            if let Some((sd, sr, st, stability)) = site_stats {
-                debug!(
-                    "{} proxy {} site history - avg delay: {:.1}ms, success rate: \
-                     {:.1}%, trend: {}, stability: {:.2}",
-                    self.name(),
-                    name,
-                    sd,
-                    sr * 100.0,
-                    match st {
-                        1 => "improving",
-                        -1 => "degrading",
-                        _ => "stable",
-                    },
-                    stability
-                );
-            }
-
-            if let Some((id, ir, it, stability)) = ip_stats {
-                debug!(
-                    "{} proxy {} IP history - avg delay: {:.1}ms, success rate: \
-                     {:.1}%, trend: {}, stability: {:.2}",
-                    self.name(),
-                    name,
-                    id,
-                    ir * 100.0,
-                    match it {
-                        1 => "improving",
-                        -1 => "degrading",
-                        _ => "stable",
-                    },
-                    stability
-                );
-            }
-
-            // Apply penalty scores
-            let penalty_score = state_guard
+            let site_stats = state_guard.get_site_stats(name, &site);
+            let ip_stats = dest_ip
+                .as_ref()
+                .and_then(|ip| state_guard.get_site_stats(name, ip));
+            let penalty = state_guard
                 .get_penalty(name)
                 .map(|p| p.value())
                 .unwrap_or(0.0);
 
-            debug!(
-                "{} proxy {} current penalty score: {:.1}",
-                self.name(),
-                name,
-                penalty_score
-            );
-
-            // Calculate comprehensive score with trend consideration
-            let site_delay = site_stats
-                .map(|(d, r, t, _)| {
-                    let trend_multiplier = match t {
-                        1 => 0.9,  // Improving trend gets 10% bonus
-                        -1 => 1.1, // Degrading trend gets 10% penalty
-                        _ => 1.0,  // Stable trend no change
-                    };
-                    d * (2.0 - r) * trend_multiplier
-                })
-                .unwrap_or(m.delay);
-
-            let ip_delay = ip_stats
-                .map(|(d, r, t, _)| {
-                    let trend_multiplier = match t {
-                        1 => 0.9,  // Improving trend gets 10% bonus
-                        -1 => 1.1, // Degrading trend gets 10% penalty
-                        _ => 1.0,  // Stable trend no change
-                    };
-                    d * (2.0 - r) * trend_multiplier
-                })
-                .unwrap_or(m.delay);
-
-            // Calculate stability penalty factor
-            let stability_penalty = site_stats
-                .map(|(_, _, _, s)| s * 0.5) // Each point of stability adds 0.5 to score
-                .unwrap_or(0.0)
-                + ip_stats.map(|(_, _, _, s)| s * 0.5).unwrap_or(0.0);
-
-            let mut base_score = ((site_delay + ip_delay) / 2.0) * delay_weight
-                + m.packet_loss * packet_loss_weight
-                + m.rtt * rtt_weight
-                + stability_penalty // Add stability penalty
-                + if m.alive { 0.0 } else { alive_penalty }
-                + penalty_score;
-
-            // Apply bandwidth consideration if enabled
-            if bandwidth_weight > 0.0 {
-                // Simple heuristic: lower delay suggests better bandwidth
-                let bandwidth_score = m.delay * 0.1;
-                base_score += bandwidth_score * bandwidth_weight;
-            }
-
-            // TODO: custom weight multiplier
-            let final_score = if m.alive && last_used == Some(name.as_str()) {
-                base_score * (1.0 - stickiness)
-            } else {
-                base_score
+            // Trend: improving gets a 10% bonus, degrading a 10% penalty.
+            let history_delay = |stats: Option<&stats::SiteStats>| {
+                stats
+                    .map(|s| {
+                        let trend_multiplier = match s.get_trend() {
+                            1 => 0.9,
+                            -1 => 1.1,
+                            _ => 1.0,
+                        };
+                        s.get_delay_score()
+                            * (2.0 - s.success_rate())
+                            * trend_multiplier
+                    })
+                    .unwrap_or(delay)
+            };
+            // Each point of instability adds 0.5 to the score.
+            let stability_penalty = |stats: Option<&stats::SiteStats>| {
+                stats.map(|s| s.latency_stability() * 0.5).unwrap_or(0.0)
             };
 
-            debug!(
-                "{} proxy {} final score: {:.1}",
-                self.name(),
-                name,
-                final_score
-            );
+            let mut score = ((history_delay(site_stats) + history_delay(ip_stats))
+                / 2.0)
+                * delay_weight
+                + packet_loss * packet_loss_weight
+                + rtt * rtt_weight
+                + stability_penalty(site_stats)
+                + stability_penalty(ip_stats)
+                + if alive { 0.0 } else { alive_penalty }
+                + penalty;
 
-            candidates.push((final_score, m.proxy, m.name));
+            // Simple heuristic: lower delay suggests better bandwidth
+            if bandwidth_weight > 0.0 {
+                score += delay * 0.1 * bandwidth_weight;
+            }
+
+            let sticky = alive && stickiness > 0.0 && last_used == Some(name);
+            if sticky {
+                score *= 1.0 - stickiness;
+            }
+
+            debug!("{} proxy {} score: {:.1}", self.name(), name, score);
+            let candidate = SmartCandidate {
+                name: name.to_owned(),
+                score,
+                alive,
+                penalty,
+                sticky,
+                site_history: site_stats.map(SiteHistory::from),
+                ip_history: ip_stats.map(SiteHistory::from),
+            };
+            candidates.push((proxy, candidate));
         }
 
-        // Sort by score (lower is better)
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.sort_by(|a, b| a.1.score.total_cmp(&b.1.score));
+        candidates
+    }
 
-        if candidates.is_empty() {
-            debug!("{} no candidates after filtering", self.name());
-            return None;
+    /// Why the group would pick what it picks for `sess`, from the same
+    /// candidates and scores a connection uses.
+    pub async fn decision(&self, sess: &Session) -> SmartDecision {
+        let proxies = match sess.network {
+            Network::Tcp => self.group.proxies(false).await,
+            Network::Udp => self.capable(true, false).await,
+        };
+        let candidates: Vec<_> = self
+            .scored(sess, proxies)
+            .await
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect();
+        let reason = match candidates.first() {
+            None => "no_candidates",
+            Some(_) if candidates.iter().all(|c| !c.alive) => "no_healthy_candidate",
+            Some(best) if best.sticky => "site_preference",
+            Some(_) => "lowest_score",
+        };
+        SmartDecision {
+            group: self.name().to_owned(),
+            site: sess.destination.host(),
+            selected: candidates.first().map(|c| c.name.clone()),
+            reason,
+            candidates,
         }
-
-        // Select the best candidate (lowest score)
-        let (_, selected_proxy, selected_name) = candidates[0].clone();
-
-        debug!("{} selected proxy: {}", self.name(), selected_name);
-        Some(selected_proxy)
     }
 
     /// Adaptive retry mechanism with exponential backoff and state updates
@@ -472,6 +418,12 @@ impl Handler {
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
         let mut tried = HashSet::new();
         let mut retry_delay = 100; // Initial retry delay in ms
+        let started = Instant::now();
+        let elapsed_ms =
+            || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // The first and the latest failed member, with the error.
+        let mut first_failure: Option<(String, String)> = None;
+        let mut last_failure: Option<(String, String)> = None;
 
         // Calculate adaptive retry configuration
         let max_retries = self.calculate_max_retries(&site).await;
@@ -492,6 +444,22 @@ impl Handler {
                     // proxy is guaranteed to be new.  Record it now so the
                     // next iteration skips it even if scoring changes.
                     tried.insert(name.clone());
+                    if retries == 1
+                        && let Some((from, reason)) = &first_failure
+                    {
+                        self.publish_retry(
+                            "proxy.retry_started",
+                            EventSeverity::Warning,
+                            serde_json::json!({
+                                "group": self.name(),
+                                "from": from,
+                                "to": name,
+                                "reason": reason,
+                                "attempt": retries + 1,
+                                "elapsedMs": elapsed_ms(),
+                            }),
+                        );
+                    }
                     sess.record_proxy_attempt(
                         proxy.as_ref(),
                         self.group.provider_of(&proxy).await,
@@ -521,6 +489,20 @@ impl Handler {
                                 retries + 1
                             );
 
+                            if let Some((from, reason)) = &first_failure {
+                                self.publish_retry(
+                                    "proxy.retry_succeeded",
+                                    EventSeverity::Info,
+                                    serde_json::json!({
+                                        "group": self.name(),
+                                        "from": from,
+                                        "to": name,
+                                        "reason": reason,
+                                        "attempts": retries + 1,
+                                        "elapsedMs": elapsed_ms(),
+                                    }),
+                                );
+                            }
                             return Ok(stream);
                         }
                         Err(e) => {
@@ -534,6 +516,9 @@ impl Handler {
                             // Update failure metrics
                             self.record_failure(&name, &site, dest_ip.as_deref())
                                 .await;
+                            let failure = (name, e.to_string());
+                            first_failure.get_or_insert_with(|| failure.clone());
+                            last_failure = Some(failure);
 
                             // Exponential backoff with jitter
                             tokio::time::sleep(std::time::Duration::from_millis(
@@ -565,6 +550,25 @@ impl Handler {
             }
         }
 
+        // Only after a retry started: a lone failure is not a retry.
+        if tried.len() > 1
+            && let (Some((from, _)), Some((to, reason))) =
+                (&first_failure, &last_failure)
+        {
+            self.publish_retry(
+                "proxy.retry_exhausted",
+                EventSeverity::Error,
+                serde_json::json!({
+                    "group": self.name(),
+                    "from": from,
+                    "to": to,
+                    "reason": reason,
+                    "attempts": retries,
+                    "elapsedMs": elapsed_ms(),
+                }),
+            );
+        }
+
         if tried.is_empty() {
             let error = SmartError::NoProxy;
             error.log_error();
@@ -576,6 +580,24 @@ impl Handler {
                 "smart proxy selection failed after {retries} retries"
             )))
         }
+    }
+
+    /// At most one event of each type per group every few seconds, so a
+    /// failing member cannot flood the event stream. Events are dropped by
+    /// type, so a start may appear without its end, or an end without its
+    /// start.
+    fn publish_retry(
+        &self,
+        event_type: &'static str,
+        severity: EventSeverity,
+        data: serde_json::Value,
+    ) {
+        self.proxy_health.publish_event_rate_limited(
+            format!("{event_type}:{}", self.name()),
+            event_type,
+            severity,
+            data,
+        );
     }
 
     /// Calculate optimal retry count based on site history
@@ -645,7 +667,8 @@ impl SelectingGroup for Handler {
     const PROTO: OutboundType = OutboundType::Smart;
 
     async fn pick(&self, sess: &Session, udp: bool) -> Option<AnyOutboundHandler> {
-        self.pick_capable(sess, udp).await
+        let proxies = self.capable(udp, true).await;
+        self.best_of(sess, proxies).await
     }
 
     async fn carries_udp(&self) -> bool {
@@ -681,6 +704,10 @@ impl GroupProxyAPIResponse for Handler {
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         None
     }
+
+    async fn smart_decision(&self, sess: &Session) -> Option<SmartDecision> {
+        Some(self.decision(sess).await)
+    }
 }
 
 #[cfg(test)]
@@ -690,7 +717,7 @@ mod selection_tests {
     use super::*;
     use crate::{
         app::{
-            profile::ThreadSafeCacheFile,
+            events::EventPublisher, profile::ThreadSafeCacheFile,
             remote_content_manager::providers::ProviderVehicleType,
         },
         proxy::{
@@ -719,14 +746,21 @@ mod selection_tests {
         proxy
             .expect_connect_datagram()
             .returning(|_, _| Err(io::Error::other("refused")));
+        proxy
+            .expect_connect_stream()
+            .returning(|_, _| Err(io::Error::other("refused")));
         Arc::new(proxy)
     }
 
     async fn group(site_stickiness: Option<f64>) -> Handler {
-        group_of(site_stickiness, true).await
+        group_of(site_stickiness, true, EventPublisher::default()).await
     }
 
-    async fn group_of(site_stickiness: Option<f64>, slow_capable: bool) -> Handler {
+    async fn group_of(
+        site_stickiness: Option<f64>,
+        slow_capable: bool,
+        events: EventPublisher,
+    ) -> Handler {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
         provider
@@ -734,7 +768,13 @@ mod selection_tests {
             .return_const(ProviderVehicleType::Compatible);
         let proxies = [member("slow", slow_capable), member("fast", true)];
         provider.expect_proxies().return_const(proxies.to_vec());
-        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        let health = ProxyHealth::new(
+            Arc::new(NoopResolver),
+            None,
+            false,
+            Default::default(),
+            events,
+        );
         for (proxy, delay) in proxies.iter().zip([100, 50]) {
             health
                 .report_delay(proxy, true, Duration::from_millis(delay))
@@ -830,15 +870,118 @@ mod selection_tests {
     async fn members_that_cannot_carry_the_session_are_skipped() -> anyhow::Result<()>
     {
         for (slow_capable, expected) in [(true, "slow"), (false, "fast")] {
-            let group = group_of(Some(1.0), slow_capable).await;
+            let group =
+                group_of(Some(1.0), slow_capable, EventPublisher::default()).await;
             group.record_success("slow", SITE, None, 100.0).await;
             assert_eq!(pick(&group).await?, "slow");
             for udp in [true, false] {
-                let proxy = group.pick_capable(&session(), udp).await;
+                let proxy = group.pick(&session(), udp).await;
                 let name = proxy.as_ref().map(|proxy| proxy.name());
                 assert_eq!(name, Some(expected), "udp: {udp}");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_decision_explains_the_pick() -> anyhow::Result<()> {
+        let group = group(None).await;
+        let decision = group.decision(&session()).await;
+        assert_eq!(
+            decision.selected.as_deref(),
+            Some(pick(&group).await?.as_str())
+        );
+        assert_eq!(decision.reason, "lowest_score");
+        let names: Vec<_> = decision
+            .candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["fast", "slow"]);
+
+        group.record_success("slow", SITE, None, 100.0).await;
+        let decision = group.decision(&session()).await;
+        assert_eq!(
+            decision.selected.as_deref(),
+            Some(pick(&group).await?.as_str())
+        );
+        assert_eq!(decision.reason, "site_preference");
+        let slow = decision
+            .candidates
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no candidates"))?;
+        assert!(slow.sticky);
+        let history = slow
+            .site_history
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no site history"))?;
+        assert_eq!(history.samples, 1);
+        assert!(history.last_success_at.is_some());
+
+        let udp_only = group_of(None, false, EventPublisher::default()).await;
+        let udp = Session {
+            network: Network::Udp,
+            ..session()
+        };
+        let decision = udp_only.decision(&udp).await;
+        let names: Vec<_> = decision
+            .candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["fast"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_reason_reflects_stickiness_and_health() -> anyhow::Result<()> {
+        let unsticky = group(Some(0.0)).await;
+        unsticky.record_success("fast", SITE, None, 50.0).await;
+        let decision = unsticky.decision(&session()).await;
+        assert_eq!(decision.selected.as_deref(), Some("fast"));
+        assert_eq!(decision.reason, "lowest_score");
+
+        // Penalties make the dead member win over the healthy one.
+        let group = group(None).await;
+        let members = group.get_proxies().await;
+        group
+            .proxy_health
+            .report_alive(&members[1], false, None)
+            .await;
+        for _ in 0..16 {
+            group.record_failure("slow", "other.test", None).await;
+        }
+        let decision = group.decision(&session()).await;
+        assert_eq!(decision.selected.as_deref(), Some("fast"));
+        assert_eq!(decision.reason, "lowest_score");
+
+        group
+            .proxy_health
+            .report_alive(&members[0], false, None)
+            .await;
+        let decision = group.decision(&session()).await;
+        assert_eq!(decision.reason, "no_healthy_candidate");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_retries_are_published_once_per_interval() -> anyhow::Result<()> {
+        let events = EventPublisher::default();
+        let group = group_of(None, true, events.clone()).await;
+        for _ in 0..2 {
+            let res = group
+                .adaptive_retry(&session(), &(Arc::new(NoopResolver) as _))
+                .await;
+            assert!(res.is_err());
+        }
+        let published = events.reader().replay_after(0).0;
+        let types: Vec<_> =
+            published.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(types, ["proxy.retry_started", "proxy.retry_exhausted"]);
+        let exhausted = &published[1].data;
+        assert_eq!(exhausted["from"], "fast");
+        assert_eq!(exhausted["to"], "slow");
+        assert_eq!(exhausted["attempts"], 2);
         Ok(())
     }
 }

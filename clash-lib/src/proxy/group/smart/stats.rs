@@ -19,6 +19,9 @@ pub struct SiteStats {
     pub success_history: Vec<bool>,
     /// Last time this site was accessed (Unix timestamp seconds)
     last_attempt_secs: u64,
+    /// Last successful connection (Unix timestamp seconds)
+    #[serde(default)]
+    pub last_success_secs: Option<u64>,
 }
 
 const MAX_HISTORY_SIZE: usize = 10;
@@ -30,6 +33,7 @@ impl SiteStats {
             delay_history: Vec::with_capacity(MAX_HISTORY_SIZE),
             success_history: Vec::with_capacity(MAX_HISTORY_SIZE),
             last_attempt_secs: current_timestamp_secs(),
+            last_success_secs: None,
         }
     }
 
@@ -60,6 +64,9 @@ impl SiteStats {
         self.success_history.push(success);
 
         self.last_attempt_secs = current_timestamp_secs();
+        if success {
+            self.last_success_secs = Some(self.last_attempt_secs);
+        }
     }
 
     /// Check if stats are stale and should be cleaned up
