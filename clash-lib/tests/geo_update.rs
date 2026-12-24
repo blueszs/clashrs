@@ -3,7 +3,7 @@ use clash_lib::{Config, Options};
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use serde_json::{Value, json};
-use std::{fs, net::TcpListener};
+use std::fs;
 use tower_http::services::ServeDir;
 
 mod common;
@@ -96,10 +96,8 @@ async fn geo_downloads_follow_live_routing_and_explicit_outbounds()
     tokio::spawn(async move { axum::serve(origin, assets).await.unwrap() });
 
     let socks_cwd = tempfile::tempdir()?;
-    let socks_listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let socks = socks_listener.local_addr()?.port();
-    let meter = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-    drop(socks_listener);
+    let socks = common::alloc_ports(1);
+    let meter = common::alloc_ports(1);
     let _proxy = start_instance(
         format!(
             "external-controller: 127.0.0.1:{meter}\nsocks-port: {socks}\nmode: \
@@ -109,7 +107,7 @@ async fn geo_downloads_follow_live_routing_and_explicit_outbounds()
         vec![meter, socks],
     )?;
     let cwd = tempfile::tempdir()?;
-    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let port = common::alloc_ports(1);
     let api = format!("http://127.0.0.1:{port}");
     let config = |file: &str, fragment: &str| {
         format!(
@@ -204,7 +202,7 @@ async fn geosite_mirrors_follow_configured_order() -> anyhow::Result<()> {
     let primary = remote.path().join("primary");
     let fallback = remote.path().join("fallback");
     fs::write(&fallback, OLD)?;
-    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let port = common::alloc_ports(1);
     let config = format!(
         "external-controller: 127.0.0.1:{port}
 geosite: sites.dat
@@ -256,7 +254,7 @@ async fn geo_update_switches_live_rules_and_preserves_the_last_good_batch()
     fs::write(remote.path().join("country"), &updated_country)?;
     let remote_sites = remote.path().join("sites");
 
-    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let port = common::alloc_ports(1);
     let config = format!(
         "external-controller: 127.0.0.1:{port}
 mmdb: custom.mmdb
@@ -374,7 +372,7 @@ async fn geo_update_deduplicates_aliases_of_a_missing_mmdb() -> anyhow::Result<(
         fs::create_dir(cwd.path().join("sub"))?;
         let destination = cwd.path().join("shared.mmdb");
         fs::write(&destination, mmdb)?;
-        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let port = common::alloc_ports(1);
         let config = format!(
             r#"external-controller: 127.0.0.1:{port}
 mmdb: shared.mmdb
@@ -407,7 +405,7 @@ asn-mmdb-download-url: 'http://{source}/{asn_url}'"#
 #[tokio::test]
 async fn geo_update_reports_when_nothing_is_configured() -> anyhow::Result<()> {
     let cwd = tempfile::tempdir()?;
-    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let port = common::alloc_ports(1);
     let config =
         format!("external-controller: 127.0.0.1:{port}\nrules: ['MATCH,DIRECT']");
     let _clash = start_instance(config, cwd.path(), vec![port])?;
