@@ -688,7 +688,11 @@ async fn reload_reports_failures_and_ends_old_api_connections() -> anyhow::Resul
         token.clone(),
         StartupOverrides::default(),
     ));
-    let client = reqwest::Client::new();
+    // A reload closes the connection that asked for it, maybe only after the
+    // client has reused it.
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()?;
     let configs = format!("http://{api}/configs");
     let get = async |secret: &str| {
         let response = client.get(&configs).bearer_auth(secret).send().await?;
