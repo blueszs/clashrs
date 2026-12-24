@@ -56,11 +56,14 @@ pub async fn serve_ipc(
     use tracing::info;
 
     use crate::app::api::middlewares::websocket_uri_rewrite::rewrite_websocket_uri;
-    let sddl =
-        std::ffi::CString::new(sddl.unwrap_or("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)"))
-            .map_err(|_| {
-                crate::Error::InvalidConfig("invalid NUL in pipe SDDL".into())
-            })?;
+    let sddl = match sddl {
+        Some(sddl) => sddl.to_owned(),
+        None => default_pipe_sddl()?,
+    };
+    let sddl = std::ffi::CString::new(sddl).map_err(|_| {
+        crate::Error::InvalidConfig("invalid NUL in pipe SDDL".into())
+    })?;
+
     info!("Starting API server on NamedPipe {path}");
     // Later instances are retried, but the first one shows whether the pipe can
     // be created at all. The name of a closed pipe takes a moment to be free.
@@ -145,6 +148,50 @@ pub async fn serve_ipc(
 ) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     tracing::error!("IPC only get supported on Unix and Windows");
     Err(ApiServerError::IpcUnsupported.into())
+}
+
+/// Access for the user running this process. A service has clients of any user.
+#[cfg(windows)]
+fn default_pipe_sddl() -> std::io::Result<String> {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
+            Security::{
+                Authorization::ConvertSidToStringSidW, GetTokenInformation,
+                TOKEN_QUERY, TOKEN_USER, TokenUser,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+        core::PWSTR,
+    };
+
+    const LOCAL_SYSTEM: &str = "S-1-5-18";
+    // TOKEN_USER holds pointers and is followed by a SID of up to 68 bytes.
+    let mut user = [0u64; 16];
+    let mut len = 0;
+    let mut sid = PWSTR::null();
+    // SAFETY: `user` is aligned for TOKEN_USER and its size is passed. The SID
+    // that it points to is within it. The string is freed after it is copied.
+    let sid = unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let result = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(user.as_mut_ptr().cast()),
+            size_of_val(&user) as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        result?;
+        let user = &*user.as_ptr().cast::<TOKEN_USER>();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid)?;
+        let copy = sid.to_string();
+        let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+        copy.map_err(std::io::Error::other)?
+    };
+    let client = if sid == LOCAL_SYSTEM { "BU" } else { &sid };
+    Ok(format!("D:(A;;GRGW;;;{client})(A;;GRGW;;;SY)"))
 }
 
 #[cfg(windows)]

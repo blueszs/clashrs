@@ -12599,6 +12599,7 @@ dependencies = [
  "hickory-proto",
  "hickory-server",
  "mockall",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",

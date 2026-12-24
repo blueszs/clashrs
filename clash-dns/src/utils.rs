@@ -1,8 +1,6 @@
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::{fs, path::Path};
 
-use super::dummy_keys::{TEST_CERT, TEST_KEY};
-
 use std::io;
 
 pub fn new_io_error<T>(msg: T) -> io::Error
@@ -45,14 +43,11 @@ pub fn load_priv_key(key_path: &Path) -> std::io::Result<PrivateKeyDer<'static>>
     }
 }
 
-pub fn load_default_cert() -> Vec<CertificateDer<'static>> {
-    rustls_pemfile::certs(&mut TEST_CERT.as_bytes())
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-pub fn load_default_key() -> PrivateKeyDer<'static> {
-    rustls_pemfile::private_key(&mut TEST_KEY.as_bytes())
-        .unwrap()
-        .unwrap()
+pub fn self_signed_cert()
+-> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(["localhost".to_owned()])
+            .map_err(new_io_error)?;
+    let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    Ok((vec![cert.der().clone()], key.into()))
 }

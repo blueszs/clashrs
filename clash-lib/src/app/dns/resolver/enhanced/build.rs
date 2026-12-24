@@ -170,6 +170,13 @@ impl EnhancedResolver {
             })
         });
 
+        // For nameservers that dial through a proxy, whose server has a name.
+        let nameserver_resolver = Arc::new(Self {
+            hosts: hosts.clone(),
+            proxy_resolver: proxy_resolver.clone(),
+            ..Self::with_main(default_resolver.main.clone())
+        });
+
         // Only plain outbounds are available before the manager finishes
         // initialization.
         let plain_outbounds = outbounds.read().await;
@@ -201,7 +208,7 @@ impl EnhancedResolver {
         for entry in &cfg.nameserver_policy {
             let clients = make_clients(
                 entry.nameservers.clone(),
-                Some(default_resolver.clone()),
+                Some(nameserver_resolver.clone()),
                 outbounds.clone(),
                 edns_client_subnet.clone(),
                 cfg.fw_mark,
@@ -247,7 +254,7 @@ impl EnhancedResolver {
 
         let main = make_clients(
             cfg.nameserver.clone(),
-            Some(default_resolver.clone()),
+            Some(nameserver_resolver.clone()),
             outbounds.clone(),
             edns_client_subnet.clone(),
             cfg.fw_mark,
@@ -259,7 +266,7 @@ impl EnhancedResolver {
         let fallback = if !cfg.fallback.is_empty() {
             let fallback = make_clients(
                 cfg.fallback.clone(),
-                Some(default_resolver.clone()),
+                Some(nameserver_resolver.clone()),
                 outbounds.clone(),
                 edns_client_subnet.clone(),
                 cfg.fw_mark,

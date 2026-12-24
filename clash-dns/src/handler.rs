@@ -1,9 +1,6 @@
 use crate::{
     DNSListenAddr, DnsMessageExchanger,
-    utils::{
-        load_cert_chain, load_default_cert, load_default_key, load_priv_key,
-        new_io_error,
-    },
+    utils::{load_cert_chain, load_priv_key, new_io_error, self_signed_cert},
 };
 use async_trait::async_trait;
 use hickory_proto::{
@@ -28,8 +25,8 @@ use thiserror::Error;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
-/// The certificate of an encrypted DNS server: the configured one, or a
-/// built-in self-signed one.
+/// The certificate of an encrypted DNS server: the configured one, or a new
+/// self-signed one.
 fn server_cert(
     cwd: &Path,
     cert: Option<String>,
@@ -40,7 +37,7 @@ fn server_cert(
             load_cert_chain(&cwd.join(cert))?,
             load_priv_key(&cwd.join(key))?,
         ),
-        (None, None) => (load_default_cert(), load_default_key()),
+        (None, None) => self_signed_cert()?,
         _ => return Err(new_io_error("ca-cert and ca-key must be set together")),
     };
     let provider = CryptoProvider::get_default()

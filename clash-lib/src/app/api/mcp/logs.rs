@@ -19,6 +19,18 @@ pub struct LogLine {
     pub message: String,
 }
 
+/// Whoever opens a login URL decides which account the node joins. It is logged
+/// for the user, not for agents.
+fn redact_login(message: String) -> String {
+    match message.split_once("auth_url=") {
+        Some((before, after)) => {
+            let rest = after.find(' ').map_or("", |end| &after[end..]);
+            format!("{before}auth_url=<redacted>{rest}")
+        }
+        None => message,
+    }
+}
+
 /// Keeps the most recent log lines so agents can read them without a stream.
 #[derive(Default)]
 pub struct LogBuffer(Mutex<VecDeque<LogLine>>);
@@ -51,7 +63,7 @@ impl LogBuffer {
                 q.push_back(LogLine {
                     time: Utc::now(),
                     level,
-                    message: evt.msg,
+                    message: redact_login(evt.msg),
                 });
             }
         });
@@ -60,5 +72,25 @@ impl LogBuffer {
 
     pub fn snapshot(&self) -> Vec<LogLine> {
         self.0.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn login_urls_are_redacted() {
+        for (message, expected) in [
+            (
+                "needs login auth_url=https://x/a/1",
+                "needs login auth_url=<redacted>",
+            ),
+            (
+                "auth_url=https://x/a/1 not authorized",
+                "auth_url=<redacted> not authorized",
+            ),
+            ("get https://x/", "get https://x/"),
+        ] {
+            assert_eq!(super::redact_login(message.to_owned()), expected);
+        }
     }
 }

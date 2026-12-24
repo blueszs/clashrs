@@ -2346,3 +2346,78 @@ async fn diagnostics_dns_keeps_different_nameservers_apart() -> anyhow::Result<(
     assert!(!json.contains("secret"), "{json}");
     Ok(())
 }
+
+#[tokio::test]
+async fn proxied_nameservers_find_the_proxy_with_the_proxy_nameserver()
+-> anyhow::Result<()> {
+    let names = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let names_port = names.local_addr()?.port();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let answer = async {
+        let mut buf = [0; 512];
+        loop {
+            let (len, from) = names.recv_from(&mut buf).await?;
+            let query = op::Message::from_vec(&buf[..len])?;
+            let mut reply =
+                crate::app::dns::helper::build_dns_response_message(&query, true);
+            for query in &query.queries {
+                reply.add_answer(rr::Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    rr::RData::A(rr::rdata::A(Ipv4Addr::LOCALHOST)),
+                ));
+            }
+            names.send_to(&reply.to_vec()?, from).await?;
+        }
+    };
+
+    let outbound: crate::proxy::AnyOutboundHandler =
+        Arc::new(crate::proxy::socks::outbound::Handler::new(
+            crate::proxy::socks::outbound::HandlerOptions {
+                name: "p".into(),
+                server: "proxy.invalid".into(),
+                port: proxy.local_addr()?.port(),
+                ..Default::default()
+            },
+        ));
+    let nameserver = |net, host: [u8; 4], port, proxy: Option<&str>| NameServer {
+        net,
+        host: url::Host::Ipv4(host.into()),
+        port,
+        path: None,
+        interface: None,
+        proxy: proxy.map(str::to_owned),
+    };
+    let udp = |port| nameserver(DNSNetMode::Udp, [127, 0, 0, 1], port, None);
+    let resolver = EnhancedResolver::new(
+        Config {
+            default_nameserver: vec![udp(9)],
+            proxy_server_nameserver: Some(vec![udp(names_port)]),
+            nameserver: vec![nameserver(
+                DNSNetMode::Tcp,
+                [192, 0, 2, 53],
+                53,
+                Some("p"),
+            )],
+            ..Default::default()
+        },
+        ThreadSafeCacheFile::new("", false),
+        None,
+        Arc::new(tokio::sync::RwLock::new(
+            [("p".to_owned(), outbound)].into(),
+        )),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    tokio::select! {
+        result = answer => return result,
+        result = resolver.resolve("example.com", false) => {
+            anyhow::bail!("ended before the proxy was dialed: {result:?}")
+        }
+        accepted = proxy.accept() => accepted?,
+    };
+    Ok(())
+}

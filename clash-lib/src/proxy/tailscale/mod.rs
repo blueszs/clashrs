@@ -520,7 +520,7 @@ async fn probe(
             if previous.map(|p| &p["state"])
                 != Some(&serde_json::json!("needs-login"))
             {
-                tracing::info!("tailscale: node needs login, visit {url}");
+                tracing::info!(auth_url = %url, "tailscale: node needs login");
             }
             serde_json::json!({ "state": "needs-login" })
         }
@@ -531,7 +531,10 @@ async fn probe(
         // Control-server errors can carry the login URL, so they are not
         // returned; the refresh logs once that the control server failed.
         Err(e) => {
-            tracing::debug!("tailscale status: control server error: {e}");
+            tracing::debug!(
+                "tailscale status: control server error: {}",
+                redact_urls(&e.to_string())
+            );
             serde_json::json!({ "state": "error", "error": "control server error" })
         }
     }

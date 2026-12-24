@@ -1,5 +1,6 @@
 use russh::keys::{EcdsaCurve, HashAlg};
 use totp_rs::{Rfc6238, Secret, TOTP};
+use tracing::warn;
 
 use crate::{
     config::internal::proxy::{OutboundSsh, Totp},
@@ -111,6 +112,13 @@ impl TryFrom<&OutboundSsh> for Handler {
             Some(Err(e)) => return Err(e),
             None => None,
         };
+
+        if s.host_key.is_none() {
+            warn!(
+                "ssh proxy {}: any server is trusted because `host-key` is not set",
+                s.common_opts.name
+            );
+        }
 
         let h = Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),

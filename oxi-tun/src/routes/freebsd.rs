@@ -42,12 +42,9 @@ use network_interface::NetworkInterface;
 // `route_table` value and/or pre-set `net.fibs` in `/boot/loader.conf`.
 
 /// Routing-table state we persist to disk so clean-up can restore the original
-/// default route even after a crash / kill -9.
-fn state_file() -> std::path::PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push("clash-rs-fib-tun.state");
-    p
-}
+/// default route even after a crash / kill -9. Only root can write to its
+/// directory: any user could plant a file or a symlink in /tmp.
+const STATE_FILE: &str = "/var/run/clash-rs-fib-tun.state";
 
 /// A next hop, with the interface of a link-local one.
 type NextHop = (IpAddr, u32);
@@ -79,13 +76,13 @@ impl FibState {
         }
         s.push_str(&format!("route_all={}\n", self.route_all));
         s.push_str(&format!("route_all_v6={}\n", self.route_all_v6));
-        std::fs::write(state_file(), s)
+        std::fs::write(STATE_FILE, s)
     }
 
-    /// The saved state. One that lacks the TUN, the FIB or the gateway is
-    /// unusable: restoring from it could remove the wrong routes.
+    /// The saved state. One that lacks the TUN, the bypass FIB or the gateway
+    /// is unusable: restoring from it could remove the wrong routes.
     fn load() -> Option<FibState> {
-        let s = std::fs::read_to_string(state_file()).ok()?;
+        let s = std::fs::read_to_string(STATE_FILE).ok()?;
         let field = |key: &str| {
             s.lines()
                 .filter_map(|line| line.split_once('='))
@@ -95,7 +92,7 @@ impl FibState {
         let state = (|| {
             Some(FibState {
                 tun_name: field("tun")?,
-                fib: field("fib")?.parse().ok()?,
+                fib: field("fib")?.parse().ok().filter(|&fib| fib != 0)?,
                 gw4: parse_hop(&field("gw4")?).filter(|(ip, _)| ip.is_ipv4())?,
                 gw6: field("gw6").and_then(|g| {
                     let hop = parse_hop(&g).filter(|(ip, _)| ip.is_ipv6());
@@ -109,16 +106,13 @@ impl FibState {
             })
         })();
         if state.is_none() {
-            warn!(
-                "freebsd tun: ignoring unreadable state file {}",
-                state_file().display()
-            );
+            warn!("freebsd tun: ignoring unreadable state file {STATE_FILE}");
         }
         state
     }
 
     fn remove() {
-        let _ = std::fs::remove_file(state_file());
+        let _ = std::fs::remove_file(STATE_FILE);
     }
 }
 
@@ -1063,7 +1057,7 @@ mod tests {
         setup_policy_routing(&cfg, &via)?;
         assert_eq!(route_get(0, "-6", "default")?.1.as_deref(), Some("tun96"));
         assert_eq!(route_get(3, "-6", "default")?, before);
-        let saved = std::fs::read_to_string(state_file())?;
+        let saved = std::fs::read_to_string(STATE_FILE)?;
         assert!(
             saved.contains(&format!(
                 "gw6={}",

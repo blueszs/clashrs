@@ -2,8 +2,6 @@ use hickory_proto::op::Message;
 use serde::Deserialize;
 use std::{future::Future, net::SocketAddr};
 
-mod dummy_keys;
-
 mod handler;
 
 #[cfg(test)]

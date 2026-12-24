@@ -715,9 +715,10 @@ pub(crate) fn check_unknown_fields(s: &str) -> crate::Result<Config> {
 pub struct DohListenDef {
     /// Address to listen on, e.g. `127.0.0.1:53555`.
     pub addr: String,
-    /// Path to the PEM-encoded CA certificate used for TLS.
+    /// Path to the PEM-encoded certificate used for TLS. A new self-signed one
+    /// is used when neither this nor `ca-key` is set.
     pub ca_cert: Option<String>,
-    /// Path to the PEM-encoded CA private key used for TLS.
+    /// Path to the PEM-encoded private key used for TLS.
     pub ca_key: Option<String>,
     /// TLS SNI hostname advertised to clients.
     pub hostname: Option<String>,
@@ -730,9 +731,10 @@ pub struct DohListenDef {
 pub struct DotListenDef {
     /// Address to listen on, e.g. `127.0.0.1:53554`.
     pub addr: String,
-    /// Path to the PEM-encoded CA certificate used for TLS.
+    /// Path to the PEM-encoded certificate used for TLS. A new self-signed one
+    /// is used when neither this nor `ca-key` is set.
     pub ca_cert: Option<String>,
-    /// Path to the PEM-encoded CA private key used for TLS.
+    /// Path to the PEM-encoded private key used for TLS.
     pub ca_key: Option<String>,
 }
 

@@ -598,6 +598,7 @@ impl FromStr for DNSNetMode {
 
 #[derive(Clone)]
 pub struct Opts {
+    /// Resolves `host` and the server of `proxy`.
     pub father: Option<Arc<dyn ClashResolver>>,
     pub host: url::Host<String>,
     pub port: u16,
@@ -1029,10 +1030,15 @@ async fn dns_stream_builder(
     addr: net::SocketAddr,
     iface: Option<OutboundInterface>,
 ) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), Error> {
+    // The system may send its queries back to this resolver.
+    let proxy_resolver = match &opts.father {
+        Some(father) => father.clone(),
+        None => Arc::new(dns::SystemResolver::new(false)?),
+    };
     let runtime = DnsRuntimeProvider::new(
         opts.proxy.clone(),
         opts.outbounds.clone(),
-        Arc::new(dns::SystemResolver::new(false)?),
+        proxy_resolver,
         iface,
         opts.fw_mark,
         opts.rule_dispatch.clone(),

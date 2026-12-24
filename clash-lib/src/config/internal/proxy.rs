@@ -465,6 +465,8 @@ pub struct OutboundTrojan {
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
     pub udp: Option<bool>,
     pub network: Option<String>,
     pub grpc_opts: Option<GrpcOpt>,
@@ -489,6 +491,8 @@ pub struct OutboundVmess {
     pub udp: Option<bool>,
     pub tls: Option<bool>,
     pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
     #[serde(alias = "servername")]
     pub server_name: Option<String>,
     pub network: Option<String>,
@@ -514,6 +518,8 @@ pub struct OutboundVless {
     pub udp: Option<bool>,
     pub tls: Option<bool>,
     pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
     #[serde(alias = "servername")]
     pub server_name: Option<String>,
     pub network: Option<String>,
@@ -654,6 +660,7 @@ pub struct OutboundSsh {
     pub password: Option<String>,
     pub private_key: Option<String>,
     pub private_key_passphrase: Option<String>,
+    /// Public keys to accept from the server. Any is accepted if not set.
     pub host_key: Option<Vec<String>>,
     pub host_key_algorithms: Option<Vec<String>>,
     pub totp_opt: Option<TotpOption>,

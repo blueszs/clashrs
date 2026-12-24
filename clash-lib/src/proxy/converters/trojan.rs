@@ -56,6 +56,7 @@ impl TryFrom<&OutboundTrojan> for Handler {
                     }),
                     tls_cert: s.tls_cert.clone(),
                     tls_key: s.tls_key.clone(),
+                    fingerprint: s.fingerprint.clone(),
                     ..Default::default()
                 })?;
                 Some(TransportLayer::Tls(client))

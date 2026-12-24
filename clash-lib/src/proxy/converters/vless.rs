@@ -74,6 +74,7 @@ impl TryFrom<&OutboundVless> for Handler {
                 skip_cert_verify,
                 tls_cert: s.tls_cert.clone(),
                 tls_key: s.tls_key.clone(),
+                fingerprint: s.fingerprint.clone(),
                 client_fingerprint,
                 ..network.tls_options(&s.common_opts)
             })?))
