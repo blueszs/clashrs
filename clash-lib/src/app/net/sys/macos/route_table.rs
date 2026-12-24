@@ -78,8 +78,12 @@ fn route_dump(family: libc::c_int) -> io::Result<Vec<u8>> {
             return Err(e);
         }
     }
-    Err(io::Error::other("the routing table kept growing"))
+    Err(io::Error::other(RouteTableGrowing))
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("the routing table kept growing")]
+struct RouteTableGrowing;
 
 /// The interface the system routes `dst` through, by a routing socket
 /// `RTM_GET`. macOS routes depend on neither ports nor socket marks.

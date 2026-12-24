@@ -1,6 +1,9 @@
 use crate::{
     app::net::OutboundInterface,
-    common::{errors::FailureReason, socket_mark::SocketMark},
+    common::{
+        errors::{FailureReason, ProxyError},
+        socket_mark::SocketMark,
+    },
 };
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
@@ -201,14 +204,14 @@ impl SocksAddr {
     #[inline]
     fn peek_cursor<T: AsRef<[u8]>>(cur: &mut io::Cursor<T>) -> io::Result<Self> {
         if cur.remaining() < 2 {
-            return Err(io::Error::other("invalid buf"));
+            return Err(insuff_bytes());
         }
 
         let atyp = cur.get_u8();
         match atyp {
             SocksAddrType::V4 => {
                 if cur.remaining() < 4 + 2 {
-                    return Err(io::Error::other("invalid buf"));
+                    return Err(insuff_bytes());
                 }
                 let addr = Ipv4Addr::from(cur.get_u32());
                 let port = cur.get_u16();
@@ -216,7 +219,7 @@ impl SocksAddr {
             }
             SocksAddrType::V6 => {
                 if cur.remaining() < 16 + 2 {
-                    return Err(io::Error::other("invalid buf"));
+                    return Err(insuff_bytes());
                 }
                 let addr = Ipv6Addr::from(cur.get_u128());
                 let port = cur.get_u16();
@@ -225,7 +228,7 @@ impl SocksAddr {
             SocksAddrType::DOMAIN => {
                 let domain_len = cur.get_u8() as usize;
                 if cur.remaining() < domain_len + 2 {
-                    return Err(io::Error::other("invalid buf"));
+                    return Err(insuff_bytes());
                 }
                 let mut buf = vec![0u8; domain_len];
                 cur.copy_to_slice(&mut buf);
@@ -984,15 +987,15 @@ impl Debug for Session {
 }
 
 fn invalid_domain() -> io::Error {
-    io::Error::other("invalid domain")
+    ProxyError::Protocol("invalid domain".into()).into()
 }
 
 fn invalid_atyp() -> io::Error {
-    io::Error::other("invalid address type")
+    ProxyError::Protocol("invalid address type".into()).into()
 }
 
 fn insuff_bytes() -> io::Error {
-    io::Error::other("insufficient bytes")
+    ProxyError::Protocol("insufficient bytes".into()).into()
 }
 
 #[cfg(test)]

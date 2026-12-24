@@ -1,7 +1,7 @@
 use super::inbound::{InboundHandlerTrait, Serving};
 use crate::{
     app::dispatcher::Dispatcher,
-    common::{errors::new_io_error, socket_mark::SocketMark},
+    common::{errors::ProxyError, socket_mark::SocketMark},
     proxy::utils::{AllowLan, TcpAcceptor, ToCanonical, is_own_listener},
     session::{Network, Session, Type},
 };
@@ -92,7 +92,7 @@ impl InboundHandlerTrait for RedirInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
-        Err(new_io_error("unsupported UDP protocol for Redir inbound"))
+        Err(ProxyError::Unsupported("UDP for Redir inbound").into())
     }
 }
 

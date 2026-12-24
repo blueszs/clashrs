@@ -1,13 +1,9 @@
-use std::net::SocketAddr;
+use std::{fmt, io, net::SocketAddr};
 
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::{
-    common::errors::{ProxyError, new_io_error},
-    proxy::AnyStream,
-    session::SocksAddr,
-};
+use crate::{common::errors::ProxyError, proxy::AnyStream, session::SocksAddr};
 
 pub const SOCKS5_VERSION: u8 = 0x05;
 
@@ -50,6 +46,39 @@ const ERROR_CODE_LOOKUP: &[&str] = &[
     "address type not supported",
 ];
 
+/// A failure reply from a SOCKS5 server. Its code sets the error kind.
+#[derive(Debug)]
+pub(crate) struct ReplyError(pub u8);
+
+impl fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = ERROR_CODE_LOOKUP
+            .get(usize::from(self.0))
+            .copied()
+            .unwrap_or("unknown error");
+        write!(f, "SOCKS5 request failed with {reason}")
+    }
+}
+
+impl std::error::Error for ReplyError {}
+
+impl From<ReplyError> for io::Error {
+    fn from(err: ReplyError) -> Self {
+        let kind = match err.0 {
+            0x03 => io::ErrorKind::NetworkUnreachable,
+            0x04 => io::ErrorKind::HostUnreachable,
+            0x05 => io::ErrorKind::ConnectionRefused,
+            0x06 => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, err)
+    }
+}
+
+fn unsupported_version() -> io::Error {
+    ProxyError::Protocol("unsupported SOCKS version".into()).into()
+}
+
 pub(crate) async fn client_handshake(
     s: &mut AnyStream,
     addr: &SocksAddr,
@@ -72,17 +101,17 @@ pub(crate) async fn client_handshake(
 
     s.read_exact(&mut buf[..2]).await?;
     if buf[0] != SOCKS5_VERSION {
-        return Err(new_io_error("unsupported SOCKS version"));
+        return Err(unsupported_version());
     }
 
     let method = buf[1];
     if method == auth_methods::USER_PASS {
-        let username = username
-            .as_ref()
-            .ok_or_else(|| new_io_error("missing username"))?;
-        let password = password
-            .as_ref()
-            .ok_or_else(|| new_io_error("missing password"))?;
+        let username = username.as_ref().ok_or_else(|| {
+            ProxyError::AuthenticationFailed("missing username".into())
+        })?;
+        let password = password.as_ref().ok_or_else(|| {
+            ProxyError::AuthenticationFailed("missing password".into())
+        })?;
 
         let mut buf = BytesMut::with_capacity(MAX_AUTH_LEN);
         buf.put_u8(1);
@@ -96,10 +125,21 @@ pub(crate) async fn client_handshake(
         s.read_exact(&mut buf[..2]).await?;
 
         if buf[1] != response_code::SUCCEEDED {
-            return Err(ProxyError::AuthenticationFailed("SOCKS5".into()).into());
+            return Err(ProxyError::AuthenticationFailed(
+                "SOCKS5 server rejected the credentials".into(),
+            )
+            .into());
         }
+    } else if method == auth_methods::NO_METHODS {
+        return Err(ProxyError::AuthenticationFailed(
+            "no SOCKS5 authentication method accepted".into(),
+        )
+        .into());
     } else if method != auth_methods::NO_AUTH {
-        return Err(new_io_error("unsupported SOCKS5 authentication method"));
+        return Err(ProxyError::Protocol(
+            "unsupported SOCKS5 authentication method".into(),
+        )
+        .into());
     }
 
     let mut buf = BytesMut::with_capacity(MAX_ADDR_LEN);
@@ -123,21 +163,11 @@ pub(crate) async fn client_handshake(
     s.read_exact(&mut buf).await?;
 
     if buf[0] != SOCKS5_VERSION {
-        return Err(new_io_error("unsupported SOCKS version"));
+        return Err(unsupported_version());
     }
 
     if buf[1] != response_code::SUCCEEDED {
-        return Err(new_io_error(
-            format!(
-                "SOCKS5 request failed with {}",
-                if buf[1] < ERROR_CODE_LOOKUP.len() as u8 {
-                    ERROR_CODE_LOOKUP[buf[1] as usize]
-                } else {
-                    "unknown error"
-                }
-            )
-            .as_str(),
-        ));
+        return Err(ReplyError(buf[1]).into());
     }
 
     SocksAddr::read_from(s).await
@@ -150,32 +180,72 @@ mod tests {
     use super::*;
     use crate::common::errors::FailureReason;
 
-    #[tokio::test]
-    async fn rejected_credentials_are_an_authentication_failure()
-    -> std::io::Result<()> {
+    /// Runs the client handshake against a server that answers `reply`.
+    async fn handshake_against(
+        reply: &'static [u8],
+        user: Option<&str>,
+    ) -> anyhow::Result<io::Error> {
         let (client, mut server) = tokio::io::duplex(1024);
-        server
-            .write_all(&[
-                SOCKS5_VERSION,
-                auth_methods::USER_PASS,
-                1,
-                response_code::FAILURE,
-            ])
-            .await?;
+        let server = tokio::spawn(async move {
+            let mut buf = [0; 64];
+            let _ = server.read(&mut buf).await;
+            // Returned so the pipe stays open until the client is done.
+            server.write_all(reply).await.map(|()| server)
+        });
         let mut client: AnyStream = Box::new(client);
+        let addr = SocksAddr::Domain("example.com".to_owned(), 443);
+        let user = user.map(str::to_owned);
         let result = client_handshake(
             &mut client,
-            &SocksAddr::any_ipv4(),
+            &addr,
             socks_command::CONNECT,
-            Some("user".into()),
-            Some("wrong".into()),
+            user.clone(),
+            user,
         )
         .await;
-        assert_eq!(
-            result.err().map(|err| FailureReason::of(&err)),
-            Some(FailureReason::AuthenticationFailed)
-        );
+        server.await??;
+        result
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("handshake succeeded"))
+    }
+
+    #[tokio::test]
+    async fn rejected_credentials_are_an_auth_failure() -> anyhow::Result<()> {
+        for (reply, user) in [
+            (&[SOCKS5_VERSION, auth_methods::NO_METHODS][..], None),
+            (&[SOCKS5_VERSION, auth_methods::USER_PASS][..], None),
+            (
+                &[SOCKS5_VERSION, auth_methods::USER_PASS, 1, 1][..],
+                Some("user"),
+            ),
+        ] {
+            let err = handshake_against(reply, user).await?;
+            assert_eq!(
+                FailureReason::of(&err),
+                FailureReason::AuthenticationFailed,
+                "{err}"
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn reply_codes_set_the_reason() {
+        let cases = [
+            (0x03, FailureReason::NetworkUnreachable),
+            (0x04, FailureReason::NetworkUnreachable),
+            (0x05, FailureReason::ConnectionRefused),
+            (0x06, FailureReason::Timeout),
+            (0x01, FailureReason::Other),
+        ];
+        for (code, reason) in cases {
+            let err = io::Error::from(ReplyError(code));
+            assert_eq!(FailureReason::of(&err), reason, "{err}");
+        }
+        assert_eq!(
+            ReplyError(0x05).to_string(),
+            "SOCKS5 request failed with connection refused"
+        );
     }
 
     #[tokio::test]

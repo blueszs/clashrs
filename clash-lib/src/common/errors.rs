@@ -158,8 +158,16 @@ pub enum ProxyError {
     Timeout(&'static str),
     #[error("target resolution failed")]
     TargetResolution,
+    #[error("failed to resolve {0}")]
+    Resolve(String),
     #[error("no outbound selected")]
     NoOutbound,
+    #[error("{0} is not supported")]
+    Unsupported(&'static str),
+    #[error("invalid config: {0}")]
+    InvalidConfig(String),
+    #[error("REJECT")]
+    Rejected,
 }
 
 impl ProxyError {
@@ -167,7 +175,12 @@ impl ProxyError {
         match self {
             // `transparent` hides the wrapped error from the source chain.
             Self::Io(err) => Some(FailureReason::of(err)),
-            Self::General(_) | Self::InvalidUrl(_) | Self::NoOutbound => None,
+            Self::General(_)
+            | Self::InvalidUrl(_)
+            | Self::NoOutbound
+            | Self::Unsupported(_)
+            | Self::InvalidConfig(_)
+            | Self::Rejected => None,
             Self::AuthenticationFailed(_) => {
                 Some(FailureReason::AuthenticationFailed)
             }
@@ -176,7 +189,21 @@ impl ProxyError {
             }
             Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
-            Self::TargetResolution => Some(FailureReason::DnsNoAnswer),
+            Self::TargetResolution | Self::Resolve(_) => {
+                Some(FailureReason::DnsNoAnswer)
+            }
+        }
+    }
+
+    fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Unsupported(_) => io::ErrorKind::Unsupported,
+            Self::InvalidConfig(_) | Self::InvalidUrl(_) => {
+                io::ErrorKind::InvalidInput
+            }
+            err => err
+                .reason()
+                .map_or(io::ErrorKind::Other, FailureReason::io_kind),
         }
     }
 }
@@ -185,12 +212,7 @@ impl From<ProxyError> for io::Error {
     fn from(err: ProxyError) -> Self {
         match err {
             ProxyError::Io(err) => err,
-            err => {
-                let kind = err
-                    .reason()
-                    .map_or(io::ErrorKind::Other, FailureReason::io_kind);
-                io::Error::new(kind, err)
-            }
+            err => io::Error::new(err.io_kind(), err),
         }
     }
 }

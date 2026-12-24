@@ -8,6 +8,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use crate::common::errors::ProxyError;
 use futures::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -65,7 +66,7 @@ impl<S> Closable<S> {
 }
 
 fn closed_error() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "ssh handshake timed out")
+    ProxyError::Timeout("ssh handshake").into()
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Closable<S> {

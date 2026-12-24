@@ -1,6 +1,6 @@
 use crate::{
     app::dispatcher::Dispatcher,
-    common::{errors::new_io_error, socket_mark::SocketMark},
+    common::{errors::ProxyError, socket_mark::SocketMark},
     proxy::utils::TcpAcceptor,
     session::{Network, Session, SocksAddr, Type},
 };
@@ -151,9 +151,10 @@ impl PacketIo for TunnelUdpIo {
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
         match pkt.dst_addr {
             SocksAddr::Ip(dst) => Ok((pkt.data, dst)),
-            SocksAddr::Domain(..) => Err(new_io_error(
-                "tunnel reply destination must be an IP address",
-            )),
+            SocksAddr::Domain(..) => Err(ProxyError::Protocol(
+                "tunnel reply destination must be an IP address".into(),
+            )
+            .into()),
         }
     }
 

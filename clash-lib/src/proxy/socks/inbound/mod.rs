@@ -17,7 +17,7 @@ use std::{net::SocketAddr, sync::Arc};
 pub use stream::handle_tcp;
 use tracing::info;
 
-use crate::common::errors::new_io_error;
+use crate::common::errors::ProxyError;
 pub use datagram::{decode_datagram, encode_datagram};
 
 pub struct SocksInbound {
@@ -90,6 +90,6 @@ impl InboundHandlerTrait for SocksInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
-        Err(new_io_error("UDP is not supported"))
+        Err(ProxyError::Unsupported("UDP").into())
     }
 }

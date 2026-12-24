@@ -1,6 +1,6 @@
 use crate::{
     Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
+    common::{auth::ThreadSafeAuthenticator, errors::ProxyError},
     proxy::{
         datagram::PacketDatagram,
         socks::{
@@ -24,6 +24,14 @@ use tracing::{instrument, trace, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn protocol_error(msg: &str) -> io::Error {
+    ProxyError::Protocol(msg.to_owned()).into()
+}
+
+fn auth_error(msg: &str) -> io::Error {
+    ProxyError::AuthenticationFailed(msg.to_owned()).into()
+}
+
 async fn handshake(
     s: &mut TcpStream,
     buf: &mut BytesMut,
@@ -34,12 +42,12 @@ async fn handshake(
         s.read_exact(&mut buf[..]).await?;
 
         if buf[0] != SOCKS5_VERSION {
-            return Err(io::Error::other("unsupported SOCKS version"));
+            return Err(protocol_error("unsupported SOCKS version"));
         }
 
         let n_methods = buf[1] as usize;
         if n_methods == 0 {
-            return Err(io::Error::other("malformed SOCKS data"));
+            return Err(protocol_error("malformed SOCKS data"));
         }
 
         buf.resize(n_methods, 0);
@@ -52,7 +60,7 @@ async fn handshake(
             if !methods.contains(&auth_methods::USER_PASS) {
                 s.write_all(&response).await?;
                 s.shutdown().await?;
-                return Err(new_io_error("auth required"));
+                return Err(auth_error("auth required"));
             }
 
             response[1] = auth_methods::USER_PASS;
@@ -74,9 +82,7 @@ async fn handshake(
                     response = [0x1, response_code::FAILURE];
                     s.write_all(&response).await?;
                     s.shutdown().await?;
-                    return Err(io::Error::other(
-                        "invalid UTF-8 in SOCKS5 username",
-                    ));
+                    return Err(auth_error("invalid UTF-8 in SOCKS5 username"));
                 }
             };
 
@@ -90,9 +96,7 @@ async fn handshake(
                     response = [0x1, response_code::FAILURE];
                     s.write_all(&response).await?;
                     s.shutdown().await?;
-                    return Err(io::Error::other(
-                        "invalid UTF-8 in SOCKS5 password",
-                    ));
+                    return Err(auth_error("invalid UTF-8 in SOCKS5 password"));
                 }
             };
 
@@ -110,7 +114,7 @@ async fn handshake(
                     response = [0x1, response_code::FAILURE];
                     s.write_all(&response).await?;
                     s.shutdown().await?;
-                    return Err(io::Error::other("auth failure"));
+                    return Err(auth_error("auth failure"));
                 }
             }
         } else if methods.contains(&auth_methods::NO_AUTH) {
@@ -119,14 +123,14 @@ async fn handshake(
         } else {
             s.write_all(&response).await?;
             s.shutdown().await?;
-            return Err(io::Error::other("auth failure"));
+            return Err(auth_error("auth failure"));
         }
     }
 
     buf.resize(3, 0);
     s.read_exact(&mut buf[..]).await?;
     if buf[0] != SOCKS5_VERSION {
-        return Err(io::Error::other("unsupported SOCKS version"));
+        return Err(protocol_error("unsupported SOCKS version"));
     }
 
     let dst = SocksAddr::read_from(s).await?;
@@ -164,9 +168,7 @@ async fn serve(
         handshake(&mut s, &mut buf, &authenticator),
     )
     .await
-    .map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out")
-    })
+    .map_err(|_| ProxyError::Timeout("SOCKS5 handshake").into())
     .and_then(|result| result);
     sess.connect_diagnostics.record(
         ConnectStageName::InboundHandshake,
@@ -262,7 +264,7 @@ async fn serve(
             buf.put_u8(0x0);
             SocksAddr::any_ipv4().write_buf(&mut buf);
             s.write_all(&buf).await?;
-            Err(io::Error::other("unsupported SOCKS command"))
+            Err(protocol_error("unsupported SOCKS command"))
         }
     }
 }
@@ -270,7 +272,10 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::auth::{PlainAuthenticator, User};
+    use crate::common::{
+        auth::{PlainAuthenticator, User},
+        errors::FailureReason,
+    };
 
     #[tokio::test]
     async fn no_acceptable_method_is_reported_as_such() -> anyhow::Result<()> {
@@ -289,7 +294,10 @@ mod tests {
             let auth: ThreadSafeAuthenticator =
                 Arc::new(PlainAuthenticator::new(users));
             let result = handshake(&mut server, &mut BytesMut::new(), &auth).await;
-            assert!(result.is_err());
+            let err = result
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("handshake passed"))?;
+            assert_eq!(FailureReason::of(&err), FailureReason::AuthenticationFailed);
             let mut reply = [0; 2];
             client.read_exact(&mut reply).await?;
             assert_eq!(reply, [SOCKS5_VERSION, auth_methods::NO_METHODS]);

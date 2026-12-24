@@ -1,5 +1,6 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::errors::{ProxyError, map_io_error},
     proxy::{
         datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
@@ -101,19 +102,17 @@ impl DirectUdpIo {
                     resolver
                         .resolve(&domain, false)
                         .await
-                        .map_err(|_| io::Error::other("resolve domain failed"))?
+                        .map_err(map_io_error)?
                 } else {
                     resolver
                         .resolve_v4(&domain, false)
                         .await
-                        .map_err(|_| io::Error::other("resolve domain failed"))?
+                        .map_err(map_io_error)?
                         .map(IpAddr::V4)
                 };
                 match ip {
                     Some(ip) => Ok(SocketAddr::from((ip, port))),
-                    None => Err(io::Error::other(format!(
-                        "resolve domain failed: {domain}"
-                    ))),
+                    None => Err(ProxyError::Resolve(domain.clone()).into()),
                 }
             }
             .await;
@@ -152,11 +151,7 @@ impl PacketIo for DirectUdpIo {
         if let DirectOutgoing::Resolving { pkt, task } = out {
             let dst = match ready!(Pin::new(task).poll(cx)) {
                 Ok(res) => res?,
-                Err(e) => {
-                    return Poll::Ready(Err(io::Error::other(format!(
-                        "DNS task panicked: {e}"
-                    ))));
-                }
+                Err(e) => return Poll::Ready(Err(io::Error::other(e))),
             };
             if let SocksAddr::Domain(domain, _) = &pkt.dst_addr {
                 let now = Instant::now();

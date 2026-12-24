@@ -4,7 +4,7 @@ pub(crate) mod datagram;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::map_io_error,
+    common::errors::{ProxyError, map_io_error},
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
         datagram::PacketDatagram,
@@ -76,7 +76,7 @@ impl OutboundHandler for Handler {
                             .resolve(host.as_str(), false)
                             .map_err(map_io_error)
                             .await?
-                            .ok_or_else(|| std::io::Error::other("no dns result"))?;
+                            .ok_or(ProxyError::TargetResolution)?;
                         Ok(vec![std::net::SocketAddr::new(ip, port)])
                     } else {
                         Ok(ips

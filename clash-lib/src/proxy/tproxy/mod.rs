@@ -7,7 +7,6 @@ use super::{
 };
 use crate::{
     app::dispatcher::Dispatcher,
-    common::errors::new_io_error,
     proxy::{
         datagram::UdpPacket,
         dns_hijack::DnsHijacker,
@@ -174,6 +173,14 @@ struct ReplySockets {
     v6: Option<tokio::io::unix::AsyncFd<socket2::Socket>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to create TPROXY UDP raw reply socket ({domain:?}): {source}{hint}")]
+struct RawSocketError {
+    domain: socket2::Domain,
+    hint: &'static str,
+    source: io::Error,
+}
+
 // Client replies follow the route to the client. The outbound session mark
 // can select an upstream routing table with no return path to that client.
 fn new_reply_socket(
@@ -192,10 +199,11 @@ fn new_reply_socket(
         };
         io::Error::new(
             err.kind(),
-            format!(
-                "failed to create TPROXY UDP raw reply socket ({domain:?}): \
-                 {err}{hint}"
-            ),
+            RawSocketError {
+                domain,
+                hint,
+                source: err,
+            },
         )
     })?;
     socket.set_nonblocking(true)?;
@@ -242,9 +250,7 @@ async fn sendto_with_src(
             ));
         }
     }
-    builder
-        .write(&mut packet, buf)
-        .map_err(|x| new_io_error(format!("failed to build udp packet:{}", x)))?;
+    builder.write(&mut packet, buf).map_err(io::Error::other)?;
     let addr = if let SocketAddr::V6(mut v6) = dst {
         // Linux requires port zero on an IPv6 raw socket.
         v6.set_port(0);

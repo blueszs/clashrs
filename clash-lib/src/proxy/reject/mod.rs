@@ -1,5 +1,6 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::errors::ProxyError,
     proxy::{ConnectedDatagram, ConnectedStream, OutboundHandler},
     session::{ProxyName, Session},
 };
@@ -47,7 +48,7 @@ impl OutboundHandler for Handler {
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        Err(io::Error::other("REJECT"))
+        Err(ProxyError::Rejected.into())
     }
 
     async fn connect_datagram(
@@ -55,7 +56,7 @@ impl OutboundHandler for Handler {
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        Err(io::Error::other("REJECT"))
+        Err(ProxyError::Rejected.into())
     }
 
     async fn support_connector(&self) -> ConnectorType {

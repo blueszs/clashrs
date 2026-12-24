@@ -7,7 +7,7 @@ use russh::{
     keys::{PrivateKey, PrivateKeyWithHashAlg, load_secret_key},
 };
 
-use crate::common::errors::new_io_error;
+use crate::common::errors::ProxyError;
 
 use super::{HandlerOptions, connector::Client};
 
@@ -238,10 +238,18 @@ impl Auth for PublicKeyAuth {
     }
 }
 
+fn home_not_found() -> ProxyError {
+    ProxyError::InvalidConfig("home directory not found".into())
+}
+
 fn load_private_key(opts: &HandlerOptions) -> io::Result<PrivateKey> {
     let key_path_or_content = match opts.private_key.clone() {
         Some(key_path) => key_path,
-        None => return Err(new_io_error("private key not found")),
+        None => {
+            return Err(
+                ProxyError::InvalidConfig("private key not found".into()).into()
+            );
+        }
     };
     if key_path_or_content.contains("PRIVATE KEY") {
         // raw content
@@ -249,12 +257,10 @@ fn load_private_key(opts: &HandlerOptions) -> io::Result<PrivateKey> {
     } else {
         // file path
         let key_path = if key_path_or_content.starts_with("~") {
-            let home = dirs::home_dir()
-                .ok_or_else(|| new_io_error("home directory not found"))?;
+            let home = dirs::home_dir().ok_or_else(home_not_found)?;
             key_path_or_content.replacen(
                 "~",
-                home.to_str()
-                    .ok_or_else(|| new_io_error("home directory not found"))?,
+                home.to_str().ok_or_else(home_not_found)?,
                 1,
             )
         } else {
@@ -294,7 +300,7 @@ where
         let mut tried = 0;
         loop {
             if tried >= self.mac_retry {
-                return Err(russh::Error::ConnectionTimeout);
+                return Err(russh::Error::NotAuthenticated);
             }
             tracing::trace!("KeyboardInteractiveAuth loop, resp: {:?}", resp);
             match resp {
@@ -318,6 +324,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::errors::FailureReason;
     use rand_chacha::rand_core::SeedableRng;
     use russh::server;
 
@@ -326,21 +333,21 @@ mod tests {
         type Error = russh::Error;
     }
 
-    #[tokio::test]
-    async fn publickey_auth_on_a_closed_connection_is_an_error() -> anyhow::Result<()>
-    {
+    /// Connects to a server that rejects every login. Also returns its key.
+    async fn connect() -> anyhow::Result<(Handle<Client>, PrivateKey)> {
         let mut rng = rand_chacha::ChaCha12Rng::from_seed([7; 32]);
         let private_key =
             PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519)?;
         let mut config = server::Config::default();
         config.keys = vec![private_key.clone()];
+        config.auth_rejection_time = std::time::Duration::ZERO;
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             server::run_stream(Arc::new(config), server_io, Server)
                 .await?
                 .await
         });
-        let mut client = russh::client::connect_stream(
+        let client = russh::client::connect_stream(
             Default::default(),
             client_io,
             Client {
@@ -348,7 +355,41 @@ mod tests {
             },
         )
         .await?;
+        Ok((client, private_key))
+    }
 
+    #[tokio::test]
+    async fn rejected_login_is_an_auth_failure() -> anyhow::Result<()> {
+        let (mut client, _) = connect().await?;
+        let opts = HandlerOptions {
+            name: "ssh".into(),
+            common_opts: Default::default(),
+            server: "127.0.0.1".to_owned(),
+            port: 22,
+            username: "user".to_owned(),
+            password: Some("wrong".to_owned()),
+            totp: None,
+            private_key: None,
+            private_key_passphrase: None,
+            host_key: None,
+            host_key_algorithms: None,
+        };
+        let err = super::super::auth0(&mut client, &opts)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("login succeeded"))?;
+        assert_eq!(
+            FailureReason::of(&err),
+            FailureReason::AuthenticationFailed,
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publickey_auth_on_a_closed_connection_is_an_error() -> anyhow::Result<()>
+    {
+        let (mut client, private_key) = connect().await?;
         client
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await?;

@@ -5,7 +5,7 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{Request, Response};
 use tracing::warn;
 
-use crate::common::{auth::ThreadSafeAuthenticator, errors::map_io_error};
+use crate::common::auth::ThreadSafeAuthenticator;
 
 fn parse_basic_proxy_authorization(
     req: &Request<hyper::body::Incoming>,
@@ -38,7 +38,7 @@ pub fn authenticate_req(
         .header(hyper::header::PROXY_AUTHENTICATE, "Basic")
         .body(
             Full::new("Proxy Auth Required".into())
-                .map_err(map_io_error)
+                .map_err(|never| match never {})
                 .boxed(),
         )
         .unwrap();

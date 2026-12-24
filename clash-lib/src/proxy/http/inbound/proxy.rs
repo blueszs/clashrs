@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{TryFutureExt, future::BoxFuture};
+use futures::future::BoxFuture;
 
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
@@ -26,9 +26,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::{
     app::dispatcher::{Dispatcher, relay::copy_buf_bidirectional_with_timeout},
-    common::{
-        auth::ThreadSafeAuthenticator, errors::map_io_error, io::join_prefixed,
-    },
+    common::{auth::ThreadSafeAuthenticator, io::join_prefixed},
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},
 };
@@ -102,13 +100,15 @@ async fn proxy(
                     }
                 });
 
-                Ok(Response::new(Empty::new().map_err(map_io_error).boxed()))
+                Ok(Response::new(
+                    Empty::new().map_err(|never| match never {}).boxed(),
+                ))
             }
             _ => Ok(Response::builder()
                 .status(hyper::StatusCode::BAD_REQUEST)
                 .body(
                     Full::new(format!("invalid request uri: {}", req.uri()).into())
-                        .map_err(map_io_error)
+                        .map_err(|never| match never {})
                         .boxed(),
                 )
                 .unwrap()),
@@ -117,11 +117,7 @@ async fn proxy(
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         let downstream = hyper::upgrade::on(&mut req);
-        match client
-            .request(req)
-            .map_err(|x| ProxyError::General(x.to_string()))
-            .await
-        {
+        match client.request(req).await {
             Ok(mut res) => {
                 if res.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
                     let upstream = hyper::upgrade::on(&mut res);
@@ -131,13 +127,13 @@ async fn proxy(
                         }
                     });
                 }
-                Ok(res.map(|b| b.map_err(map_io_error).boxed()))
+                Ok(res.map(|b| b.map_err(std::io::Error::other).boxed()))
             }
             Err(e) => {
                 warn!("http proxy error: {}", e);
                 Ok(Response::builder()
                     .status(hyper::StatusCode::BAD_GATEWAY)
-                    .body(Empty::new().map_err(map_io_error).boxed())
+                    .body(Empty::new().map_err(|never| match never {}).boxed())
                     .unwrap())
             }
         }
@@ -153,8 +149,8 @@ async fn tunnel(
     let upgraded = futures::future::try_join(downstream, upstream);
     let (downstream, upstream) = tokio::time::timeout(TIMEOUT, upgraded)
         .await
-        .map_err(|_| ProxyError::General("upgrade timed out".to_owned()))?
-        .map_err(|e| ProxyError::General(e.to_string()))?;
+        .map_err(|_| ProxyError::Timeout("upgrade"))?
+        .map_err(std::io::Error::other)?;
     copy_buf_bidirectional_with_timeout(
         &mut TokioIo::new(downstream),
         &mut TokioIo::new(upstream),
@@ -164,7 +160,7 @@ async fn tunnel(
         None,
     )
     .await
-    .map_err(|e| ProxyError::General(format!("{e:?}")))?;
+    .map_err(std::io::Error::other)?;
     Ok(())
 }
 

@@ -3,7 +3,7 @@ mod datagram;
 use super::socks5::{client_handshake, socks_command};
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    common::errors::new_io_error,
+    common::errors::{ProxyError, map_io_error},
     impl_default_connector,
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
@@ -100,9 +100,9 @@ impl Handler {
         )
         .await?;
 
-        let bind_ip = bind_addr
-            .ip()
-            .ok_or(new_io_error("missing IP in bind address"))?;
+        let bind_ip = bind_addr.ip().ok_or_else(|| {
+            ProxyError::Protocol("missing IP in bind address".into())
+        })?;
         // An unspecified BND.ADDR is replaced by a fresh resolution of the
         // server, which may differ from the address replies come from.
         let relay_ip = (!bind_ip.is_unspecified()).then_some(bind_ip);
@@ -111,11 +111,8 @@ impl Handler {
             let remote_addr = proxy_server_resolver(&resolver)
                 .resolve(&self.opts.server, false)
                 .await
-                .map_err(|x| new_io_error(x.to_string().as_str()))?;
-            remote_addr.ok_or(new_io_error(
-                "no bind addr returned from server and failed to resolve server \
-                 address",
-            ))?
+                .map_err(map_io_error)?;
+            remote_addr.ok_or(ProxyError::TargetResolution)?
         } else {
             trace!("using server returned bind addr {}", bind_ip);
             bind_ip

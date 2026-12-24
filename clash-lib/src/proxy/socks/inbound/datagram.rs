@@ -9,6 +9,7 @@ use tokio::{io::ReadBuf, net::UdpSocket};
 use tracing::trace;
 
 use crate::{
+    common::errors::ProxyError,
     proxy::datagram::{PacketIo, UdpPacket, check_sent},
     session::SocksAddr,
 };
@@ -41,10 +42,10 @@ pub fn encode_datagram(data: &[u8], addr: &SocksAddr) -> Vec<u8> {
 /// The address and the payload of one datagram.
 pub fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, Vec<u8>)> {
     if src.len() < 3 {
-        return Err(std::io::Error::other("short SOCKS5 UDP header"));
+        return Err(ProxyError::Protocol("short SOCKS5 UDP header".into()).into());
     }
     if src[2] != 0 {
-        return Err(std::io::Error::other("unsupported FRAG"));
+        return Err(ProxyError::Protocol("unsupported FRAG".into()).into());
     }
     let addr = SocksAddr::peek_read(&src[3..])?;
     let packet = src[3 + addr.size()..].to_vec();
@@ -83,9 +84,10 @@ impl PacketIo for Socks5InboundIo {
             SocksAddr::Ip(client) => {
                 Ok((encode_datagram(&pkt.data, &pkt.src_addr), client))
             }
-            SocksAddr::Domain(..) => {
-                Err(io::Error::other("SOCKS5 client must be an IP address"))
-            }
+            SocksAddr::Domain(..) => Err(ProxyError::Protocol(
+                "SOCKS5 client must be an IP address".into(),
+            )
+            .into()),
         }
     }
 
@@ -107,8 +109,7 @@ impl PacketIo for Socks5InboundIo {
                 trace!("dropping SOCKS5 UDP packet from {src}: not the client");
                 continue;
             }
-            let (dst, data) = decode_datagram(&self.buf[..len])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let (dst, data) = decode_datagram(&self.buf[..len])?;
             return Poll::Ready(Ok(UdpPacket::new(data, src.into(), dst)));
         }
     }
@@ -134,11 +135,17 @@ mod tests {
         assert_eq!(decode_datagram(&wire)?, (addr, b"hello".to_vec()));
         for bad in [
             &[0u8, 0][..],
+            &[0, 0, 0],
+            &[0, 0, 0, 1, 1, 2],
             &[0, 0, 1, 1, 1, 2, 3, 4, 0, 53],
             &[0, 0, 0, 9],
             &[0, 0, 0, 3, 3, b'a', b'b', b'c'],
         ] {
-            assert!(decode_datagram(bad).is_err());
+            // Any other kind counts as a socket fault and ends the stream.
+            assert_eq!(
+                decode_datagram(bad).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
         }
         Ok(())
     }
