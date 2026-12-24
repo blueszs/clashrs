@@ -698,6 +698,84 @@ async fn test_config_reload_explicit_and_stored_paths() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_api_servers_are_retried_without_the_old_secret() -> anyhow::Result<()>
+{
+    use http::StatusCode;
+
+    let wd = tempfile::tempdir()?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    // Nothing can be bound below a file.
+    let blocked = wd.path().join("dir");
+    std::fs::write(&blocked, "")?;
+    let config = |port: u16, secret: &str| {
+        format!(
+            "external-controller: 127.0.0.1:{port}\nsecret: \
+             {secret}\nexternal-controller-ipc: {}\n",
+            wd.path().join("dir/api.sock").display()
+        )
+    };
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config(port, "old")),
+            cwd: Some(wd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let send = async |method, path: &str, secret: &str, body: String| {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let request = hyper::Request::builder()
+            .uri(&url)
+            .method(method)
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(body)?;
+        anyhow::Ok(send_http_request(url.parse()?, request).await?.status())
+    };
+    let reload = async |secret: &str, config: String| {
+        let body = serde_json::json!({ "payload": config }).to_string();
+        send(http::Method::PUT, "/configs", secret, body).await
+    };
+    let version = async |secret| {
+        send(http::Method::GET, "/version", secret, String::new()).await
+    };
+
+    // Requests are served once the start of the IPC server has failed.
+    assert_eq!(version("old").await?, StatusCode::OK);
+    std::fs::remove_file(&blocked)?;
+    assert_eq!(
+        reload("old", config(port, "old")).await?,
+        StatusCode::NO_CONTENT
+    );
+    assert!(blocked.join("api.sock").exists());
+
+    std::fs::remove_dir_all(&blocked)?;
+    std::fs::write(&blocked, "")?;
+    assert!(!reload("old", config(port, "new")).await?.is_success());
+    assert_eq!(version("old").await?, StatusCode::UNAUTHORIZED);
+    assert_eq!(version("new").await?, StatusCode::OK);
+
+    // No server of this config can start: the previous address stays.
+    let used = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let unusable = config(used.local_addr()?.port(), "newer");
+    assert!(!reload("new", unusable).await?.is_success());
+    assert_eq!(version("new").await?, StatusCode::UNAUTHORIZED);
+    assert_eq!(version("newer").await?, StatusCode::OK);
+
+    // The same config again retries what failed.
+    std::fs::remove_file(&blocked)?;
+    let config = config(port, "newer");
+    assert_eq!(reload("newer", config).await?, StatusCode::NO_CONTENT);
+    assert!(blocked.join("api.sock").exists());
+    Ok(())
+}
+
 #[cfg(feature = "shadowsocks")]
 #[tokio::test(flavor = "current_thread")]
 async fn test_connections_returns_proxy_chain_names() {
@@ -1960,6 +2038,48 @@ async fn test_dns_query_invalid_hostname() {
         http::StatusCode::BAD_REQUEST,
         "GET /dns/query with invalid hostname should return 400"
     );
+}
+
+#[tokio::test]
+async fn patching_the_same_port_again_retries_it() -> anyhow::Result<()> {
+    use http::StatusCode;
+
+    let wd = tempfile::tempdir()?;
+    let bind = || std::net::TcpListener::bind(("127.0.0.1", 0));
+    let (controller, mixed, taken) = (bind()?, bind()?, bind()?);
+    let port = controller.local_addr()?.port();
+    let mixed_port = mixed.local_addr()?.port();
+    let taken_port = taken.local_addr()?.port();
+    drop((controller, mixed));
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(format!(
+                "external-controller: 127.0.0.1:{port}\nmixed-port: \
+                 {mixed_port}\nbind-address: 127.0.0.1\n"
+            )),
+            cwd: Some(wd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port, mixed_port],
+    )?;
+    let patch = async || {
+        let url = format!("http://127.0.0.1:{port}/configs");
+        let request = hyper::Request::builder()
+            .uri(&url)
+            .method(http::Method::PATCH)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "mixed-port": taken_port }).to_string())?;
+        anyhow::Ok(send_http_request(url.parse()?, request).await?.status())
+    };
+    for _ in 0..2 {
+        assert_eq!(patch().await?, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    drop(taken);
+    assert_eq!(patch().await?, StatusCode::ACCEPTED);
+    std::net::TcpStream::connect(("127.0.0.1", taken_port))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

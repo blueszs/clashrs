@@ -35,103 +35,125 @@ use crate::{
 };
 
 use crate::Dispatcher;
-use futures::future::BoxFuture;
 use network_interface::{Addr, NetworkInterfaceConfig};
+use tokio::{sync::oneshot, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span, warn};
 
-/// Builds TCP and UDP listener futures for a given handler.
-fn runners_for_handler(
-    handler: Arc<dyn InboundHandlerTrait>,
+/// What every listener of the current config shares.
+#[derive(Clone)]
+pub(crate) struct ListenerContext {
+    pub dispatcher: Arc<Dispatcher>,
+    pub authenticator: ThreadSafeAuthenticator,
+    pub dns_resolver: Option<ThreadSafeDNSResolver>,
+    /// The top-level setting, followed by listeners without their own.
+    pub allow_lan: AllowLan,
+}
+
+type UsersRx = Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>;
+
+/// The task that serves one inbound.
+pub(crate) struct ListenerTask {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl ListenerTask {
+    /// Also returns a receiver of what could not be bound, sent once every
+    /// address was tried.
+    pub fn spawn(
+        opts: &InboundOpts,
+        ctx: &ListenerContext,
+        users_rx: UsersRx,
+        parent: &CancellationToken,
+    ) -> (Self, oneshot::Receiver<Vec<String>>) {
+        let stop = parent.child_token();
+        let (bound_tx, bound_rx) = oneshot::channel();
+        let task = tokio::spawn(serve(
+            opts.common_opts().name.clone(),
+            build_handlers(opts, ctx, users_rx),
+            stop.clone(),
+            bound_tx,
+        ));
+        (Self { stop, task }, bound_rx)
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.task.is_finished()
+    }
+
+    pub fn stop(&self) {
+        self.stop.cancel();
+    }
+
+    /// Waits until the listener is stopped and its ports can be bound again.
+    pub async fn join(self) {
+        if let Err(e) = self.task.await {
+            error!("inbound listener task failed: {e}");
+        }
+    }
+}
+
+async fn serve(
     name: String,
-    addr: IpAddr,
-    port: u16,
-) -> Vec<BoxFuture<'static, Result<(), crate::Error>>> {
-    let mut runners: Vec<BoxFuture<'static, Result<(), crate::Error>>> = Vec::new();
-
-    if handler.handle_tcp() {
-        let tcp_listener = handler.clone();
-        let n = name.clone();
-        runners.push(Box::pin(async move {
-            info!("{} TCP listening at: {}:{}", n, addr, port);
-            tcp_listener
-                .listen_tcp()
-                .await
-                .inspect_err(|x| error!("handler {} tcp listen failed: {x}", n))
-                .map_err(|e| e.into())
-        }));
+    handlers: Result<Vec<Arc<dyn InboundHandlerTrait>>, crate::Error>,
+    stop: CancellationToken,
+    bound: oneshot::Sender<Vec<String>>,
+) {
+    let mut failures = Vec::new();
+    let mut failed = |what: &str, e: &dyn std::fmt::Display| {
+        error!("inbound {name}: {what}: {e}");
+        failures.push(format!("{name}: {what}: {e}"));
+    };
+    let handlers = handlers.unwrap_or_else(|e| {
+        failed("cannot be created", &e);
+        Vec::new()
+    });
+    let mut serving = Vec::new();
+    for handler in &handlers {
+        if handler.handle_tcp() {
+            match handler.listen_tcp().await {
+                Ok(listener) => serving.push(listener),
+                Err(e) => failed("TCP listen failed", &e),
+            }
+        }
+        if handler.handle_udp() {
+            let span = info_span!("udp_listener", inbound = %name);
+            match handler.listen_udp().instrument(span.clone()).await {
+                Ok(listener) => serving.push(Box::pin(listener.instrument(span))),
+                Err(e) => failed("UDP listen failed", &e),
+            }
+        }
     }
-
-    if handler.handle_udp() {
-        let udp_listener = handler;
-        runners.push(Box::pin(async move {
-            udp_listener
-                .listen_udp()
-                .instrument(info_span!("udp_listener", inbound = %name))
-                .await
-                .inspect_err(|x| error!("handler {} udp listen failed: {x}", name))
-                .map_err(|e| e.into())
-        }));
+    let _ = bound.send(failures);
+    if serving.is_empty() {
+        return;
     }
-
-    runners
+    let serving =
+        futures::future::join_all(serving.into_iter().map(async |listener| {
+            if let Err(e) = listener.await {
+                error!("inbound {name} failed: {e}");
+            }
+        }));
+    tokio::select! {
+        _ = serving => warn!("inbound {name} has exited"),
+        () = stop.cancelled() => info!("inbound {name} is closed"),
+    }
+    for handler in &handlers {
+        handler.released().await;
+    }
 }
 
-pub(crate) fn build_network_listeners(
-    inbound_opts: &InboundOpts,
-    allow_lan: &AllowLan,
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-    users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
-    dns_resolver: Option<ThreadSafeDNSResolver>,
-) -> Option<Vec<BoxFuture<'static, Result<(), crate::Error>>>> {
-    let addr = inbound_opts.common_opts().listen.0;
-
-    if cfg!(target_os = "ios") && is_ipv4_wildcard(addr) {
-        return build_ios_unspecified_listeners(
-            inbound_opts,
-            allow_lan,
-            dispatcher,
-            authenticator,
-            users_rx,
-            dns_resolver,
-        );
+/// One handler for each address that the inbound listens on.
+fn build_handlers(
+    opts: &InboundOpts,
+    ctx: &ListenerContext,
+    users_rx: UsersRx,
+) -> Result<Vec<Arc<dyn InboundHandlerTrait>>, crate::Error> {
+    if cfg!(target_os = "ios") && is_ipv4_wildcard(opts.common_opts().listen.0) {
+        return build_ios_unspecified_handlers(opts, ctx, users_rx);
     }
-
-    build_listeners_for_opts(
-        inbound_opts,
-        allow_lan,
-        dispatcher,
-        authenticator,
-        users_rx,
-        dns_resolver,
-    )
-}
-
-fn build_listeners_for_opts(
-    inbound_opts: &InboundOpts,
-    allow_lan: &AllowLan,
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-    users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
-    dns_resolver: Option<ThreadSafeDNSResolver>,
-) -> Option<Vec<BoxFuture<'static, Result<(), crate::Error>>>> {
-    let name = &inbound_opts.common_opts().name;
-    let addr = inbound_opts.common_opts().listen.0;
-    let port = inbound_opts.common_opts().port;
-    let handler = build_handler(
-        inbound_opts,
-        allow_lan,
-        dispatcher,
-        authenticator,
-        users_rx,
-        dns_resolver,
-    )?;
-    let runners = runners_for_handler(handler, name.to_string(), addr, port);
-    if runners.is_empty() {
-        warn!("no listener for {}", name);
-        return None;
-    }
-    Some(runners)
+    Ok(build_handler(opts, ctx, users_rx)?.into_iter().collect())
 }
 
 /// Only `0.0.0.0` is expanded per interface on iOS; `[::]` binds as is.
@@ -153,105 +175,81 @@ fn ipv4_bind_addrs(
     })
 }
 
-fn build_ios_unspecified_listeners(
-    inbound_opts: &InboundOpts,
-    allow_lan: &AllowLan,
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-    users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
-    dns_resolver: Option<ThreadSafeDNSResolver>,
-) -> Option<Vec<BoxFuture<'static, Result<(), crate::Error>>>> {
-    let name = &inbound_opts.common_opts().name;
-
-    let all_ifaces = match network_interface::NetworkInterface::show() {
-        Ok(ifaces) => ifaces,
-        Err(e) => {
-            error!("failed to get network interfaces: {e}");
-            return Some(failed_listener(crate::Error::Operation(format!(
-                "{name}: failed to get network interfaces: {e}"
-            ))));
-        }
-    };
-
-    let iface_v4s = all_ifaces
-        .into_iter()
-        .flat_map(|iface| iface.addr)
-        .filter_map(|addr| match addr {
+fn build_ios_unspecified_handlers(
+    opts: &InboundOpts,
+    ctx: &ListenerContext,
+    users_rx: UsersRx,
+) -> Result<Vec<Arc<dyn InboundHandlerTrait>>, crate::Error> {
+    let ifaces = network_interface::NetworkInterface::show().map_err(|e| {
+        crate::Error::Operation(format!("failed to get network interfaces: {e}"))
+    })?;
+    let iface_v4s = ifaces.into_iter().flat_map(|iface| iface.addr).filter_map(
+        |addr| match addr {
             Addr::V4(v4) => Some(v4.ip),
             _ => None,
-        });
+        },
+    );
 
-    let runners: Vec<_> = ipv4_bind_addrs(iface_v4s)
-        .flat_map(|iface_addr| {
-            let mut opts = inbound_opts.clone();
-            opts.common_opts_mut().listen = BindAddress(IpAddr::V4(iface_addr));
-            build_listeners_for_opts(
-                &opts,
-                allow_lan,
-                dispatcher.clone(),
-                authenticator.clone(),
-                users_rx.clone(),
-                dns_resolver.clone(),
-            )
-        })
-        .flatten()
-        .collect();
-
-    if runners.is_empty() {
-        warn!("no listener for {}", name);
-        return Some(failed_listener(crate::Error::Operation(format!(
-            "{name}: no listener on any IPv4 interface"
-        ))));
+    let mut handlers = Vec::new();
+    for iface_addr in ipv4_bind_addrs(iface_v4s) {
+        let mut opts = opts.clone();
+        opts.common_opts_mut().listen = BindAddress(IpAddr::V4(iface_addr));
+        handlers.extend(build_handler(&opts, ctx, users_rx.clone())?);
     }
-    Some(runners)
+    if handlers.is_empty() {
+        return Err(crate::Error::Operation(
+            "no listener on any IPv4 interface".to_owned(),
+        ));
+    }
+    Ok(handlers)
 }
 
-/// A runner that fails immediately, so callers record the error instead of
-/// treating the inbound as started.
-fn failed_listener(
-    err: crate::Error,
-) -> Vec<BoxFuture<'static, Result<(), crate::Error>>> {
-    vec![Box::pin(async move { Err(err) })]
-}
-
+/// `None` for an inbound that this platform does not support.
 fn build_handler(
     listener: &InboundOpts,
-    allow_lan: &AllowLan,
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-    #[allow(unused)] users_rx: Option<
-        tokio::sync::watch::Receiver<Vec<InboundUser>>,
-    >,
-    #[allow(unused)] dns_resolver: Option<ThreadSafeDNSResolver>,
-) -> Option<Arc<dyn InboundHandlerTrait>> {
+    ctx: &ListenerContext,
+    users_rx: UsersRx,
+) -> Result<Option<Arc<dyn InboundHandlerTrait>>, crate::Error> {
+    let ListenerContext {
+        dispatcher,
+        authenticator,
+        #[allow(unused)]
+        dns_resolver,
+        allow_lan,
+    } = ctx.clone();
     let fw_mark = listener.common_opts().fw_mark;
     let allow_lan = match listener.common_opts().allow_lan {
         Some(own) => own.into(),
-        None => allow_lan.clone(),
+        None => allow_lan,
     };
-    match listener {
-        InboundOpts::Http { common_opts, .. } => Some(Arc::new(HttpInbound::new(
+    let users_rx = users_rx.unwrap_or_else(|| {
+        // The users never change.
+        let users = listener.users().cloned().unwrap_or_default();
+        tokio::sync::watch::channel(users).1
+    });
+    let handler: Arc<dyn InboundHandlerTrait> = match listener {
+        InboundOpts::Http { common_opts, .. } => Arc::new(HttpInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
             allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
-        ))),
+        )),
 
-        InboundOpts::Socks { common_opts, .. } => Some(Arc::new(SocksInbound::new(
+        InboundOpts::Socks { common_opts, .. } => Arc::new(SocksInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
             allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
-        ))),
-        InboundOpts::Mixed { common_opts, .. } => Some(Arc::new(MixedInbound::new(
+        )),
+        InboundOpts::Mixed { common_opts, .. } => Arc::new(MixedInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
             allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
-        ))),
+        )),
         #[cfg(feature = "tproxy")]
         InboundOpts::TProxy {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -262,20 +260,20 @@ fn build_handler(
         } => {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                Some(Arc::new(TproxyInbound::new(
+                Arc::new(TproxyInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
                     allow_lan,
                     dispatcher,
                     fw_mark,
                     dns_resolver,
                     *dns_hijack,
-                )))
+                ))
             }
 
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 warn!("tproxy is not supported on this platform");
-                None
+                return Ok(None);
             }
         }
         #[cfg(feature = "redir")]
@@ -286,17 +284,17 @@ fn build_handler(
         } => {
             #[cfg(target_os = "linux")]
             {
-                Some(Arc::new(RedirInbound::new(
+                Arc::new(RedirInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
                     allow_lan,
                     dispatcher,
                     fw_mark,
-                )))
+                ))
             }
             #[cfg(not(target_os = "linux"))]
             {
                 warn!("redir is not supported on this platform");
-                None
+                return Ok(None);
             }
         }
         InboundOpts::Tunnel {
@@ -304,121 +302,80 @@ fn build_handler(
             network,
             target,
             proxy,
-        } => TunnelInbound::new(
-            (common_opts.listen.0, common_opts.port).into(),
-            dispatcher,
-            network.clone(),
-            target.clone(),
-            fw_mark,
-        )
-        .inspect_err(|x| {
-            warn!("tunnel inbound handler failed to create: {x}");
-        })
-        .map(|x| Arc::new(x.with_proxy(proxy.clone())) as _)
-        .ok(),
+        } => Arc::new(
+            TunnelInbound::new(
+                (common_opts.listen.0, common_opts.port).into(),
+                dispatcher,
+                network.clone(),
+                target.clone(),
+                fw_mark,
+            )?
+            .with_proxy(proxy.clone()),
+        ),
         #[cfg(feature = "shadowsocks")]
         InboundOpts::Shadowsocks {
             common_opts,
             udp,
             cipher,
             password,
-            users,
-        } => {
-            // Use the provided watch receiver, or create a static one for
-            // non-provider (static config) inbounds whose user list never
-            // changes.
-            let rx = users_rx
-                .unwrap_or_else(|| tokio::sync::watch::channel(users.clone()).1);
-            Some(Arc::new(ShadowsocksInbound::new(InboundOptions {
-                addr: (common_opts.listen.0, common_opts.port).into(),
-                password: password.clone(),
-                udp: *udp,
-                cipher: cipher.clone(),
-                allow_lan,
-                dispatcher,
-                authenticator,
-                fw_mark: common_opts.fw_mark,
-                users_rx: rx,
-            })))
-        }
+            ..
+        } => Arc::new(ShadowsocksInbound::new(InboundOptions {
+            addr: (common_opts.listen.0, common_opts.port).into(),
+            password: password.clone(),
+            udp: *udp,
+            cipher: cipher.clone(),
+            allow_lan,
+            dispatcher,
+            authenticator,
+            fw_mark,
+            users_rx,
+        })),
         InboundOpts::Anytls {
             common_opts,
             password,
             certificate,
             private_key,
             fallback,
-            users,
-        } => {
-            let rx = users_rx
-                .unwrap_or_else(|| tokio::sync::watch::channel(users.clone()).1);
-            match AnytlsInbound::new(AnytlsInboundOptions {
-                addr: (common_opts.listen.0, common_opts.port).into(),
-                password: password.clone(),
-                certificate: certificate.clone(),
-                private_key: private_key.clone(),
-                fallback: fallback.clone(),
-                allow_lan,
-                dispatcher,
-                fw_mark: common_opts.fw_mark,
-                users_rx: rx,
-            }) {
-                Ok(h) => Some(Arc::new(h)),
-                Err(e) => {
-                    warn!("anytls inbound failed to init: {e}");
-                    None
-                }
-            }
-        }
+            ..
+        } => Arc::new(AnytlsInbound::new(AnytlsInboundOptions {
+            addr: (common_opts.listen.0, common_opts.port).into(),
+            password: password.clone(),
+            certificate: certificate.clone(),
+            private_key: private_key.clone(),
+            fallback: fallback.clone(),
+            allow_lan,
+            dispatcher,
+            fw_mark,
+            users_rx,
+        })?),
         InboundOpts::Hysteria2 {
             common_opts,
             password,
             certificate,
             private_key,
-            users,
-        } => {
-            let rx = users_rx
-                .unwrap_or_else(|| tokio::sync::watch::channel(users.clone()).1);
-            match Hysteria2Inbound::new(Hysteria2InboundOptions {
-                addr: (common_opts.listen.0, common_opts.port).into(),
-                password: password.clone(),
-                certificate: certificate.clone(),
-                private_key: private_key.clone(),
-                allow_lan,
-                dispatcher,
-                fw_mark: common_opts.fw_mark,
-                users_rx: rx,
-            }) {
-                Ok(h) => Some(Arc::new(h)),
-                Err(e) => {
-                    warn!("hysteria2 inbound failed to init: {e}");
-                    None
-                }
-            }
-        }
-    }
+            ..
+        } => Arc::new(Hysteria2Inbound::new(Hysteria2InboundOptions {
+            addr: (common_opts.listen.0, common_opts.port).into(),
+            password: password.clone(),
+            certificate: certificate.clone(),
+            private_key: private_key.clone(),
+            allow_lan,
+            dispatcher,
+            fw_mark,
+            users_rx,
+        })?),
+    };
+    Ok(Some(handler))
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{failed_listener, ipv4_bind_addrs, is_ipv4_wildcard};
+    use super::{ipv4_bind_addrs, is_ipv4_wildcard};
 
     fn collect(ifaces: Vec<Vec<Ipv4Addr>>) -> Vec<Ipv4Addr> {
         ipv4_bind_addrs(ifaces.into_iter().flatten()).collect()
-    }
-
-    #[tokio::test]
-    async fn failed_listener_reports_error() {
-        let runners =
-            failed_listener(crate::Error::Operation("no listener".to_owned()));
-        assert_eq!(runners.len(), 1);
-        for runner in runners {
-            match runner.await {
-                Err(crate::Error::Operation(msg)) => assert_eq!(msg, "no listener"),
-                other => panic!("unexpected result: {other:?}"),
-            }
-        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::{
         logging,
     },
     config::{def, internal::config::BindAddress, safe_paths::SafePaths},
+    runner::Runner,
 };
 
 #[derive(Serialize)]
@@ -310,7 +311,6 @@ async fn patch_configs(
         return Err(super::not_ready());
     }
     let inbound_manager = components.inbound_manager.clone();
-    let mut need_restart = false;
     let bind_address = if let Some(addr) = &payload.bind_address {
         let Ok(bind_address) = addr.parse::<BindAddress>() else {
             return Err(ApiError::new(
@@ -332,7 +332,6 @@ async fn patch_configs(
     }
     if let Some(bind_address) = bind_address {
         inbound_manager.set_bind_address(bind_address).await;
-        need_restart = true;
     }
 
     if payload.rebuild_listeners() {
@@ -343,8 +342,7 @@ async fn patch_configs(
             tproxy_port: payload.tproxy_port,
             mixed_port: payload.mixed_port,
         };
-        let changed = inbound_manager.change_ports(ports).await;
-        need_restart |= changed;
+        inbound_manager.change_ports(ports).await;
     }
 
     if let Some(allow_lan) = payload.allow_lan {
@@ -357,10 +355,11 @@ async fn patch_configs(
         components.dispatcher.set_mode(mode);
     }
 
-    let restart = if need_restart {
-        inbound_manager.restart().await
+    // Also retries listeners that failed to start before.
+    let failures = if payload.rebuild_listeners() {
+        inbound_manager.start().await
     } else {
-        Ok(())
+        Vec::new()
     };
 
     if let Some(unified) = payload.unified_delay {
@@ -373,8 +372,14 @@ async fn patch_configs(
         components.dns_resolver.set_ipv6(ipv6);
     }
 
-    restart.map_err(|e| {
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
+    if !failures.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "settings applied, but listeners failed to start: {}",
+                failures.join("; ")
+            ),
+        ));
+    }
     Ok((StatusCode::ACCEPTED, Json(Message::new("configs updated"))))
 }

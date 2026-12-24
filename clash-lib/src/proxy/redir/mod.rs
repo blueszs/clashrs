@@ -1,4 +1,4 @@
-use super::inbound::InboundHandlerTrait;
+use super::inbound::{InboundHandlerTrait, Serving};
 use crate::{
     app::dispatcher::Dispatcher,
     common::{errors::new_io_error, socket_mark::SocketMark},
@@ -50,46 +50,48 @@ impl InboundHandlerTrait for RedirInbound {
         false
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let acceptor =
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
         let listen_addr = acceptor.local_addr()?;
 
-        loop {
-            let (socket, src_addr) = acceptor.accept().await;
+        Ok(Box::pin(async move {
+            loop {
+                let (socket, src_addr) = acceptor.accept().await;
 
-            // get redirect traffic original destination
-            let orig_dst = match get_original_destination_addr(&socket) {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("redir get_original_destination failed: {e}");
+                // get redirect traffic original destination
+                let orig_dst = match get_original_destination_addr(&socket) {
+                    Ok(a) => a.to_canonical(),
+                    Err(e) => {
+                        warn!("redir get_original_destination failed: {e}");
+                        continue;
+                    }
+                };
+                if is_own_listener(listen_addr, orig_dst) {
+                    warn!("redir: {src_addr} connected to the listener itself");
                     continue;
                 }
-            };
-            if is_own_listener(listen_addr, orig_dst) {
-                warn!("redir: {src_addr} connected to the listener itself");
-                continue;
+
+                let sess = Session {
+                    network: Network::Tcp,
+                    typ: Type::Redir,
+                    source: src_addr,
+                    destination: orig_dst.into(),
+                    so_mark: self.fw_mark,
+                    ..Default::default()
+                };
+
+                trace!("redir new tcp conn {}", sess);
+
+                let dispatcher = self.dispatcher.clone();
+                tokio::spawn(async move {
+                    dispatcher.dispatch_stream(sess, Box::new(socket)).await;
+                });
             }
-
-            let sess = Session {
-                network: Network::Tcp,
-                typ: Type::Redir,
-                source: src_addr,
-                destination: orig_dst.into(),
-                so_mark: self.fw_mark,
-                ..Default::default()
-            };
-
-            trace!("redir new tcp conn {}", sess);
-
-            let dispatcher = self.dispatcher.clone();
-            tokio::spawn(async move {
-                dispatcher.dispatch_stream(sess, Box::new(socket)).await;
-            });
-        }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         Err(new_io_error("unsupported UDP protocol for Redir inbound"))
     }
 }

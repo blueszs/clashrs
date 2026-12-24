@@ -1,12 +1,52 @@
 use axum::Router;
-use tracing::error;
+#[cfg(any(unix, windows))]
+use futures::TryFutureExt;
+use futures::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
+/// Pipes of this process. The listener and each connection of a pipe hold its
+/// entry alive.
+#[cfg(windows)]
+static OPEN_PIPES: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Weak<()>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Creates the first instance of the pipe, or none if this process still has
+/// the pipe open. Also returns its entry in `OPEN_PIPES`.
+#[cfg(windows)]
+fn claim_pipe(
+    path: &str,
+    sddl: &std::ffi::CStr,
+) -> crate::Result<(Option<NamedPipeServer>, std::sync::Arc<()>)> {
+    use std::sync::{Arc, PoisonError, Weak};
+
+    // Windows ignores the case of the name.
+    let name = path.to_lowercase();
+    let mut pipes = OPEN_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
+    let open = pipes.get(&name).and_then(Weak::upgrade);
+    let first = match create_named_pipe_with_security(path, true, sddl) {
+        Ok(server) => Some(server),
+        // The client asking for this restart may still hold the pipe.
+        Err(crate::Error::Operation(e)) if open.is_some() => {
+            tracing::warn!("{path} is still in use, retrying: {e}");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let open = open.unwrap_or_default();
+    pipes.retain(|_, entry| entry.strong_count() > 0);
+    pipes.insert(name, Arc::downgrade(&open));
+    Ok((first, open))
+}
+
+/// Creates the pipe. The result serves it until `closing` or an error.
 #[cfg(windows)]
 pub async fn serve_ipc(
     router: Router,
     path: &str,
     sddl: Option<&str>,
-) -> crate::Result<()> {
+    closing: CancellationToken,
+) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     use axum::ServiceExt;
     use tower::{Layer, util::MapRequestLayer};
     use tracing::info;
@@ -17,29 +57,42 @@ pub async fn serve_ipc(
             .map_err(|_| {
                 crate::Error::InvalidConfig("invalid NUL in pipe SDDL".into())
             })?;
-    // Validate before accept starts retrying pipe creation errors.
-    SecurityAttributesGuard::new(&sddl)?;
-
     info!("Starting API server on NamedPipe {path}");
+    // Later instances are retried, but the first one shows whether the pipe can
+    // be created at all. The name of a closed pipe takes a moment to be free.
+    let mut retries = 0..10;
+    let (next, open) = loop {
+        match claim_pipe(path, &sddl) {
+            Ok(claimed) => break claimed,
+            Err(crate::Error::Operation(_)) if retries.next().is_some() => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let listener = NamedPipeListener {
         path: path.to_string(),
         sddl,
-        first_instance: true,
-        next: None,
+        first_instance: next.is_none(),
+        next,
+        open,
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
-    axum::serve(listener, app.into_make_service())
-        .await
-        .map_err(|e| {
-            error!("NamedPipe API server error: {}", e);
-            crate::Error::Operation(format!("NamedPipe API server error: {e}"))
-        })?;
-    Ok(())
+    let server = axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(closing.cancelled_owned());
+    Ok(Box::pin(server.into_future().map_err(|e| {
+        crate::Error::Operation(format!("NamedPipe API server error: {e}"))
+    })))
 }
 
+/// Binds the socket. The result serves it until `closing` or an error.
 #[cfg(unix)]
-pub async fn serve_ipc(router: Router, path: &str) -> crate::Result<()> {
+pub async fn serve_ipc(
+    router: Router,
+    path: &str,
+    closing: CancellationToken,
+) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     use axum::ServiceExt;
     use std::path::PathBuf;
     use tower::{Layer, util::MapRequestLayer};
@@ -70,17 +123,20 @@ pub async fn serve_ipc(router: Router, path: &str) -> crate::Result<()> {
 
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
-    axum::serve(uds, app.into_make_service())
-        .await
-        .map_err(|e| {
-            error!("IPC API Server error: {}", e);
-            crate::Error::Operation(format!("IPC API Server error: {e}"))
-        })
+    let server = axum::serve(uds, app.into_make_service())
+        .with_graceful_shutdown(closing.cancelled_owned());
+    Ok(Box::pin(server.into_future().map_err(|e| {
+        crate::Error::Operation(format!("IPC API Server error: {e}"))
+    })))
 }
 
 #[cfg(all(not(unix), not(windows)))]
-pub async fn serve_ipc(_router: Router, _path: &str) -> crate::Result<()> {
-    error!("IPC only get supported on Unix and Windows");
+pub async fn serve_ipc(
+    _router: Router,
+    _path: &str,
+    _closing: CancellationToken,
+) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
+    tracing::error!("IPC only get supported on Unix and Windows");
     Err(crate::Error::Operation(
         "IPC only get supported on Unix and Windows".to_string(),
     ))
@@ -186,6 +242,8 @@ struct NamedPipeListener {
     first_instance: bool,
     /// Instance already listening for the next client.
     next: Option<NamedPipeServer>,
+    /// Its entry in `OPEN_PIPES`.
+    open: std::sync::Arc<()>,
 }
 
 #[cfg(windows)]
@@ -238,7 +296,9 @@ impl NamedPipeListener {
 #[cfg(windows)]
 impl axum::serve::Listener for NamedPipeListener {
     type Addr = ();
-    type Io = NamedPipeServer;
+    /// The closure does nothing, but holds the entry in `OPEN_PIPES`.
+    type Io =
+        tokio_util::io::InspectReader<NamedPipeServer, Box<dyn FnMut(&[u8]) + Send>>;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         use tokio::time::{Duration, sleep};
@@ -258,7 +318,11 @@ impl axum::serve::Listener for NamedPipeListener {
                         Ok(next) => self.next = Some(next),
                         Err(e) => warn!("Failed to create next named pipe: {e}"),
                     }
-                    return (server, ());
+                    let open = self.open.clone();
+                    let hold = Box::new(move |_: &[u8]| {
+                        let _ = &open;
+                    });
+                    return (Self::Io::new(server, hold), ());
                 }
                 Err(e) => {
                     warn!("Failed to connect named pipe: {}. Retrying...", e);
@@ -422,9 +486,52 @@ mod tests {
     #[cfg(all(not(unix), not(windows)))]
     async fn test_serve_ipc_unsupported_platform() {
         let router = test_router();
-        let result = serve_ipc(router, "test_path").await;
+        let result = serve_ipc(router, "test_path", Default::default()).await;
         assert!(result.is_err());
         assert!(logs_contain("IPC only get supported on Unix and Windows"));
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn restarts_while_a_client_holds_the_pipe() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let path = test_pipe_path("clash_test_restart");
+        let foreign =
+            create_named_pipe_with_security(path, true, c"D:(A;;GA;;;WD)")?;
+        let serve = async |path: &str| {
+            let closing = CancellationToken::new();
+            let server =
+                serve_ipc(test_router(), path, None, closing.clone()).await?;
+            anyhow::Ok((closing, tokio::spawn(server)))
+        };
+        assert!(serve(path).await.is_err(), "taken by someone else");
+        drop(foreign);
+
+        let (closing, first) = serve(path).await?;
+        let client = open_pipe(path).await?;
+        closing.cancel();
+        // The case of the name does not matter.
+        let (_closing, second) = serve(&path.replace("clash", "CLASH")).await?;
+        drop(client);
+        first.await??;
+        wait_for_pipe(path).await?;
+
+        // Taken by someone else once this process no longer has it open.
+        second.abort();
+        let _ = second.await;
+        let _foreign = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let sddl = c"D:(A;;GA;;;WD)";
+                match create_named_pipe_with_security(path, true, sddl) {
+                    Ok(server) => break server,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await?;
+        assert!(serve(path).await.is_err(), "taken by someone else again");
+        Ok(())
     }
 
     #[tokio::test]
@@ -436,7 +543,7 @@ mod tests {
         for sddl in ["D:(A;;GRGW;;;BU", "D:\0"] {
             let result = timeout(
                 Duration::from_secs(1),
-                serve_ipc(test_router(), path, Some(sddl)),
+                serve_ipc(test_router(), path, Some(sddl), Default::default()),
             )
             .await
             .expect("invalid SDDL should fail during setup");
@@ -455,13 +562,14 @@ mod tests {
         };
 
         let path = test_pipe_path("test_named_pipe_listener_next");
+        let sddl = std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?;
         let mut listener = NamedPipeListener {
             path: path.to_string(),
-            sddl: std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?,
-            first_instance: true,
-            next: None,
+            first_instance: false,
+            open: Default::default(),
+            next: Some(create_named_pipe_with_security(path, true, &sddl)?),
+            sddl,
         };
-        listener.next = Some(listener.try_create()?);
 
         let client1 = ClientOptions::new().open(path)?;
         let (server1, ()) =
@@ -489,7 +597,9 @@ mod tests {
         let server_handle = tokio::spawn({
             let router = router.clone();
             async move {
-                let _ = serve_ipc(router, path, None).await;
+                serve_ipc(router, path, None, Default::default())
+                    .await?
+                    .await
             }
         });
 
@@ -567,7 +677,8 @@ mod tests {
         let server_handle = tokio::spawn({
             let socket_path = socket_path.clone();
             async move {
-                let _ = serve_ipc(router, socket_path.to_str().unwrap()).await;
+                let path = socket_path.to_string_lossy();
+                serve_ipc(router, &path, Default::default()).await?.await
             }
         });
 
@@ -646,7 +757,8 @@ mod tests {
         let server_handle = tokio::spawn({
             let socket_path = socket_path.clone();
             async move {
-                let _ = serve_ipc(router, socket_path.to_str().unwrap()).await;
+                let path = socket_path.to_string_lossy();
+                serve_ipc(router, &path, Default::default()).await?.await
             }
         });
 
@@ -733,7 +845,9 @@ mod tests {
         let server_handle = tokio::spawn({
             let router = router.clone();
             async move {
-                let _ = serve_ipc(router, path, None).await;
+                serve_ipc(router, path, None, Default::default())
+                    .await?
+                    .await
             }
         });
 
@@ -818,7 +932,9 @@ mod tests {
         let server_handle = tokio::spawn({
             let router = router.clone();
             async move {
-                serve_ipc(router, path, None).await.unwrap();
+                serve_ipc(router, path, None, Default::default())
+                    .await?
+                    .await
             }
         });
 

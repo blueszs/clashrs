@@ -81,7 +81,15 @@ fn restart_resolves_relative_directory_in_compatibility_mode() -> anyhow::Result
 
     let result = (|| -> anyhow::Result<String> {
         starts.recv_timeout(TIMEOUT)?;
-        let restart = request(&socket, "POST", "/restart")?;
+        // The API answers before the core has started.
+        let mut restart = request(&socket, "POST", "/restart")?;
+        for _ in 0..100 {
+            if !restart.contains("core is not ready") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            restart = request(&socket, "POST", "/restart")?;
+        }
         anyhow::ensure!(restart.contains(r#""status":"ok""#), "{restart}");
         starts
             .recv_timeout(TIMEOUT)

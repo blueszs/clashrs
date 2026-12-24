@@ -214,29 +214,10 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_udp_replies_are_fetched_over_tcp() -> anyhow::Result<()> {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::{TcpListener, UdpSocket},
-        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Windows reserves port ranges per protocol, and its ephemeral TCP
-        // ports are near-sequential, so pick random ports below that range.
-        let mut attempts_left = 50;
-        let (tcp, addr, udp) = loop {
-            let addr: std::net::SocketAddr =
-                ([127, 0, 0, 1], rand::random_range(20000..40000)).into();
-            let bound = async {
-                anyhow::Ok((
-                    TcpListener::bind(addr).await?,
-                    UdpSocket::bind(addr).await?,
-                ))
-            };
-            match bound.await {
-                Ok((tcp, udp)) => break (tcp, addr, udp),
-                Err(_) if attempts_left > 0 => attempts_left -= 1,
-                Err(e) => return Err(e),
-            }
-        };
+        let (tcp, udp) = crate::tests::bind_tcp_and_udp().await?;
+        let addr = tcp.local_addr()?;
         tokio::spawn(async move {
             let mut buf = [0; 512];
             while let Ok((len, peer)) = udp.recv_from(&mut buf).await {

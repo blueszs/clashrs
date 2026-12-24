@@ -2,6 +2,7 @@ mod common;
 
 use clash_lib::{ClashConfigDef, Config, InboundOpts, Options};
 use common::{ClashInstance, send_http_request, wait_port_ready};
+use http_body_util::BodyExt;
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -178,7 +179,9 @@ async fn reload(api: u16, config: &str) {
         .body(serde_json::json!({"payload": config}).to_string())
         .unwrap();
     let res = send_http_request(uri.parse().unwrap(), req).await.unwrap();
-    assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+    let status = res.status();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, http::StatusCode::NO_CONTENT, "{body:?}");
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -23,7 +23,10 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
-use quinn::{Connection, Endpoint, ServerConfig};
+use quinn::{
+    AsyncUdpSocket, Connection, Endpoint, EndpointConfig, Runtime, ServerConfig,
+    TokioRuntime,
+};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use tokio::{
     sync::mpsc,
@@ -39,7 +42,7 @@ use crate::{
     proxy::{
         datagram::{PacketDatagram, PacketIo, UdpPacket, sink_closed},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
         utils::{AllowLan, SourceFilter, ToCanonical},
     },
     session::{Network, Session, SocksAddr, Type},
@@ -131,6 +134,8 @@ pub struct Hysteria2Inbound {
     server_config: ServerConfig,
     password: String,
     users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    /// The listening socket, for as long as something uses it.
+    socket: Mutex<Option<Weak<dyn AsyncUdpSocket>>>,
 }
 
 impl Drop for Hysteria2Inbound {
@@ -153,7 +158,12 @@ impl Hysteria2Inbound {
             server_config,
             password: opts.password,
             users_rx: opts.users_rx,
+            socket: Default::default(),
         })
+    }
+
+    fn lock_socket(&self) -> MutexGuard<'_, Option<Weak<dyn AsyncUdpSocket>>> {
+        self.socket.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -167,9 +177,18 @@ impl InboundHandlerTrait for Hysteria2Inbound {
         false // UDP is multiplexed over QUIC datagrams; no separate UDP socket
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
-        let endpoint = Endpoint::server(self.server_config.clone(), self.addr)?;
-        let local_addr = endpoint.local_addr()?;
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
+        let runtime = Arc::new(TokioRuntime);
+        let socket =
+            runtime.wrap_udp_socket(std::net::UdpSocket::bind(self.addr)?)?;
+        *self.lock_socket() = Some(Arc::downgrade(&socket));
+        let endpoint = CloseOnDrop(Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(self.server_config.clone()),
+            socket,
+            runtime,
+        )?);
+        let local_addr = endpoint.0.local_addr()?;
         let sources = SourceFilter::new(self.allow_lan.clone());
 
         let mut users_rx = self.users_rx.clone();
@@ -182,64 +201,94 @@ impl InboundHandlerTrait for Hysteria2Inbound {
         // end with the listener and release its port.
         let mut handshakes = FuturesUnordered::new();
 
-        loop {
-            tokio::select! {
-                incoming = endpoint.accept() => {
-                    let incoming = match incoming {
-                        Some(i) => i,
-                        None => {
-                            warn!("hysteria2 inbound {}: endpoint closed", self.addr);
-                            break;
-                        }
-                    };
+        Ok(Box::pin(async move {
+            loop {
+                tokio::select! {
+                    incoming = endpoint.0.accept() => {
+                        let incoming = match incoming {
+                            Some(i) => i,
+                            None => {
+                                warn!("hysteria2 inbound {}: endpoint closed", self.addr);
+                                break;
+                            }
+                        };
 
-                    let src_addr = incoming.remote_address().to_canonical();
-                    if !sources.allows(src_addr) {
-                        warn!(
-                            "hysteria2 connection from {src_addr} rejected: \
-                             allow-lan is off"
-                        );
-                        incoming.refuse();
-                        continue;
-                    }
-
-                    handshakes.push(async move { (src_addr, incoming.await) });
-                }
-
-                Some((src_addr, result)) = handshakes.next() => {
-                    let conn = match result {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            warn!("hysteria2 handshake with {src_addr} failed: {e}");
+                        let src_addr = incoming.remote_address().to_canonical();
+                        if !sources.allows(src_addr) {
+                            warn!(
+                                "hysteria2 connection from {src_addr} rejected: \
+                                 allow-lan is off"
+                            );
+                            incoming.refuse();
                             continue;
                         }
-                    };
-                    tokio::spawn(handle_connection(
-                        conn,
-                        src_addr,
-                        self.dispatcher.clone(),
-                        self.fw_mark,
-                        Arc::clone(&user_map),
-                    ));
-                }
 
-                Ok(()) = users_rx.changed() => {
-                    let users = users_rx.borrow_and_update().clone();
-                    info!(
-                        "hysteria2 inbound {}: user list updated ({} users)",
-                        self.addr,
-                        users.len()
-                    );
-                    user_map = build_user_map(&users, &self.password);
+                        handshakes.push(async move { (src_addr, incoming.await) });
+                    }
+
+                    Some((src_addr, result)) = handshakes.next() => {
+                        let conn = match result {
+                            Ok(conn) => conn,
+                            Err(e) => {
+                                warn!("hysteria2 handshake with {src_addr} failed: {e}");
+                                continue;
+                            }
+                        };
+                        tokio::spawn(handle_connection(
+                            conn,
+                            src_addr,
+                            self.dispatcher.clone(),
+                            self.fw_mark,
+                            Arc::clone(&user_map),
+                        ));
+                    }
+
+                    Ok(()) = users_rx.changed() => {
+                        let users = users_rx.borrow_and_update().clone();
+                        info!(
+                            "hysteria2 inbound {}: user list updated ({} users)",
+                            self.addr,
+                            users.len()
+                        );
+                        user_map = build_user_map(&users, &self.password);
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         // UDP is carried inside QUIC datagrams; no separate UDP socket.
-        Ok(())
+        Ok(Box::pin(std::future::ready(Ok(()))))
+    }
+
+    /// Clients share the listening socket, which stays open until they are told
+    /// that the server is gone.
+    async fn released(&self) {
+        let Some(socket) = self.lock_socket().take() else {
+            return;
+        };
+        let closed = async {
+            while socket.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if tokio::time::timeout(CLOSE_TIMEOUT, closed).await.is_err() {
+            warn!("hysteria2 inbound {}: socket is still in use", self.addr);
+        }
+    }
+}
+
+/// How long to wait for connections to end once the listener is stopped. QUIC
+/// takes about three round trips, and 3 s for one whose client never replied.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct CloseOnDrop(Endpoint);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"listener closed");
     }
 }
 
@@ -293,16 +342,21 @@ async fn handle_connection(
             Ok((send, recv)) => {
                 let dispatcher = dispatcher.clone();
                 let inbound_user = inbound_user.clone();
+                let conn = conn.clone();
                 tokio::spawn(async move {
-                    handle_tcp_stream(
+                    let stream = handle_tcp_stream(
                         send,
                         recv,
                         src_addr,
                         dispatcher,
                         fw_mark,
                         inbound_user,
-                    )
-                    .await;
+                    );
+                    // The stream keeps the socket open, also while it dials.
+                    tokio::select! {
+                        () = stream => {}
+                        _ = conn.closed() => {}
+                    }
                 });
             }
             Err(e) => {

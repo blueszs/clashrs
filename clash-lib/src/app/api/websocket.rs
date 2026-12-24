@@ -2,12 +2,17 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    extract::{Query, State, WebSocketUpgrade, ws::Message},
+    extract::{
+        Query, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
     response::Response,
     routing::get,
 };
+use futures::{SinkExt, StreamExt, stream::SplitSink};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::app::{
@@ -46,10 +51,49 @@ fn on_failed_upgrade(e: axum::Error) {
     warn!("ws upgrade error: {}", e);
 }
 
+/// Hands the socket to `handle`, until this API server closes: a new one may
+/// have another secret.
+fn upgrade<F, Fut>(
+    ws: WebSocketUpgrade,
+    closing: CancellationToken,
+    handle: F,
+) -> Response
+where
+    F: FnOnce(WebSocket) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    ws.on_failed_upgrade(on_failed_upgrade)
+        .on_upgrade(async move |socket| {
+            closing.run_until_cancelled(handle(socket)).await;
+        })
+}
+
+/// Like [`upgrade`], for a handler that only sends. Also ends when the client
+/// leaves, which sending alone does not notice while there is nothing to send.
+fn upgrade_push<F, Fut>(
+    ws: WebSocketUpgrade,
+    closing: CancellationToken,
+    push: F,
+) -> Response
+where
+    F: FnOnce(SplitSink<WebSocket, Message>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    upgrade(ws, closing, async move |socket| {
+        let (tx, mut rx) = socket.split();
+        let left = async { while let Some(Ok(_)) = rx.next().await {} };
+        tokio::select! {
+            () = push(tx) => {}
+            () = left => {}
+        }
+    })
+}
+
 /// Send the JSON of `next()` now and every `interval_secs` (at least one)
 /// seconds, until the client is gone.
 fn stream_json<T, F, Fut>(
     ws: WebSocketUpgrade,
+    closing: CancellationToken,
     interval_secs: u64,
     next: F,
 ) -> Response
@@ -58,27 +102,25 @@ where
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = T> + Send,
 {
-    ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
-        move |mut socket| async move {
-            // `interval` panics on a zero period.
-            let mut ticker =
-                tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
-            loop {
-                ticker.tick().await;
-                let body = match serde_json::to_string(&next().await) {
-                    Ok(body) => body,
-                    Err(e) => {
-                        warn!("failed to serialize ws message: {}", e);
-                        break;
-                    }
-                };
-                if let Err(e) = socket.send(Message::Text(body.into())).await {
-                    debug!("ws connection closed with error: {}", e);
+    upgrade_push(ws, closing, move |mut socket| async move {
+        // `interval` panics on a zero period.
+        let mut ticker =
+            tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+        loop {
+            ticker.tick().await;
+            let body = match serde_json::to_string(&next().await) {
+                Ok(body) => body,
+                Err(e) => {
+                    warn!("failed to serialize ws message: {}", e);
                     break;
                 }
+            };
+            if let Err(e) = socket.send(Message::Text(body.into())).await {
+                debug!("ws connection closed with error: {}", e);
+                break;
             }
-        },
-    )
+        }
+    })
 }
 
 async fn connections(
@@ -86,10 +128,15 @@ async fn connections(
     State(state): State<Arc<AppState>>,
     Query(query): Query<IntervalQuery>,
 ) -> Response {
-    stream_json(ws, query.interval.unwrap_or(1), move || {
-        let mgr = state.statistics_manager();
-        async move { mgr.snapshot() }
-    })
+    stream_json(
+        ws,
+        state.closing.clone(),
+        query.interval.unwrap_or(1),
+        move || {
+            let mgr = state.statistics_manager();
+            async move { mgr.snapshot() }
+        },
+    )
 }
 
 #[derive(Serialize)]
@@ -102,7 +149,7 @@ async fn traffic(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    stream_json(ws, 1, move || {
+    stream_json(ws, state.closing.clone(), 1, move || {
         let (up, down) = state.statistics_manager().now();
         std::future::ready(Traffic { up, down })
     })
@@ -113,9 +160,14 @@ async fn memory(
     State(state): State<Arc<AppState>>,
     Query(query): Query<IntervalQuery>,
 ) -> Response {
-    stream_json(ws, query.interval.unwrap_or(1), move || {
-        std::future::ready(GetMemoryResponse::new(&state.statistics_manager()))
-    })
+    stream_json(
+        ws,
+        state.closing.clone(),
+        query.interval.unwrap_or(1),
+        move || {
+            std::future::ready(GetMemoryResponse::new(&state.statistics_manager()))
+        },
+    )
 }
 
 async fn flows(
@@ -125,14 +177,19 @@ async fn flows(
 ) -> Response {
     let top = query.top.unwrap_or(20).clamp(1, 500);
     let include_closed = query.include_closed.unwrap_or(true);
-    stream_json(ws, query.interval.unwrap_or(5), move || {
-        let mgr = state.statistics_manager();
-        async move { build_flow_records(&mgr, top, include_closed).await }
-    })
+    stream_json(
+        ws,
+        state.closing.clone(),
+        query.interval.unwrap_or(5),
+        move || {
+            let mgr = state.statistics_manager();
+            async move { build_flow_records(&mgr, top, include_closed).await }
+        },
+    )
 }
 
 async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    stream_logs(ws, state.log_source_tx.subscribe())
+    stream_logs(ws, state.closing.clone(), state.log_source_tx.subscribe())
 }
 
 async fn events(
@@ -149,7 +206,7 @@ async fn events(
     } else {
         0
     };
-    stream_core_events(ws, rx, reader, revoked, since)
+    stream_core_events(ws, state.closing.clone(), rx, reader, revoked, since)
 }
 
 #[derive(Deserialize)]
@@ -160,91 +217,96 @@ struct EventQuery {
 
 fn stream_core_events(
     ws: WebSocketUpgrade,
+    closing: CancellationToken,
     mut rx: Receiver<CoreEvent>,
     events: crate::app::events::EventReader,
     mut revoked: tokio::sync::watch::Receiver<bool>,
     since: u64,
 ) -> Response {
-    ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
-        move |mut socket| async move {
-            if *revoked.borrow() {
-                return;
-            }
-            let mut last_id = since;
-            let (history, oldest) = events.replay_after(last_id);
-            if send_event_replay(&mut socket, history, oldest, &mut last_id, &mut revoked)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            if *revoked.borrow() {
-                return;
-            }
-            loop {
-                let incoming = tokio::select! {
-                    event = rx.recv() => (Some(event), None),
-                    message = socket.recv() => (None, Some(message)),
-                    _ = revoked.changed() => break,
-                };
-                if let Some(message) = incoming.1 {
-                    match message {
-                        Some(Ok(Message::Ping(payload))) => {
-                            if tokio::select! {
-                                result = socket.send(Message::Pong(payload)) => result.is_err(),
-                                _ = revoked.changed() => true,
-                            } {
-                                break;
-                            }
-                        }
-                        Some(Ok(Message::Pong(_)))
-                        | Some(Ok(Message::Text(_)))
-                        | Some(Ok(Message::Binary(_))) => continue,
-                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    }
-                }
-                let Some(event_result) = incoming.0 else {
-                    continue;
-                };
-                let event = match event_result {
-                    Ok(event) => event,
-                    Err(RecvError::Lagged(_)) => {
-                        let (history, oldest) = events.replay_after(last_id);
-                        if send_event_replay(
-                            &mut socket,
-                            history,
-                            oldest,
-                            &mut last_id,
-                            &mut revoked,
-                        )
-                        .await
-                        .is_err()
-                        {
+    upgrade(ws, closing, move |mut socket| async move {
+        if *revoked.borrow() {
+            return;
+        }
+        let mut last_id = since;
+        let (history, oldest) = events.replay_after(last_id);
+        if send_event_replay(
+            &mut socket,
+            history,
+            oldest,
+            &mut last_id,
+            &mut revoked,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        if *revoked.borrow() {
+            return;
+        }
+        loop {
+            let incoming = tokio::select! {
+                event = rx.recv() => (Some(event), None),
+                message = socket.recv() => (None, Some(message)),
+                _ = revoked.changed() => break,
+            };
+            if let Some(message) = incoming.1 {
+                match message {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if tokio::select! {
+                            result = socket.send(Message::Pong(payload)) => result.is_err(),
+                            _ = revoked.changed() => true,
+                        } {
                             break;
                         }
-                        if *revoked.borrow() {
-                            break;
-                        }
-                        continue;
                     }
-                    Err(RecvError::Closed) => break,
-                };
-                if event.id <= last_id {
-                    continue;
-                }
-                last_id = event.id;
-                let Ok(body) = serde_json::to_string(&event) else {
-                    continue;
-                };
-                if tokio::select! {
-                    result = socket.send(Message::Text(body.into())) => result.is_err(),
-                    _ = revoked.changed() => true,
-                } {
-                    break;
+                    Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Text(_)))
+                    | Some(Ok(Message::Binary(_))) => continue,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
-        },
-    )
+            let Some(event_result) = incoming.0 else {
+                continue;
+            };
+            let event = match event_result {
+                Ok(event) => event,
+                Err(RecvError::Lagged(_)) => {
+                    let (history, oldest) = events.replay_after(last_id);
+                    if send_event_replay(
+                        &mut socket,
+                        history,
+                        oldest,
+                        &mut last_id,
+                        &mut revoked,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    if *revoked.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            };
+            if event.id <= last_id {
+                continue;
+            }
+            last_id = event.id;
+            let Ok(body) = serde_json::to_string(&event) else {
+                continue;
+            };
+            if tokio::select! {
+                result = socket.send(Message::Text(body.into())) => result.is_err(),
+                _ = revoked.changed() => true,
+            } {
+                break;
+            }
+        }
+    })
 }
 
 async fn send_event_replay(
@@ -288,30 +350,32 @@ async fn send_event_replay(
     Ok(())
 }
 
-fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {
-    ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
-        move |mut socket| async move {
-            loop {
-                let evt = match rx.recv().await {
-                    Ok(evt) => evt,
-                    // A slow client misses events but stays connected.
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
-                };
-                let body = match serde_json::to_string(&evt) {
-                    Ok(body) => body,
-                    Err(e) => {
-                        warn!("Failed to serialize log event: {}", e);
-                        continue;
-                    }
-                };
-                if let Err(e) = socket.send(Message::Text(body.into())).await {
-                    warn!("ws send error: {}", e);
-                    break;
+fn stream_logs(
+    ws: WebSocketUpgrade,
+    closing: CancellationToken,
+    mut rx: Receiver<LogEvent>,
+) -> Response {
+    upgrade_push(ws, closing, move |mut socket| async move {
+        loop {
+            let evt = match rx.recv().await {
+                Ok(evt) => evt,
+                // A slow client misses events but stays connected.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
+            let body = match serde_json::to_string(&evt) {
+                Ok(body) => body,
+                Err(e) => {
+                    warn!("Failed to serialize log event: {}", e);
+                    continue;
                 }
+            };
+            if let Err(e) = socket.send(Message::Text(body.into())).await {
+                warn!("ws send error: {}", e);
+                break;
             }
-        },
-    )
+        }
+    })
 }
 
 #[cfg(test)]
@@ -320,7 +384,7 @@ mod tests {
 
     use super::*;
     use crate::config::def::LogLevel;
-    use futures::{StreamExt, TryStreamExt};
+    use futures::TryStreamExt;
 
     /// Serve `handler` and return its first `count` messages.
     async fn messages<F>(handler: F, count: usize) -> anyhow::Result<Vec<String>>
@@ -358,6 +422,7 @@ mod tests {
         let handler = move |ws| {
             stream_core_events(
                 ws,
+                Default::default(),
                 publisher.subscribe(),
                 publisher.reader(),
                 publisher.subscribe_revocation(),
@@ -388,7 +453,8 @@ mod tests {
     /// `interval=0` used to panic, which aborts a release build.
     #[tokio::test]
     async fn zero_interval_keeps_streaming() -> anyhow::Result<()> {
-        let handler = |ws| stream_json(ws, 0, || std::future::ready(1));
+        let handler =
+            |ws| stream_json(ws, Default::default(), 0, || std::future::ready(1));
         assert_eq!(messages(handler, 2).await?, ["1", "1"]);
         Ok(())
     }
@@ -404,7 +470,7 @@ mod tests {
                     msg: msg.to_owned(),
                 });
             }
-            stream_logs(ws, rx)
+            stream_logs(ws, Default::default(), rx)
         };
         let logs = messages(handler, 1).await?;
         assert!(logs.iter().any(|log| log.contains("kept")), "{logs:?}");

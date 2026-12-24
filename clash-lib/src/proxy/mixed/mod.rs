@@ -5,7 +5,11 @@ use crate::{
     session::{Network, Session, Type},
 };
 
-use super::{http, inbound::InboundHandlerTrait, socks};
+use super::{
+    http,
+    inbound::{InboundHandlerTrait, Serving},
+    socks,
+};
 use crate::common::errors::new_io_error;
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
@@ -61,96 +65,102 @@ impl InboundHandlerTrait for MixedInbound {
         false
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let acceptor =
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "mixed")?;
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
-        loop {
-            let (socket, src_addr) = acceptor.accept().await;
+        Ok(Box::pin(async move {
+            loop {
+                let (socket, src_addr) = acceptor.accept().await;
 
-            let Ok(sniff_permit) = sniff_slots.clone().try_acquire_owned() else {
-                warn!(
-                    "mixed listener {}: too many connections waiting to send data, \
-                     dropping {}",
-                    self.addr, src_addr
-                );
-                continue;
-            };
-
-            let dispatcher = self.dispatcher.clone();
-            let authenticator = self.authenticator.clone();
-            let fw_mark = self.fw_mark;
-            let listen_addr = self.addr;
-
-            // Sniff the protocol inside the per-connection task: a client
-            // that connects and sends nothing must not stall the accept loop
-            // for everyone else.
-            tokio::spawn(async move {
-                let mut p = [0; 1];
-                let n = match tokio::time::timeout(
-                    PROTOCOL_SNIFF_TIMEOUT,
-                    socket.peek(&mut p),
-                )
-                .await
-                {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => {
-                        warn!(
-                            "failed to peek socket on mixed listener {}: {:?}",
-                            listen_addr, e
-                        );
-                        return;
-                    }
-                    Err(_) => {
-                        // Idle preconnects and port scanners hit this
-                        // routinely, so keep it out of the warn log.
-                        debug!(
-                            "mixed listener {}: no data from {} within {:?}",
-                            listen_addr, src_addr, PROTOCOL_SNIFF_TIMEOUT
-                        );
-                        return;
-                    }
+                let Ok(sniff_permit) = sniff_slots.clone().try_acquire_owned()
+                else {
+                    warn!(
+                        "mixed listener {}: too many connections waiting to send \
+                         data, dropping {}",
+                        self.addr, src_addr
+                    );
+                    continue;
                 };
-                drop(sniff_permit);
-                if n != 1 {
-                    warn!("failed to peek socket on mixed listener {}", listen_addr);
-                    return;
-                }
 
-                match p[0] {
-                    socks::SOCKS5_VERSION => {
-                        let mut sess = Session {
-                            network: Network::Tcp,
-                            typ: Type::Socks5,
-                            source: src_addr,
-                            so_mark: fw_mark,
-                            ..Default::default()
-                        };
-                        let _ = socks::inbound::handle_tcp(
-                            &mut sess,
-                            socket,
-                            dispatcher,
-                            authenticator,
-                        )
-                        .await;
+                let dispatcher = self.dispatcher.clone();
+                let authenticator = self.authenticator.clone();
+                let fw_mark = self.fw_mark;
+                let listen_addr = self.addr;
+
+                // Sniff the protocol inside the per-connection task: a client
+                // that connects and sends nothing must not stall the accept
+                // loop for everyone else.
+                tokio::spawn(async move {
+                    let mut p = [0; 1];
+                    let n = match tokio::time::timeout(
+                        PROTOCOL_SNIFF_TIMEOUT,
+                        socket.peek(&mut p),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => {
+                            warn!(
+                                "failed to peek socket on mixed listener {}: {:?}",
+                                listen_addr, e
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            // Idle preconnects and port scanners hit this
+                            // routinely, so keep it out of the warn log.
+                            debug!(
+                                "mixed listener {}: no data from {} within {:?}",
+                                listen_addr, src_addr, PROTOCOL_SNIFF_TIMEOUT
+                            );
+                            return;
+                        }
+                    };
+                    drop(sniff_permit);
+                    if n != 1 {
+                        warn!(
+                            "failed to peek socket on mixed listener {}",
+                            listen_addr
+                        );
+                        return;
                     }
-                    _ => {
-                        http::handle_http(
-                            TokioIo::new(Box::new(socket) as _),
-                            src_addr,
-                            dispatcher,
-                            authenticator,
-                            fw_mark,
-                        )
-                        .await;
+
+                    match p[0] {
+                        socks::SOCKS5_VERSION => {
+                            let mut sess = Session {
+                                network: Network::Tcp,
+                                typ: Type::Socks5,
+                                source: src_addr,
+                                so_mark: fw_mark,
+                                ..Default::default()
+                            };
+                            let _ = socks::inbound::handle_tcp(
+                                &mut sess,
+                                socket,
+                                dispatcher,
+                                authenticator,
+                            )
+                            .await;
+                        }
+                        _ => {
+                            http::handle_http(
+                                TokioIo::new(Box::new(socket) as _),
+                                src_addr,
+                                dispatcher,
+                                authenticator,
+                                fw_mark,
+                            )
+                            .await;
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         Err(new_io_error("UDP is not supported"))
     }
 }

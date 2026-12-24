@@ -81,7 +81,8 @@ impl RuntimeComponents {
             self.stop_on_failed_activation(activation).await?;
         }
         self.apply_runtime_settings().await;
-        self.start_listeners();
+        // Each failure is logged. The other listeners work without it.
+        self.start_listeners().await;
         Ok(())
     }
 
@@ -131,31 +132,30 @@ impl RuntimeComponents {
         *self.dispatcher.default_interface().write().await = interface.clone();
     }
 
-    pub(crate) fn start_listeners(&self) {
+    /// Starts everything that listens, once. Returns what could not be bound.
+    pub(crate) async fn start_listeners(&self) -> Vec<String> {
         let pending = {
             let Ok(mut state) = self.activation.lock() else {
-                return;
+                return Vec::new();
             };
             if !matches!(*state, Activation::Starting { .. }) {
-                return;
+                return Vec::new();
             }
-            self.dns_listener.run_async();
-            self.inbound_manager.run_async();
             std::mem::replace(&mut *state, Activation::Ready)
         };
+        let mut failures = self.dns_listener.start().await;
+        // Listeners in the config come before the ones of providers.
+        failures.extend(self.inbound_manager.start().await);
         if let Activation::Starting { cwd, providers } = pending {
             let manager = self.inbound_manager.clone();
             let resolver = self.dns_resolver.clone();
             tokio::spawn(async move {
-                // Listeners in the config come first: wait until they are up.
-                if let Err(e) = manager.restart().await {
-                    warn!("{e}");
-                }
                 manager
                     .load_inbound_providers(cwd, providers, resolver)
                     .await;
             });
         }
+        failures
     }
 
     pub(crate) async fn stop_listeners(&self) {
@@ -163,9 +163,9 @@ impl RuntimeComponents {
             *state = Activation::Stopped;
         }
         self.dns_listener.shutdown();
-        let _ = self.dns_listener.join().await;
+        self.dns_listener.join().await;
         self.inbound_manager.shutdown();
-        let _ = self.inbound_manager.join().await;
+        self.inbound_manager.join().await;
         // Health checks, provider refreshes and group persistence of a
         // replaced configuration would otherwise keep running.
         self.outbound_manager.stop();

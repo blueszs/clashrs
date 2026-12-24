@@ -363,6 +363,17 @@ impl InboundOpts {
         }
     }
 
+    /// The users of a protocol that takes a list of them.
+    pub fn users(&self) -> Option<&Vec<InboundUser>> {
+        match self {
+            #[cfg(feature = "shadowsocks")]
+            InboundOpts::Shadowsocks { users, .. } => Some(users),
+            InboundOpts::Anytls { users, .. }
+            | InboundOpts::Hysteria2 { users, .. } => Some(users),
+            _ => None,
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             InboundOpts::Http { .. } => "http",

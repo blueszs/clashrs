@@ -149,7 +149,9 @@ async fn start_test_controller(
         None,
     );
     let start = tokio::spawn(async move {
-        crate::start_controller_and_activate(&api, &components).await
+        crate::start_controller_and_activate(&api, &components)
+            .await
+            .map(drop)
     });
     let client = reqwest::Client::builder().no_proxy().build()?;
     tokio::time::timeout(Duration::from_secs(5), async {

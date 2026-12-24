@@ -1,7 +1,10 @@
 use crate::common::socket_mark::SocketMark;
 mod udp;
 
-use super::{datagram::ChannelDatagram, inbound::InboundHandlerTrait};
+use super::{
+    datagram::ChannelDatagram,
+    inbound::{InboundHandlerTrait, Serving},
+};
 use crate::{
     app::dispatcher::Dispatcher,
     common::errors::new_io_error,
@@ -70,7 +73,7 @@ impl InboundHandlerTrait for TproxyInbound {
         true
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let (socket, dualstack) =
             try_create_dualstack_socket(self.addr, socket2::Type::STREAM)?;
         if dualstack || self.addr.is_ipv4() {
@@ -88,41 +91,43 @@ impl InboundHandlerTrait for TproxyInbound {
 
         let acceptor = TcpAcceptor::new(listener, self.sources.clone(), "tproxy");
 
-        loop {
-            let (socket, src_addr) = acceptor.accept().await;
+        Ok(Box::pin(async move {
+            loop {
+                let (socket, src_addr) = acceptor.accept().await;
 
-            // local_addr is getsockname
-            let orig_dst = match socket.local_addr() {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("tproxy local_addr failed: {e}");
+                // local_addr is getsockname
+                let orig_dst = match socket.local_addr() {
+                    Ok(a) => a.to_canonical(),
+                    Err(e) => {
+                        warn!("tproxy local_addr failed: {e}");
+                        continue;
+                    }
+                };
+                if is_own_listener(listen_addr, orig_dst) {
+                    warn!("tproxy: {src_addr} connected to the listener itself");
                     continue;
                 }
-            };
-            if is_own_listener(listen_addr, orig_dst) {
-                warn!("tproxy: {src_addr} connected to the listener itself");
-                continue;
+
+                let sess = Session {
+                    network: Network::Tcp,
+                    typ: Type::Tproxy,
+                    source: src_addr,
+                    destination: orig_dst.into(),
+                    so_mark: self.fw_mark,
+                    ..Default::default()
+                };
+
+                trace!("tproxy new tcp conn {}", sess);
+
+                let dispatcher = self.dispatcher.clone();
+                tokio::spawn(async move {
+                    dispatcher.dispatch_stream(sess, Box::new(socket)).await;
+                });
             }
-
-            let sess = Session {
-                network: Network::Tcp,
-                typ: Type::Tproxy,
-                source: src_addr,
-                destination: orig_dst.into(),
-                so_mark: self.fw_mark,
-                ..Default::default()
-            };
-
-            trace!("tproxy new tcp conn {}", sess);
-
-            let dispatcher = self.dispatcher.clone();
-            tokio::spawn(async move {
-                dispatcher.dispatch_stream(sess, Box::new(socket)).await;
-            });
-        }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         #[cfg(target_os = "android")]
         if let Some(mark) = self.fw_mark {
             mark.validate()?;
@@ -152,7 +157,7 @@ impl InboundHandlerTrait for TproxyInbound {
         };
         info!("TPROXY UDP listening at: {}", listener.local_addr);
 
-        handle_inbound_datagram(
+        Ok(Box::pin(handle_inbound_datagram(
             self.sources.clone(),
             Arc::new(replies),
             self.fw_mark,
@@ -160,8 +165,7 @@ impl InboundHandlerTrait for TproxyInbound {
             self.dispatcher.clone(),
             self.dns_resolver.clone(),
             self.dns_hijack,
-        )
-        .await
+        )))
     }
 }
 

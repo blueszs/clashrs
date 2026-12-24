@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use axum::{Router, ServiceExt, middleware};
+use futures::{TryFutureExt, future::BoxFuture};
+use tokio_util::sync::CancellationToken;
 use tower::{Layer, util::MapRequestLayer};
 use tracing::{error, info};
 
@@ -10,13 +12,15 @@ use super::middlewares::{
     websocket_uri_rewrite::rewrite_websocket_uri,
 };
 
+/// Binds the address. The result serves it until `closing` or an error.
 pub async fn serve_tcp(
     bind_addr: String,
     router: Router,
     auth_secret: String,
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
-) -> Result<(), crate::Error> {
+    closing: CancellationToken,
+) -> Result<BoxFuture<'static, Result<(), crate::Error>>, crate::Error> {
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let is_loopback = local_addr.ip().is_loopback();
@@ -54,13 +58,13 @@ pub async fn serve_tcp(
         .route_layer(AuthMiddlewareLayer::new(auth_secret))
         .layer(middleware::from_fn_with_state(guard, guard_request));
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(app);
-    axum::serve(
+    // Connections that stay open would keep using the old secret.
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await
-    .map_err(|x| {
-        error!("TCP API server error: {}", x);
+    .with_graceful_shutdown(closing.cancelled_owned());
+    Ok(Box::pin(server.into_future().map_err(|x| {
         crate::Error::Operation(format!("API server error: {x}"))
-    })
+    })))
 }

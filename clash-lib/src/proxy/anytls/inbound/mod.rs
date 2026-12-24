@@ -12,7 +12,7 @@ use crate::{
     Dispatcher,
     config::internal::listener::InboundUser,
     proxy::{
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
         utils::{AllowLan, TcpAcceptor},
     },
 };
@@ -90,7 +90,7 @@ impl InboundHandlerTrait for AnytlsInbound {
         false // UDP is tunnelled over TCP; no separate UDP listener needed.
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let acceptor =
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "anytls")?;
 
@@ -107,29 +107,31 @@ impl InboundHandlerTrait for AnytlsInbound {
             fallback: self.fallback.clone(),
         };
 
-        loop {
-            tokio::select! {
-                (stream, src_addr) = acceptor.accept() => {
-                    tokio::spawn(
-                        inbound.clone().handle_connection(stream, src_addr),
-                    );
-                }
+        Ok(Box::pin(async move {
+            loop {
+                tokio::select! {
+                    (stream, src_addr) = acceptor.accept() => {
+                        tokio::spawn(
+                            inbound.clone().handle_connection(stream, src_addr),
+                        );
+                    }
 
-                Ok(()) = users_rx.changed() => {
-                    let users = users_rx.borrow_and_update().clone();
-                    info!(
-                        "anytls inbound {}: user list updated ({} users)",
-                        self.addr,
-                        users.len()
-                    );
-                    user_map.send_replace(build_user_map(&users, &self.password));
+                    Ok(()) = users_rx.changed() => {
+                        let users = users_rx.borrow_and_update().clone();
+                        info!(
+                            "anytls inbound {}: user list updated ({} users)",
+                            self.addr,
+                            users.len()
+                        );
+                        user_map.send_replace(build_user_map(&users, &self.password));
+                    }
                 }
             }
-        }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         // UDP is handled inside TCP connections via UoT v2; no UDP socket.
-        Ok(())
+        Ok(Box::pin(std::future::ready(Ok(()))))
     }
 }

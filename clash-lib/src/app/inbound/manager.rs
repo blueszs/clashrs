@@ -1,12 +1,13 @@
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::sync::{RwLock, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
-        inbound::network_listener::build_network_listeners,
+        inbound::network_listener::{ListenerContext, ListenerTask},
         remote_content_manager::providers::{
             file_vehicle, http_vehicle, inbound_provider::InboundSetProvider,
         },
@@ -18,7 +19,6 @@ use crate::{
             InboundFileProvider, InboundOpts, InboundProviderDef, InboundUser,
         },
     },
-    proxy::utils::AllowLan,
     runner::Runner,
 };
 use std::{
@@ -27,28 +27,39 @@ use std::{
     time::Duration,
 };
 
-/// Per-listener handle entry: the spawned task plus an optional channel to
-/// push user-list updates without restarting the listener.
-struct ProviderHandleEntry {
-    handle: Option<JoinHandle<()>>,
-    /// Present only for Shadowsocks and AnyTLS listeners — used to push updated
-    /// user lists without restarting the listener.
-    /// lists into the running listener without a restart.
-    #[allow(dead_code)]
-    users_tx: Option<tokio::sync::watch::Sender<Vec<InboundUser>>>,
+/// A configured listener and the task that serves it.
+#[derive(Default)]
+struct ListenerEntry {
+    task: Option<ListenerTask>,
+    /// Updates the users of a running listener, for protocols that have them.
+    users_tx: Option<watch::Sender<Vec<InboundUser>>>,
 }
 
-/// Per-listener handle entry for static (non-provider) inbounds.
-struct StaticHandleEntry {
-    handle: Option<JoinHandle<()>>,
-    /// Present only for AnyTLS (and Shadowsocks) listeners — used to push
-    /// updated user lists without restarting the listener.
-    #[allow(dead_code)]
-    users_tx: Option<tokio::sync::watch::Sender<Vec<InboundUser>>>,
+impl ListenerEntry {
+    fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(ListenerTask::is_running)
+    }
+
+    /// See [`ListenerTask::spawn`].
+    fn spawn(
+        &mut self,
+        opts: &InboundOpts,
+        ctx: &ListenerContext,
+        token: &CancellationToken,
+    ) -> oneshot::Receiver<Vec<String>> {
+        let (users_tx, users_rx) = opts
+            .users()
+            .map(|users| watch::channel(users.clone()))
+            .unzip();
+        let (task, bound) = ListenerTask::spawn(opts, ctx, users_rx, token);
+        self.task = Some(task);
+        self.users_tx = users_tx;
+        bound
+    }
 }
 
-type ProviderHandles =
-    Arc<RwLock<HashMap<String, HashMap<InboundOpts, ProviderHandleEntry>>>>;
+type ListenerEntries = HashMap<InboundOpts, ListenerEntry>;
+type ProviderListeners = Arc<RwLock<HashMap<String, ListenerEntries>>>;
 use tracing::{error, info, warn};
 
 /// Legacy ports configuration for inbounds.
@@ -76,90 +87,65 @@ pub struct InboundEndpoint {
 }
 
 pub struct InboundManager {
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-    dns_resolver: Option<ThreadSafeDNSResolver>,
-    /// The top-level setting, followed by listeners without their own.
-    allow_lan: AllowLan,
+    ctx: ListenerContext,
 
-    /// Inbound options for each inbound type -> listening Task
-    inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
+    /// Listeners from the config itself.
+    static_listeners: RwLock<ListenerEntries>,
 
-    /// provider name -> (InboundOpts -> JoinHandle) for provider-owned
-    /// listeners
-    provider_handles: ProviderHandles,
+    /// Listeners from providers, by provider name.
+    provider_listeners: ProviderListeners,
 
     /// provider name -> provider (kept alive for lifecycle management)
     inbound_providers: Arc<RwLock<HashMap<String, Arc<InboundSetProvider>>>>,
 
-    cancellation_token: tokio_util::sync::CancellationToken,
+    cancellation_token: CancellationToken,
 
-    /// Tasks of listeners whose options changed, stopped but not yet joined.
-    stopping: std::sync::Mutex<Vec<(InboundOpts, JoinHandle<()>)>>,
+    /// Listeners whose options changed, stopped but not yet joined.
+    stopping: std::sync::Mutex<Vec<(InboundOpts, ListenerTask)>>,
     /// Serializes restarts so concurrent ones do not abort each other.
     restart_lock: tokio::sync::Mutex<()>,
 }
 
 impl Runner for InboundManager {
-    fn run_async(&self) {
-        let inbound_handlers = self.inbound_handlers.clone();
-        let dispatcher = self.dispatcher.clone();
-        let authenticator = self.authenticator.clone();
-        let cancellation_token = self.cancellation_token.clone();
-        let dns_resolver = self.dns_resolver.clone();
-        let allow_lan = self.allow_lan.clone();
-
-        tokio::spawn(async move {
-            Self::start_all_listeners(
-                dispatcher,
-                authenticator,
-                inbound_handlers,
-                cancellation_token,
-                dns_resolver,
-                allow_lan,
-            )
-            .await;
-        });
+    /// Starts the static listeners that are not running, such as those whose
+    /// options changed.
+    fn start(&self) -> BoxFuture<'_, Vec<String>> {
+        Box::pin(self.start_static_listeners())
     }
 
     fn shutdown(&self) {
         self.cancellation_token.cancel();
     }
 
-    fn join(&self) -> BoxFuture<'_, Result<(), crate::Error>> {
-        Box::pin(async move { self.join_all_listeners().await })
+    fn join(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.join_all_listeners())
     }
 }
+
 impl InboundManager {
     pub async fn new(
         dispatcher: Arc<Dispatcher>,
         authenticator: ThreadSafeAuthenticator,
         inbounds_opt: HashSet<InboundOpts>,
         allow_lan: bool,
-        cancellation_token: Option<tokio_util::sync::CancellationToken>,
+        cancellation_token: Option<CancellationToken>,
         dns_resolver: Option<ThreadSafeDNSResolver>,
     ) -> Self {
         Self {
-            inbound_handlers: Arc::new(RwLock::new(
+            ctx: ListenerContext {
+                dispatcher,
+                authenticator,
+                dns_resolver,
+                allow_lan: allow_lan.into(),
+            },
+            static_listeners: RwLock::new(
                 inbounds_opt
                     .into_iter()
-                    .map(|opts| {
-                        (
-                            opts,
-                            StaticHandleEntry {
-                                handle: None,
-                                users_tx: None,
-                            },
-                        )
-                    })
+                    .map(|opts| (opts, ListenerEntry::default()))
                     .collect(),
-            )),
-            provider_handles: Arc::new(RwLock::new(HashMap::new())),
-            inbound_providers: Arc::new(RwLock::new(HashMap::new())),
-            dispatcher,
-            authenticator,
-            dns_resolver,
-            allow_lan: allow_lan.into(),
+            ),
+            provider_listeners: Default::default(),
+            inbound_providers: Default::default(),
             cancellation_token: cancellation_token.unwrap_or_default(),
             stopping: Default::default(),
             restart_lock: Default::default(),
@@ -208,177 +194,18 @@ impl InboundManager {
                 }
             };
 
-            let provider_handles = self.provider_handles.clone();
-            let dispatcher = self.dispatcher.clone();
-            let authenticator = self.authenticator.clone();
-            let allow_lan = self.allow_lan.clone();
-            let cancellation_token = self.cancellation_token.clone();
+            let listeners = self.provider_listeners.clone();
+            let ctx = self.ctx.clone();
+            let token = self.cancellation_token.clone();
             let provider_name = name.clone();
-            let dns_resolver = dns_resolver.clone();
-
             let on_update = move |new_opts: Vec<InboundOpts>| {
-                let provider_handles = provider_handles.clone();
-                let dispatcher = dispatcher.clone();
-                let authenticator = authenticator.clone();
-                let cancellation_token = cancellation_token.clone();
-                let provider_name = provider_name.clone();
-                let dns_resolver = dns_resolver.clone();
-                let allow_lan = allow_lan.clone();
-
-                Box::pin(async move {
-                    let mut provider_handles_guard = provider_handles.write().await;
-                    if cancellation_token.is_cancelled() {
-                        return;
-                    }
-                    let mut old_handles = provider_handles_guard
-                        .remove(&provider_name)
-                        .unwrap_or_default();
-
-                    // Partition new_opts: reuse or user-update existing
-                    // listeners, collect truly new opts
-                    // that need a fresh listener.
-                    let mut new_handles: HashMap<InboundOpts, ProviderHandleEntry> =
-                        HashMap::new();
-                    let mut opts_to_start: Vec<InboundOpts> = Vec::new();
-
-                    for opts in new_opts {
-                        if let Some(entry) = old_handles.remove(&opts) {
-                            // Structural key matched (same
-                            // port/cipher/password).
-                            // Push updated user list via watch channel if
-                            // present — this avoids
-                            // restarting the listener entirely.
-                            #[cfg(feature = "shadowsocks")]
-                            if let (InboundOpts::Shadowsocks { users, .. }, Some(tx)) =
-                                (&opts, &entry.users_tx)
-                                && tx.send(users.clone()).is_ok()
-                            {
-                                info!(
-                                    "inbound provider {provider_name}: user list \
-                                     updated in place ({} users)",
-                                    users.len()
-                                );
-                            }
-                            if let (InboundOpts::Anytls { users, .. }, Some(tx)) =
-                                (&opts, &entry.users_tx)
-                                && tx.send(users.clone()).is_ok()
-                            {
-                                info!(
-                                    "inbound provider {provider_name}: anytls user \
-                                     list updated in place ({} users)",
-                                    users.len()
-                                );
-                            }
-                            if let (InboundOpts::Hysteria2 { users, .. }, Some(tx)) =
-                                (&opts, &entry.users_tx)
-                                && tx.send(users.clone()).is_ok()
-                            {
-                                info!(
-                                    "inbound provider {provider_name}: hysteria2 \
-                                     user list updated in place ({} users)",
-                                    users.len()
-                                );
-                            }
-                            new_handles.insert(opts, entry);
-                        } else if new_handles.contains_key(&opts)
-                            || opts_to_start.contains(&opts)
-                        {
-                            // A second task would replace the handle of the
-                            // first, which could then never be stopped.
-                            warn!(
-                                "inbound provider {provider_name}: duplicate \
-                                 listener '{}' ignored",
-                                opts.common_opts().name
-                            );
-                        } else {
-                            opts_to_start.push(opts);
-                        }
-                    }
-
-                    // Abort removed handles BEFORE starting new ones so UDP
-                    // ports are released before we try to bind them again.
-                    let mut removed = Vec::new();
-                    for (removed_opts, entry) in old_handles {
-                        info!(
-                            "inbound provider {provider_name}: removing listener \
-                             '{}'",
-                            removed_opts.common_opts().name
-                        );
-                        if let Some(h) = entry.handle {
-                            h.abort();
-                            removed.push(h);
-                        }
-                    }
-
-                    // Join them so their sockets are closed before rebinding.
-                    for h in removed {
-                        let _ = h.await;
-                    }
-
-                    // Start listeners for new opts.
-                    for opts in opts_to_start {
-                        let ct = cancellation_token.clone();
-                        let listener_name = opts.common_opts().name.clone();
-                        info!(
-                            "inbound provider {provider_name}: starting listener \
-                             '{listener_name}'"
-                        );
-
-                        // For Shadowsocks, AnyTLS, and Hysteria2, create a
-                        // watch channel so future
-                        // user-list updates can be pushed
-                        // without a restart.
-                        #[cfg(feature = "shadowsocks")]
-                        let (users_rx, users_tx) = match &opts {
-                            InboundOpts::Shadowsocks { users, .. }
-                            | InboundOpts::Anytls { users, .. }
-                            | InboundOpts::Hysteria2 { users, .. } => {
-                                let (tx, rx) =
-                                    tokio::sync::watch::channel(users.clone());
-                                (Some(rx), Some(tx))
-                            }
-                            _ => (None, None),
-                        };
-                        #[cfg(not(feature = "shadowsocks"))]
-                        let (users_rx, users_tx) = match &opts {
-                            InboundOpts::Anytls { users, .. }
-                            | InboundOpts::Hysteria2 { users, .. } => {
-                                let (tx, rx) =
-                                    tokio::sync::watch::channel(users.clone());
-                                (Some(rx), Some(tx))
-                            }
-                            _ => (
-                                None::<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
-                                None,
-                            ),
-                        };
-
-                        let handle = build_network_listeners(
-                            &opts,
-                            &allow_lan,
-                            dispatcher.clone(),
-                            authenticator.clone(),
-                            users_rx,
-                            Some(dns_resolver.clone()),
-                        )
-                        .map(|runners| {
-                            tokio::spawn(async move {
-                                tokio::select! {
-                                    _ = futures::future::join_all(runners) => {
-                                        warn!("Provider inbound {} exited", listener_name);
-                                    }
-                                    _ = ct.cancelled() => {
-                                        info!("Provider inbound {} closed", listener_name);
-                                    }
-                                }
-                            })
-                        });
-                        new_handles
-                            .insert(opts, ProviderHandleEntry { handle, users_tx });
-                    }
-
-                    provider_handles_guard.insert(provider_name, new_handles);
-                }) as BoxFuture<'static, ()>
+                Box::pin(update_provider_listeners(
+                    provider_name.clone(),
+                    new_opts,
+                    listeners.clone(),
+                    ctx.clone(),
+                    token.clone(),
+                )) as BoxFuture<'static, ()>
             };
 
             let provider = InboundSetProvider::new(
@@ -402,176 +229,62 @@ impl InboundManager {
         }
     }
 
-    async fn start_all_listeners(
-        dispatcher: Arc<Dispatcher>,
-        authenticator: ThreadSafeAuthenticator,
-        inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
-        cancellation_token: tokio_util::sync::CancellationToken,
-        dns_resolver: Option<ThreadSafeDNSResolver>,
-        allow_lan: AllowLan,
-    ) -> Arc<std::sync::Mutex<Vec<String>>> {
-        let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut inbound_handlers = inbound_handlers.write().await;
-        // Checked under the lock: the listeners may have been joined already.
-        if cancellation_token.is_cancelled() {
-            return failures;
-        }
-        for (opts, entry) in inbound_handlers.iter_mut() {
-            // A finished handle is a listener that failed or exited: start it
-            // again.
-            if entry.handle.as_ref().is_some_and(|h| !h.is_finished()) {
-                continue;
-            }
-            let cancellation_token = cancellation_token.clone();
-            let name = opts.common_opts().name.clone();
-
-            // For AnyTLS, Hysteria2 (and Shadowsocks), create a watch channel
-            // so user-list updates can be pushed without a full
-            // restart.
-            #[cfg(feature = "shadowsocks")]
-            let (users_rx, users_tx) = match opts {
-                InboundOpts::Shadowsocks { users, .. }
-                | InboundOpts::Anytls { users, .. }
-                | InboundOpts::Hysteria2 { users, .. } => {
-                    let (tx, rx) = tokio::sync::watch::channel(users.clone());
-                    (Some(rx), Some(tx))
-                }
-                _ => (None, None),
-            };
-            #[cfg(not(feature = "shadowsocks"))]
-            let (users_rx, users_tx) = match opts {
-                InboundOpts::Anytls { users, .. }
-                | InboundOpts::Hysteria2 { users, .. } => {
-                    let (tx, rx) = tokio::sync::watch::channel(users.clone());
-                    (Some(rx), Some(tx))
-                }
-                _ => (None::<tokio::sync::watch::Receiver<Vec<InboundUser>>>, None),
-            };
-
-            entry.users_tx = users_tx;
-            entry.handle = build_network_listeners(
-                opts,
-                &allow_lan,
-                dispatcher.clone(),
-                authenticator.clone(),
-                users_rx,
-                dns_resolver.clone(),
-            )
-            .map(|r| {
-                let failures = failures.clone();
-                let r = r.into_iter().map(move |f| {
-                    let failures = failures.clone();
-                    let name = name.clone();
-                    async move {
-                        if let Err(e) = f.await {
-                            failures.lock().unwrap().push(format!("{name}: {e}"));
-                        }
-                    }
-                });
-                let name = opts.common_opts().name.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = futures::future::join_all(r) => {
-                            warn!("Inbound handler {} has exited", name);
-                        },
-                        _ = cancellation_token.cancelled() => {
-                            info!("Inbound handler {} is closed", name);
-                        },
-                    }
-                })
-            });
-        }
-        failures
-    }
-
-    #[allow(dead_code)]
-    async fn join_all_listeners(&self) -> Result<(), crate::Error> {
-        let mut last_join_error = None;
-        for (opt, entry) in self.inbound_handlers.write().await.iter_mut() {
-            if let Some(handler) = entry.handle.take() {
-                warn!("Shutting down inbound handler: {}", opt.common_opts().name);
-                handler.await.unwrap_or_else(|e| {
-                    warn!(
-                        "Inbound handler {} shutdown with error: {}",
-                        opt.common_opts().name,
-                        e
-                    );
-                    last_join_error = Some(e);
-                });
-            }
-        }
-        for handles in self.provider_handles.write().await.values_mut() {
-            for (opt, entry) in handles.iter_mut() {
-                if let Some(h) = entry.handle.take() {
-                    warn!(
-                        "Shutting down provider inbound handler: {}",
-                        opt.common_opts().name
-                    );
-                    h.await.unwrap_or_else(|e| {
-                        warn!(
-                            "Provider inbound handler {} shutdown with error: {}",
-                            opt.common_opts().name,
-                            e
-                        );
-                        last_join_error = Some(e);
-                    });
-                }
-            }
-        }
-        last_join_error
-            .map(|e| Err(std::io::Error::other(e).into()))
-            .unwrap_or(Ok(()))
-    }
-
-    // RESTFUL API handlers below
-    /// Starts the static listeners whose options changed and reports the ones
-    /// that fail, such as a port in use. Other listeners keep running.
-    pub async fn restart(&self) -> Result<(), crate::Error> {
+    async fn start_static_listeners(&self) -> Vec<String> {
         let _restart = self.restart_lock.lock().await;
         // Wait for the stopped tasks to exit so their sockets are closed
         // before rebinding; they stay listed until then.
-        loop {
-            {
-                let mut stopping = self.stopping.lock().unwrap();
-                stopping.retain(|(_, h)| !h.is_finished());
-                if stopping.is_empty() {
-                    break;
-                }
+        let bound = loop {
+            let mut listeners = self.static_listeners.write().await;
+            // Checked under the lock: they may have been joined already.
+            if self.cancellation_token.is_cancelled() {
+                return Vec::new();
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let inbound_handlers = self.inbound_handlers.clone();
-        let dispatcher = self.dispatcher.clone();
-        let authenticator = self.authenticator.clone();
-        let cancellation_token = self.cancellation_token.clone();
-        let dns_resolver = self.dns_resolver.clone();
-        let allow_lan = self.allow_lan.clone();
-        let failures = Self::start_all_listeners(
-            dispatcher,
-            authenticator,
-            inbound_handlers,
-            cancellation_token,
-            dns_resolver,
-            allow_lan,
-        )
-        .await;
-        // Bind errors surface right away; a listener that is up keeps running.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let failures = std::mem::take(&mut *failures.lock().unwrap());
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(crate::Error::Operation(format!(
-                "settings applied, but listeners failed to start: {}",
-                failures.join("; ")
-            )))
-        }
+            let stopped = {
+                let mut stopping = self.stopping.lock().unwrap();
+                stopping.retain(|(_, task)| task.is_running());
+                stopping.is_empty()
+            };
+            if !stopped {
+                drop(listeners);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            break listeners
+                .iter_mut()
+                .filter(|(_, entry)| !entry.is_running())
+                .map(|(opts, entry)| {
+                    entry.spawn(opts, &self.ctx, &self.cancellation_token)
+                })
+                .collect::<Vec<_>>();
+        };
+        let failures = futures::future::join_all(bound).await;
+        failures.into_iter().flatten().flatten().collect()
     }
 
+    async fn join_all_listeners(&self) {
+        let mut tasks = Vec::new();
+        for (opts, entry) in self.static_listeners.write().await.iter_mut() {
+            tasks.extend(entry.task.take().map(|task| (opts.clone(), task)));
+        }
+        for entries in self.provider_listeners.write().await.values_mut() {
+            for (opts, entry) in entries.iter_mut() {
+                tasks.extend(entry.task.take().map(|task| (opts.clone(), task)));
+            }
+        }
+        tasks.append(&mut self.stopping.lock().unwrap());
+        // Side by side: some wait for their connections to end.
+        futures::future::join_all(tasks.into_iter().map(async |(opts, task)| {
+            info!("shutting down inbound {}", opts.common_opts().name);
+            task.stop();
+            task.join().await;
+        }))
+        .await;
+    }
+
+    // RESTFUL API handlers below
     pub async fn get_ports(&self) -> Ports {
         let mut ports = Ports::default();
-        let guard = self.inbound_handlers.read().await;
+        let guard = self.static_listeners.read().await;
         for opts in guard.keys() {
             if let Some(slot) = shortcut_slot(opts, &mut ports) {
                 *slot = Some(opts.common_opts().port);
@@ -585,20 +298,20 @@ impl InboundManager {
     pub async fn listener_opts(&self) -> Vec<InboundOpts> {
         // No task yet means a restart is about to start it.
         let running =
-            |h: &Option<JoinHandle<()>>| h.as_ref().is_none_or(|h| !h.is_finished());
+            |entry: &ListenerEntry| entry.task.is_none() || entry.is_running();
         let mut out: Vec<_> = self
-            .inbound_handlers
+            .static_listeners
             .read()
             .await
             .iter()
-            .filter(|(_, e)| running(&e.handle))
+            .filter(|(_, e)| running(e))
             .map(|(o, _)| o.clone())
             .collect();
-        for handles in self.provider_handles.read().await.values() {
+        for handles in self.provider_listeners.read().await.values() {
             out.extend(
                 handles
                     .iter()
-                    .filter(|(_, e)| running(&e.handle))
+                    .filter(|(_, e)| running(e))
                     .map(|(o, _)| o.clone()),
             );
         }
@@ -607,23 +320,23 @@ impl InboundManager {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(_, h)| !h.is_finished())
+                .filter(|(_, task)| task.is_running())
                 .map(|(o, _)| o.clone()),
         );
         out
     }
 
     pub fn get_allow_lan(&self) -> bool {
-        self.allow_lan.get()
+        self.ctx.allow_lan.get()
     }
 
     /// Applies right away to every listener without its own setting.
     pub fn set_allow_lan(&self, allow_lan: bool) {
-        self.allow_lan.set(allow_lan);
+        self.ctx.allow_lan.set(allow_lan);
     }
 
     pub async fn get_bind_address(&self) -> BindAddress {
-        let guard = self.inbound_handlers.read().await;
+        let guard = self.static_listeners.read().await;
         if let Some((opts, _)) = guard.iter().next() {
             opts.common_opts().listen
         } else {
@@ -633,31 +346,29 @@ impl InboundManager {
 
     pub async fn get_listeners(&self) -> Vec<InboundEndpoint> {
         let mut result: Vec<InboundEndpoint> = self
-            .inbound_handlers
+            .static_listeners
             .read()
             .await
             .iter()
             .map(|(opts, entry)| {
                 let common = opts.common_opts();
-                let active = entry.handle.as_ref().is_some_and(|h| !h.is_finished());
                 InboundEndpoint {
                     name: common.name.clone(),
                     inbound_type: opts.type_name().to_string(),
                     port: common.port,
-                    active,
+                    active: entry.is_running(),
                 }
             })
             .collect();
 
-        for handles in self.provider_handles.read().await.values() {
+        for handles in self.provider_listeners.read().await.values() {
             for (opts, entry) in handles {
                 let common = opts.common_opts();
-                let active = entry.handle.as_ref().is_some_and(|h| !h.is_finished());
                 result.push(InboundEndpoint {
                     name: common.name.clone(),
                     inbound_type: opts.type_name().to_string(),
                     port: common.port,
-                    active,
+                    active: entry.is_running(),
                 });
             }
         }
@@ -675,36 +386,29 @@ impl InboundManager {
     }
 
     /// Applies `f` to every static listener; ones it reports as changed are
-    /// stopped, and `restart` starts them again. Returns whether any changed.
-    async fn update_static(
-        &self,
-        mut f: impl FnMut(&mut InboundOpts) -> bool,
-    ) -> bool {
-        let mut guard = self.inbound_handlers.write().await;
+    /// stopped, and `start` starts them again.
+    async fn update_static(&self, mut f: impl FnMut(&mut InboundOpts) -> bool) {
+        let mut guard = self.static_listeners.write().await;
         let mut stopping = self.stopping.lock().unwrap();
-        let mut changed = false;
         for (mut opts, mut entry) in std::mem::take(&mut *guard) {
             let before = opts.clone();
-            if f(&mut opts) {
-                changed = true;
-                if let Some(h) = entry.handle.take() {
-                    h.abort();
-                    stopping.push((before, h));
-                }
+            if f(&mut opts)
+                && let Some(task) = entry.task.take()
+            {
+                task.stop();
+                stopping.push((before, task));
             }
             // A named listener may collide with a changed one; stop it too.
-            if let Some(h) = guard.insert(opts.clone(), entry).and_then(|e| e.handle)
+            if let Some(task) =
+                guard.insert(opts.clone(), entry).and_then(|e| e.task)
             {
-                h.abort();
-                stopping.push((opts, h));
+                task.stop();
+                stopping.push((opts, task));
             }
         }
-        changed
     }
 
-    // returns true if any listener ports were changed (i.e. a restart is
-    // needed)
-    pub async fn change_ports(&self, mut ports: Ports) -> bool {
+    pub async fn change_ports(&self, mut ports: Ports) {
         self.update_static(|opts| match shortcut_port(opts, &mut ports) {
             Some(port) if port != opts.common_opts().port => {
                 opts.common_opts_mut().port = port;
@@ -714,6 +418,68 @@ impl InboundManager {
         })
         .await
     }
+}
+
+/// Replaces the listeners of a provider. Ones that are still listed keep
+/// running and only get the new users.
+async fn update_provider_listeners(
+    provider: String,
+    new_opts: Vec<InboundOpts>,
+    listeners: ProviderListeners,
+    ctx: ListenerContext,
+    token: CancellationToken,
+) {
+    let mut listeners = listeners.write().await;
+    if token.is_cancelled() {
+        return;
+    }
+    let mut old = listeners.remove(&provider).unwrap_or_default();
+    let mut new = ListenerEntries::new();
+    for opts in new_opts {
+        if new.contains_key(&opts) {
+            warn!(
+                "inbound provider {provider}: duplicate listener '{}' ignored",
+                opts.common_opts().name
+            );
+            continue;
+        }
+        let entry = old.remove(&opts).unwrap_or_default();
+        if let (Some(users), Some(tx)) = (opts.users(), &entry.users_tx)
+            && tx.send(users.clone()).is_ok()
+        {
+            info!(
+                "inbound provider {provider}: users of '{}' updated in place ({} \
+                 users)",
+                opts.common_opts().name,
+                users.len()
+            );
+        }
+        new.insert(opts, entry);
+    }
+
+    // Stopped before the new ones start, which may use the same ports.
+    let removed = old.into_iter().filter_map(|(opts, entry)| {
+        info!(
+            "inbound provider {provider}: removing listener '{}'",
+            opts.common_opts().name
+        );
+        entry.task
+    });
+    futures::future::join_all(removed.map(async |task| {
+        task.stop();
+        task.join().await;
+    }))
+    .await;
+
+    for (opts, entry) in new.iter_mut().filter(|(_, entry)| entry.task.is_none()) {
+        info!(
+            "inbound provider {provider}: starting listener '{}'",
+            opts.common_opts().name
+        );
+        // Failures are logged by the task.
+        drop(entry.spawn(opts, &ctx, &token));
+    }
+    listeners.insert(provider, new);
 }
 
 // The top-level port field of a shortcut listener; named listeners have none.

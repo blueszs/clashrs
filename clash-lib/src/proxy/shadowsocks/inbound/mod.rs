@@ -7,13 +7,14 @@ use crate::{
     config::internal::listener::InboundUser,
     proxy::{
         datagram::PacketDatagram,
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
         shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
         utils::{AllowLan, SourceFilter, TcpAcceptor, new_udp_socket},
     },
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use shadowsocks::{
     ProxySocket,
     config::{ServerConfig, ServerUser, ServerUserManager},
@@ -127,7 +128,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
         self.udp
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let context = Context::new_shared(shadowsocks::config::ServerType::Server);
         let config = self.build_server_config()?;
         let method = map_cipher(&self.cipher)?;
@@ -140,101 +141,108 @@ impl InboundHandlerTrait for ShadowsocksInbound {
         let mut user_manager =
             build_user_manager(&users_rx.borrow_and_update(), self.addr);
 
-        loop {
-            tokio::select! {
-                (stream, src_addr) = acceptor.accept() => {
-                    // Spawn immediately so the accept loop is never blocked by
-                    // per-connection I/O (handshake). A stalling client
-                    // only affects its own task.
-                    let dispatcher = self.dispatcher.clone();
-                    let context = context.clone();
-                    let key_bytes = Arc::clone(&server_key_bytes);
-                    let mgr = user_manager.clone();
-                    let fw_mark = self.fw_mark;
+        Ok(Box::pin(async move {
+            loop {
+                tokio::select! {
+                    (stream, src_addr) = acceptor.accept() => {
+                        // Spawn immediately so the accept loop is never blocked by
+                        // per-connection I/O (handshake). A stalling client
+                        // only affects its own task.
+                        let dispatcher = self.dispatcher.clone();
+                        let context = context.clone();
+                        let key_bytes = Arc::clone(&server_key_bytes);
+                        let mgr = user_manager.clone();
+                        let fw_mark = self.fw_mark;
 
-                    tokio::spawn(async move {
-                        let mut socket =
-                            ProxyServerStream::from_stream_with_user_manager(
-                                context,
-                                stream,
-                                method,
-                                &key_bytes,
-                                mgr.clone(),
-                            );
+                        tokio::spawn(async move {
+                            let mut socket =
+                                ProxyServerStream::from_stream_with_user_manager(
+                                    context,
+                                    stream,
+                                    method,
+                                    &key_bytes,
+                                    mgr.clone(),
+                                );
 
-                        let target = match tokio::time::timeout(
-                            HANDSHAKE_TIMEOUT,
-                            socket.handshake(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(target)) => target,
-                            Ok(Err(e)) => {
-                                warn!("Shadowsocks handshake from {src_addr} failed: {e}");
-                                return;
-                            }
-                            Err(_) => {
-                                debug!("Shadowsocks handshake from {src_addr} timed out");
-                                return;
-                            }
-                        };
-
-                        // Resolve the authenticated user name from the key
-                        // exposed by the handshake — no manual peek needed.
-                        let inbound_user = socket.user_key().and_then(|key| {
-                            mgr.as_ref()?.users_iter()
-                                .find(|u| u.key() == key)
-                                .map(|u| u.name().to_owned())
-                        });
-
-                        debug!("Shadowsocks TCP connection target: {:?}", target);
-
-                        let sess = Session {
-                            network: Network::Tcp,
-                            typ: Type::Shadowsocks,
-                            source: src_addr,
-                            so_mark: fw_mark,
-                            destination: match target {
-                                Address::SocketAddress(addr) => SocksAddr::Ip(addr),
-                                Address::DomainNameAddress(domain, port) => {
-                                    SocksAddr::Domain(domain, port)
+                            let target = match tokio::time::timeout(
+                                HANDSHAKE_TIMEOUT,
+                                socket.handshake(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(target)) => target,
+                                Ok(Err(e)) => {
+                                    warn!("Shadowsocks handshake from {src_addr} failed: {e}");
+                                    return;
                                 }
-                            },
-                            inbound_user,
-                            ..Default::default()
-                        };
+                                Err(_) => {
+                                    debug!("Shadowsocks handshake from {src_addr} timed out");
+                                    return;
+                                }
+                            };
 
-                        dispatcher.dispatch_stream(sess, Box::new(socket)).await;
-                    });
-                }
+                            // Resolve the authenticated user name from the key
+                            // exposed by the handshake — no manual peek needed.
+                            let inbound_user = socket.user_key().and_then(|key| {
+                                mgr.as_ref()?.users_iter()
+                                    .find(|u| u.key() == key)
+                                    .map(|u| u.name().to_owned())
+                            });
 
-                Ok(()) = users_rx.changed() => {
-                    let users = users_rx.borrow_and_update().clone();
-                    info!(
-                        "shadowsocks inbound {}: TCP user list updated ({} users)",
-                        self.addr,
-                        users.len()
-                    );
-                    user_manager = build_user_manager(&users, self.addr);
+                            debug!("Shadowsocks TCP connection target: {:?}", target);
+
+                            let sess = Session {
+                                network: Network::Tcp,
+                                typ: Type::Shadowsocks,
+                                source: src_addr,
+                                so_mark: fw_mark,
+                                destination: match target {
+                                    Address::SocketAddress(addr) => SocksAddr::Ip(addr),
+                                    Address::DomainNameAddress(domain, port) => {
+                                        SocksAddr::Domain(domain, port)
+                                    }
+                                },
+                                inbound_user,
+                                ..Default::default()
+                            };
+
+                            dispatcher.dispatch_stream(sess, Box::new(socket)).await;
+                        });
+                    }
+
+                    Ok(()) = users_rx.changed() => {
+                        let users = users_rx.borrow_and_update().clone();
+                        info!(
+                            "shadowsocks inbound {}: TCP user list updated ({} users)",
+                            self.addr,
+                            users.len()
+                        );
+                        user_manager = build_user_manager(&users, self.addr);
+                    }
                 }
             }
-        }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
-        supervise_udp(self.users_rx.clone(), self.addr, |users| {
-            self.start_udp(users)
-        })
-        .await
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
+        let mut users_rx = self.users_rx.clone();
+        let users = users_rx.borrow_and_update().clone();
+        let session = self.bind_udp(users).await?;
+        Ok(Box::pin(supervise_udp(
+            users_rx,
+            self.addr,
+            session,
+            |users| self.bind_udp(users),
+        )))
     }
 }
 
 impl ShadowsocksInbound {
-    /// Binds the UDP socket for `users` and hands it to the dispatcher.
-    async fn start_udp(
+    /// Binds the UDP socket for `users`. The returned session owns it.
+    async fn bind_udp(
         &self,
         users: Vec<InboundUser>,
-    ) -> std::io::Result<tokio::sync::oneshot::Sender<u8>> {
+    ) -> std::io::Result<BoxFuture<'static, ()>> {
         let context = Context::new_shared(shadowsocks::config::ServerType::Server);
         let mut config = self.build_server_config()?;
         if let Some(mgr) = build_user_manager(&users, self.addr) {
@@ -270,10 +278,11 @@ impl ShadowsocksInbound {
             iface: None,
             ..Default::default()
         };
-        Ok(self
-            .dispatcher
-            .dispatch_datagram(sess, wrapped_socket)
-            .await)
+        Ok(Box::pin(self.dispatcher.datagram_session(
+            sess,
+            wrapped_socket,
+            None,
+        )))
     }
 }
 
@@ -282,32 +291,18 @@ const UDP_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(1)
 
 /// Keeps one UDP session running: restarts it with the new users when the
 /// list changes, and rebinds when it ends on its own (a socket error), since
-/// every client shares it. Only the first bind's error is returned.
+/// every client shares it. Dropping this ends the session.
 async fn supervise_udp<F, Fut>(
     mut users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
     addr: SocketAddr,
-    mut start: F,
+    mut session: BoxFuture<'static, ()>,
+    mut bind: F,
 ) -> std::io::Result<()>
 where
     F: FnMut(Vec<InboundUser>) -> Fut,
-    Fut: Future<Output = std::io::Result<tokio::sync::oneshot::Sender<u8>>>,
+    Fut: Future<Output = std::io::Result<BoxFuture<'static, ()>>>,
 {
-    let mut first = true;
     loop {
-        let users = users_rx.borrow_and_update().clone();
-        let mut closer = match start(users).await {
-            Ok(c) => c,
-            Err(e) if first => return Err(e),
-            Err(e) => {
-                warn!("shadowsocks inbound {addr}: UDP rebind failed: {e}");
-                if !restart_delay(&users_rx).await {
-                    return Ok(());
-                }
-                continue;
-            }
-        };
-        first = false;
-
         tokio::select! {
             changed = users_rx.changed() => {
                 if changed.is_err() {
@@ -318,17 +313,28 @@ where
                     "shadowsocks inbound {addr}: user list changed, restarting UDP \
                      socket"
                 );
-                let _ = closer.send(0);
-                // Brief yield so the dispatcher can drop the old socket.
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            () = closer.closed() => {
+            () = &mut session => {
                 warn!("shadowsocks inbound {addr}: UDP session ended, rebinding");
                 if !restart_delay(&users_rx).await {
                     return Ok(());
                 }
             }
         }
+        // Closes its socket, to bind the address again.
+        drop(session);
+        session = loop {
+            let users = users_rx.borrow_and_update().clone();
+            match bind(users).await {
+                Ok(session) => break session,
+                Err(e) => {
+                    warn!("shadowsocks inbound {addr}: UDP rebind failed: {e}");
+                    if !restart_delay(&users_rx).await {
+                        return Ok(());
+                    }
+                }
+            }
+        };
     }
 }
 
@@ -348,6 +354,8 @@ async fn restart_delay(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
+
     use super::*;
 
     // A valid 32-byte base64 key (same value used in the test server config).
@@ -405,83 +413,76 @@ mod tests {
         assert!(build_user_manager(&users, addr()).is_some());
     }
 
+    /// A session that runs until its sender is used, and tells when it is gone.
+    fn session() -> (
+        tokio::sync::oneshot::Sender<()>,
+        Arc<()>,
+        BoxFuture<'static, ()>,
+    ) {
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let session = Box::pin(async move {
+            let _held = held;
+            let _ = ended.await;
+        });
+        (end, alive, session)
+    }
+
     /// A shared UDP listener whose session ends (e.g. on a dead socket) must
     /// rebind rather than stay down.
     #[tokio::test(start_paused = true)]
-    async fn udp_session_end_rebinds() {
+    async fn udp_session_end_rebinds() -> anyhow::Result<()> {
         let (users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
-        let (sessions_tx, mut sessions_rx) = tokio::sync::mpsc::unbounded_channel();
-        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = starts.clone();
-        let task = tokio::spawn(supervise_udp(users_rx, addr(), move |_| {
-            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let sessions_tx = sessions_tx.clone();
-            async move {
-                // Second start fails once to exercise the retry.
-                if n == 1 {
-                    return Err(std::io::Error::other("bind failed"));
-                }
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                sessions_tx.send(rx).unwrap();
-                Ok(tx)
-            }
+        let (binds_tx, mut binds_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (end, _, first) = session();
+        let mut binds = 0;
+        let task = tokio::spawn(supervise_udp(users_rx, addr(), first, move |_| {
+            binds += 1;
+            let bound = if binds == 1 {
+                // The first rebind fails, to exercise the retry.
+                Err(std::io::Error::other("bind failed"))
+            } else {
+                let (end, alive, session) = session();
+                let _ = binds_tx.send((end, alive));
+                Ok(session)
+            };
+            async move { bound }
         }));
 
         // Session ends on its own: the supervisor rebinds.
-        drop(sessions_rx.recv().await.unwrap());
-        let mut session = sessions_rx.recv().await.unwrap();
-        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = end.send(());
+        let (_end, alive) = binds_rx.recv().await.context("no rebind")?;
+        assert_eq!(Arc::strong_count(&alive), 2);
 
-        // A user list change closes the running session and starts another.
-        users_tx.send(Vec::new()).unwrap();
-        assert_eq!((&mut session).await, Ok(0));
-        let _session = sessions_rx.recv().await.unwrap();
+        // A user list change ends the running session and starts another.
+        users_tx.send(Vec::new())?;
+        let (_end, next) = binds_rx.recv().await.context("no restart")?;
+        assert_eq!(Arc::strong_count(&alive), 1);
 
-        drop(users_tx);
-        task.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn udp_first_bind_error_is_returned() {
-        let (_users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
-        let res = supervise_udp(users_rx, addr(), |_| async {
-            Err::<tokio::sync::oneshot::Sender<u8>, _>(std::io::Error::other(
-                "bind failed",
-            ))
-        })
-        .await;
-        assert!(res.is_err());
+        // Stopping the listener ends the session too.
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(Arc::strong_count(&next), 1);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn udp_rebind_retries_stop_on_shutdown() {
+    async fn udp_rebind_retries_stop_on_shutdown() -> anyhow::Result<()> {
         let (users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
-        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
-        let mut first = Some(first_tx);
-        let task = tokio::spawn(supervise_udp(users_rx, addr(), move |_| {
-            let first = first.take();
-            async move {
-                match first {
-                    Some(tx) => {
-                        let (closer, session) = tokio::sync::oneshot::channel();
-                        tx.send(session).unwrap();
-                        Ok(closer)
-                    }
-                    None => Err(std::io::Error::other("bind failed")),
-                }
-            }
+        let (end, _, first) = session();
+        let task = tokio::spawn(supervise_udp(users_rx, addr(), first, |_| async {
+            Err(std::io::Error::other("bind failed"))
         }));
 
         // The session ends and every rebind then fails.
-        drop(first_rx.await.unwrap());
+        let _ = end.send(());
         tokio::time::sleep(UDP_RESTART_DELAY * 5).await;
         assert!(!task.is_finished());
 
         drop(users_tx);
-        tokio::time::timeout(UDP_RESTART_DELAY / 10, task)
-            .await
-            .expect("shutdown must not wait out the rebind delay")
-            .unwrap()
-            .unwrap();
+        // Must not wait out the rebind delay.
+        tokio::time::timeout(UDP_RESTART_DELAY / 10, task).await???;
+        Ok(())
     }
 }

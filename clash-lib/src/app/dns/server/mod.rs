@@ -1,4 +1,8 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use futures::future::BoxFuture;
 use hickory_proto::op::Message;
+use tokio::task::JoinHandle;
 
 use tracing::{error, info, instrument};
 use watfaq_dns::DNSListenAddr;
@@ -38,6 +42,7 @@ pub struct DnsRunner {
     cwd: std::path::PathBuf,
 
     cancellation_token: tokio_util::sync::CancellationToken,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DnsRunner {
@@ -54,44 +59,46 @@ impl DnsRunner {
             resolver,
             cwd: cwd.to_path_buf(),
             cancellation_token: cancellation_token.unwrap_or_default(),
+            task: Default::default(),
         }
     }
 }
 
-impl Runner for DnsRunner {
-    fn run_async(&self) {
+impl DnsRunner {
+    async fn serve(&self) -> Vec<String> {
         if !self.enable {
             info!("dns listener is disabled, skipping");
-            return;
+            return Vec::new();
         }
 
-        let resolver = self.resolver.clone();
-        let listen = self.listener.clone();
-        let cwd = self.cwd.clone();
-        let cancellation_token = self.cancellation_token.clone();
-
-        tokio::spawn(async move {
-            let h = DnsMessageExchanger { resolver };
-            let r = watfaq_dns::get_dns_listener(listen, h, &cwd).await;
-            if let Some(r) = r {
-                tokio::select! {
-                    res = r => {
-                        match res {
-                            Ok(()) => {},
-                            Err(err) => {
-                                error!("dns listener error: {}", err);
-                            }
-                        }
-                    },
-                    _ = cancellation_token.cancelled() => {
-                        info!("dns listener is closed");
-
-                    },
+        let servers = watfaq_dns::bind_dns_servers(
+            self.listener.clone(),
+            DnsMessageExchanger {
+                resolver: self.resolver.clone(),
+            },
+            &self.cwd,
+            self.cancellation_token.clone().cancelled_owned(),
+        )
+        .await;
+        if let Some(serve) = servers.serve {
+            *self.lock_task() = Some(tokio::spawn(async move {
+                match serve.await {
+                    Ok(()) => info!("dns listener is closed"),
+                    Err(err) => error!("dns listener error: {}", err),
                 }
-            } else {
-                info!("dns listener: no listen addresses configured, skipping");
-            }
-        });
+            }));
+        }
+        servers.failures
+    }
+
+    fn lock_task(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.task.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Runner for DnsRunner {
+    fn start(&self) -> BoxFuture<'_, Vec<String>> {
+        Box::pin(self.serve())
     }
 
     fn shutdown(&self) {
@@ -99,7 +106,14 @@ impl Runner for DnsRunner {
         self.cancellation_token.cancel();
     }
 
-    fn join(&self) -> futures::future::BoxFuture<'_, Result<(), crate::Error>> {
-        Box::pin(async move { Ok(()) })
+    fn join(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let task = self.lock_task().take();
+            if let Some(task) = task
+                && let Err(e) = task.await
+            {
+                error!("dns listener task failed: {e}");
+            }
+        })
     }
 }

@@ -1,6 +1,7 @@
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::broadcast::Sender;
+use tokio_util::sync::CancellationToken;
 
 use super::{dispatcher::StatisticsManager, logging::LogEvent};
 use crate::{RuntimeComponents, app::process::ProcessControl};
@@ -22,6 +23,8 @@ pub struct AppState {
     pub log_source_tx: Sender<LogEvent>,
     pub components: Arc<RwLock<Arc<RuntimeComponents>>>,
     pub(crate) process: Arc<ProcessControl>,
+    /// Cancelled when this API server stops.
+    pub(crate) closing: CancellationToken,
 }
 
 impl AppState {

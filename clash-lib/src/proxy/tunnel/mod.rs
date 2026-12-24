@@ -5,6 +5,7 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
+use futures::FutureExt;
 use std::{
     io,
     net::SocketAddr,
@@ -17,7 +18,7 @@ use tracing::info;
 
 use super::{
     datagram::{PacketDatagram, PacketIo, UdpPacket, check_sent},
-    inbound::InboundHandlerTrait,
+    inbound::{InboundHandlerTrait, Serving},
 };
 
 #[derive(Clone)]
@@ -70,42 +71,38 @@ impl InboundHandlerTrait for TunnelInbound {
         self.network.iter().any(|n| n.eq_ignore_ascii_case("udp"))
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
-        if !self.handle_tcp() {
-            return Ok(());
-        }
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         info!(
             "[Tunnel-TCP] listening on {}, remote: {}",
             self.listen, self.target
         );
         let acceptor = TcpAcceptor::bind(self.listen, true, "tunnel")?;
 
-        loop {
-            let (socket, src_addr) = acceptor.accept().await;
+        Ok(Box::pin(async move {
+            loop {
+                let (socket, src_addr) = acceptor.accept().await;
 
-            let dispatcher = self.dispatcher.clone();
-            let sess = Session {
-                network: Network::Tcp,
-                typ: Type::Tunnel,
-                source: src_addr,
-                destination: self.target.clone(),
-                so_mark: self.fw_mark,
-                ..Default::default()
-            };
+                let dispatcher = self.dispatcher.clone();
+                let sess = Session {
+                    network: Network::Tcp,
+                    typ: Type::Tunnel,
+                    source: src_addr,
+                    destination: self.target.clone(),
+                    so_mark: self.fw_mark,
+                    ..Default::default()
+                };
 
-            let proxy = self.proxy.clone();
-            tokio::spawn(async move {
-                dispatcher
-                    .dispatch_stream_to(sess, Box::new(socket), proxy.as_deref())
-                    .await;
-            });
-        }
+                let proxy = self.proxy.clone();
+                tokio::spawn(async move {
+                    dispatcher
+                        .dispatch_stream_to(sess, Box::new(socket), proxy.as_deref())
+                        .await;
+                });
+            }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
-        if !self.handle_udp() {
-            return Ok(());
-        }
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         let socket = UdpSocket::bind(self.listen).await?;
         info!(
             "[Tunnel-UDP] listening on {}, remote: {}",
@@ -122,10 +119,12 @@ impl InboundHandlerTrait for TunnelInbound {
         let inbound =
             PacketDatagram::new(TunnelUdpIo::new(socket, self.target.clone()));
 
-        self.dispatcher
-            .datagram_session(sess, Box::new(inbound), self.proxy.clone())
-            .await;
-        Ok(())
+        let session = self.dispatcher.datagram_session(
+            sess,
+            Box::new(inbound),
+            self.proxy.clone(),
+        );
+        Ok(Box::pin(session.map(Ok)))
     }
 }
 

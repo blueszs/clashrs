@@ -7,7 +7,7 @@ use crate::{
     Dispatcher,
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
     proxy::{
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
         utils::{AllowLan, TcpAcceptor},
     },
 };
@@ -63,49 +63,51 @@ impl InboundHandlerTrait for HttpInbound {
         false
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "http")?;
 
-        loop {
-            let (socket, src_addr) = acceptor.accept().await;
+        Ok(Box::pin(async move {
+            loop {
+                let (socket, src_addr) = acceptor.accept().await;
 
-            let dispatcher = self.dispatcher.clone();
-            let author = self.authenticator.clone();
-            let fw_mark = self.fw_mark;
-            tokio::spawn(async move {
-                // Only the wait for the first request is bounded; idle
-                // keep-alive connections are left to the client.
-                let mut first = [0u8; 1];
-                match tokio::time::timeout(
-                    FIRST_REQUEST_TIMEOUT,
-                    socket.peek(&mut first),
-                )
-                .await
-                {
-                    Ok(Ok(n)) if n > 0 => {}
-                    Ok(Ok(_)) => return,
-                    Ok(Err(e)) => {
-                        debug!("http peek from {src_addr} failed: {e}");
-                        return;
+                let dispatcher = self.dispatcher.clone();
+                let author = self.authenticator.clone();
+                let fw_mark = self.fw_mark;
+                tokio::spawn(async move {
+                    // Only the wait for the first request is bounded; idle
+                    // keep-alive connections are left to the client.
+                    let mut first = [0u8; 1];
+                    match tokio::time::timeout(
+                        FIRST_REQUEST_TIMEOUT,
+                        socket.peek(&mut first),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) if n > 0 => {}
+                        Ok(Ok(_)) => return,
+                        Ok(Err(e)) => {
+                            debug!("http peek from {src_addr} failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!("http client {src_addr} sent nothing, closing");
+                            return;
+                        }
                     }
-                    Err(_) => {
-                        debug!("http client {src_addr} sent nothing, closing");
-                        return;
-                    }
-                }
-                proxy::handle(
-                    TokioIo::new(Box::new(socket)),
-                    src_addr,
-                    dispatcher,
-                    author,
-                    fw_mark,
-                )
-                .await
-            });
-        }
+                    proxy::handle(
+                        TokioIo::new(Box::new(socket)),
+                        src_addr,
+                        dispatcher,
+                        author,
+                        fw_mark,
+                    )
+                    .await
+                });
+            }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         Err(new_io_error("unsupported UDP protocol for HTTP inbound"))
     }
 }
