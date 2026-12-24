@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -30,25 +27,7 @@ use crate::{
     proxy::AnyOutboundHandler,
 };
 
-#[derive(Clone)]
-pub struct ProxyState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-impl ProxyState {
-    fn components(&self) -> Arc<RuntimeComponents> {
-        self.components.read().unwrap().clone()
-    }
-
-    fn outbound_manager(&self) -> ThreadSafeOutboundManager {
-        self.components().outbound_manager.clone()
-    }
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
-    let state = ProxyState { components };
+pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_proxies))
         .nest(
@@ -70,14 +49,14 @@ pub(super) struct ProxiesResponse<T> {
     pub proxies: T,
 }
 
-async fn get_proxies(State(state): State<ProxyState>) -> impl IntoResponse {
+async fn get_proxies(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(ProxiesResponse {
         proxies: state.outbound_manager().get_proxies().await,
     })
 }
 
 async fn find_proxy_by_name(
-    State(state): State<ProxyState>,
+    State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     mut req: Request<axum::body::Body>,
     next: Next,

@@ -14,24 +14,8 @@ use crate::{
     session::Network,
 };
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-use crate::RuntimeComponents;
-use std::sync::RwLock;
-
-#[derive(Clone)]
-pub(crate) struct FlowState {
-    pub components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/", get(handle))
-        .with_state(FlowState { components })
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new().route("/", get(handle))
 }
 
 // ---------------------------------------------------------------------------
@@ -325,13 +309,13 @@ pub(crate) async fn build_flow_records(
 // ---------------------------------------------------------------------------
 
 pub async fn handle(
-    State(state): State<FlowState>,
+    State(state): State<Arc<AppState>>,
     Query(q): Query<FlowQuery>,
 ) -> impl IntoResponse {
     let top = q.top.unwrap_or(20).clamp(1, 500);
     let include_closed = q.include_closed.unwrap_or(true);
 
-    let mgr = state.components.read().unwrap().statistics_manager.clone();
+    let mgr = state.statistics_manager();
     let records = build_flow_records(&mgr, top, include_closed).await;
     Json(records).into_response()
 }

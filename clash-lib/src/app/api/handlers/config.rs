@@ -1,7 +1,4 @@
-use std::{
-    path::Path,
-    sync::{Arc, RwLock},
-};
+use std::{path::Path, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -15,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ApiError, Message};
 use crate::{
-    ConfigCommand, GlobalState, RuntimeComponents,
+    ConfigCommand, GlobalState,
     app::{
         api::AppState,
         geo_update::GeoUpdateError,
@@ -40,32 +37,17 @@ struct DnsListenInfo {
     doh3: Option<String>,
 }
 
-#[derive(Clone)]
-struct ConfigState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    global_state: Arc<GlobalState>,
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new().route(
+        "/",
+        get(get_configs).put(update_configs).patch(patch_configs),
+    )
 }
 
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    global_state: Arc<GlobalState>,
-) -> Router<Arc<AppState>> {
-    Router::new()
-        .route(
-            "/",
-            get(get_configs).put(update_configs).patch(patch_configs),
-        )
-        .with_state(ConfigState {
-            components,
-            global_state,
-        })
-}
-
-pub fn geo_routes(global_state: Arc<GlobalState>) -> Router<Arc<AppState>> {
+pub fn geo_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/configs/geo", axum::routing::post(update_geo))
         .route("/upgrade/geo", axum::routing::post(update_geo))
-        .with_state(global_state)
 }
 
 #[derive(Serialize)]
@@ -74,10 +56,11 @@ struct UpdateGeoResponse {
 }
 
 async fn update_geo(
-    State(global): State<Arc<GlobalState>>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiError> {
     let (done, wait) = tokio::sync::oneshot::channel();
-    let result = if global
+    let result = if state
+        .global
         .reload_tx
         .send(ConfigCommand::UpdateGeo(done))
         .await
@@ -98,8 +81,8 @@ async fn update_geo(
     }
 }
 
-async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
-    let components = state.components.read().unwrap().clone();
+async fn get_configs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let components = state.components();
     let run_mode = components.dispatcher.get_mode();
     let inbound_manager = components.inbound_manager.clone();
 
@@ -181,14 +164,14 @@ struct UploadConfigQuery {
 
 async fn update_configs(
     _q: Query<UploadConfigQuery>,
-    State(state): State<ConfigState>,
+    State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateConfigRequest>,
 ) -> Result<StatusCode, ApiError> {
     let GlobalState {
         reload_tx,
         cwd,
         config_path,
-    } = &*state.global_state;
+    } = &*state.global;
 
     // Dashboards send both fields empty to reload the current config file.
     let payload = req.payload.filter(|p| !p.trim().is_empty());
@@ -303,10 +286,10 @@ impl PatchConfigRequest {
 }
 
 async fn patch_configs(
-    State(state): State<ConfigState>,
+    State(state): State<Arc<AppState>>,
     Json(payload): Json<PatchConfigRequest>,
 ) -> Result<(StatusCode, Json<Message>), ApiError> {
-    let components = state.components.read().unwrap().clone();
+    let components = state.components();
     if payload.rebuild_listeners() && !components.is_ready() {
         return Err(super::not_ready());
     }

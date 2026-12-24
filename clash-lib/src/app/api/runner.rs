@@ -113,6 +113,7 @@ impl ApiRunner {
         let app_state = Arc::new(AppState {
             log_source_tx: self.log_source.clone(),
             components: components.clone(),
+            global: global_state,
             process: self.process.clone(),
             closing: self.cancellation_token.clone(),
         });
@@ -139,30 +140,21 @@ impl ApiRunner {
             .route("/memory", get(handlers::memory::handle))
             .route("/restart", post(handlers::restart::handle))
             .route("/upgrade", post(handlers::upgrade::handle))
-            .merge(handlers::config::geo_routes(global_state.clone()))
+            .merge(handlers::config::geo_routes())
             .nest("/ws", websocket::routes(app_state.clone()))
-            .nest(
-                "/configs",
-                handlers::config::routes(components.clone(), global_state),
-            )
+            .nest("/configs", handlers::config::routes())
             .nest("/rules", handlers::rule::routes())
-            .nest("/group", handlers::group::routes(components.clone()))
-            .nest("/proxies", handlers::proxy::routes(components.clone()))
+            .nest("/group", handlers::group::routes(app_state.clone()))
+            .nest("/proxies", handlers::proxy::routes(app_state.clone()))
             .nest(
                 "/providers/proxies",
-                handlers::provider::routes(components.clone()),
+                handlers::provider::routes(app_state.clone()),
             )
-            .nest(
-                "/providers/rules",
-                handlers::provider::rule_routes(components.clone()),
-            )
-            .nest(
-                "/connections",
-                handlers::connection::routes(components.clone()),
-            )
-            .nest("/flows", handlers::flows::routes(components.clone()))
-            .nest("/cache", handlers::cache::routes(components.clone()))
-            .nest("/dns", handlers::dns::routes(components.clone()))
+            .nest("/providers/rules", handlers::provider::rule_routes())
+            .nest("/connections", handlers::connection::routes())
+            .nest("/flows", handlers::flows::routes())
+            .nest("/cache", handlers::cache::routes())
+            .nest("/dns", handlers::dns::routes())
             .nest("/diagnostics", handlers::diagnostic::routes());
         let mut router = router
             .layer(middleware::from_fn(

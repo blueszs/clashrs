@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -17,7 +13,6 @@ use http::StatusCode;
 use tracing::instrument;
 
 use crate::{
-    RuntimeComponents,
     app::{
         api::{
             AppState,
@@ -32,21 +27,7 @@ use crate::{
     proxy::{AnyOutboundHandler, group::smart::SmartDecision},
 };
 
-#[derive(Clone)]
-pub struct GroupState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-impl GroupState {
-    fn outbound_manager(&self) -> ThreadSafeOutboundManager {
-        self.components.read().unwrap().outbound_manager.clone()
-    }
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
-    let state = GroupState { components };
+pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_groups))
         .nest(
@@ -64,7 +45,7 @@ pub fn routes(
         .with_state(state)
 }
 
-async fn get_groups(State(state): State<GroupState>) -> impl IntoResponse {
+async fn get_groups(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let manager = state.outbound_manager();
     let mut proxies = Vec::new();
     for group in manager.get_groups().await {
@@ -74,7 +55,7 @@ async fn get_groups(State(state): State<GroupState>) -> impl IntoResponse {
 }
 
 async fn find_group_by_name(
-    State(state): State<GroupState>,
+    State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     mut req: Request<axum::body::Body>,
     next: Next,

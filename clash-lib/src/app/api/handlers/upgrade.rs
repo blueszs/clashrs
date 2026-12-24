@@ -159,7 +159,7 @@ pub async fn handle(
     }
     // This client follows the routing rules, so GitHub is reached through a
     // proxy when the config says so.
-    let client = state.components.read().unwrap().geo_client.clone();
+    let client = state.components().geo_client.clone();
     // A separate task, so that closing the page does not abort the upgrade.
     let task = tokio::spawn(async move {
         let result = upgrade(&client, force, &control).await;

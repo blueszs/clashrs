@@ -3,8 +3,11 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast::Sender;
 use tokio_util::sync::CancellationToken;
 
-use super::{dispatcher::StatisticsManager, logging::LogEvent};
-use crate::{RuntimeComponents, app::process::ProcessControl};
+use super::{
+    dispatcher::StatisticsManager, logging::LogEvent,
+    outbound::manager::ThreadSafeOutboundManager,
+};
+use crate::{GlobalState, RuntimeComponents, app::process::ProcessControl};
 
 #[cfg(feature = "dashboard")]
 mod embedded_dashboard;
@@ -48,6 +51,7 @@ pub enum ApiServerError {
 pub struct AppState {
     pub log_source_tx: Sender<LogEvent>,
     pub components: Arc<RwLock<Arc<RuntimeComponents>>>,
+    pub(crate) global: Arc<GlobalState>,
     pub(crate) process: Arc<ProcessControl>,
     /// Cancelled when this API server stops.
     pub(crate) closing: CancellationToken,
@@ -55,7 +59,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn statistics_manager(&self) -> Arc<StatisticsManager> {
-        self.components.read().unwrap().statistics_manager.clone()
+        self.components().statistics_manager.clone()
+    }
+
+    fn outbound_manager(&self) -> ThreadSafeOutboundManager {
+        self.components().outbound_manager.clone()
     }
 
     pub(crate) fn components(&self) -> Arc<RuntimeComponents> {

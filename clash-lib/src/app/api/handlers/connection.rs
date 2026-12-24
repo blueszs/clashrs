@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -7,40 +7,23 @@ use axum::{
     routing::get,
 };
 
-use crate::{
-    RuntimeComponents,
-    app::{api::AppState, dispatcher::StatisticsManager},
-};
+use crate::app::api::AppState;
 
-#[derive(Clone)]
-struct ConnectionState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-impl ConnectionState {
-    fn statistics_manager(&self) -> Arc<StatisticsManager> {
-        self.components.read().unwrap().statistics_manager.clone()
-    }
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
+pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_connections).delete(close_all_connection))
         .route(
             "/{id}",
             get(get_connection_diagnostic).delete(close_connection),
         )
-        .with_state(ConnectionState { components })
 }
 
-async fn get_connections(State(state): State<ConnectionState>) -> impl IntoResponse {
+async fn get_connections(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.statistics_manager().snapshot())
 }
 
 async fn close_connection(
-    State(state): State<ConnectionState>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> impl IntoResponse {
     let mgr = state.statistics_manager();
@@ -49,7 +32,7 @@ async fn close_connection(
 }
 
 async fn get_connection_diagnostic(
-    State(state): State<ConnectionState>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> impl IntoResponse {
     match state.statistics_manager().connection_diagnostic(id) {
@@ -59,7 +42,7 @@ async fn get_connection_diagnostic(
 }
 
 async fn close_all_connection(
-    State(state): State<ConnectionState>,
+    State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let mgr = state.statistics_manager();
     mgr.close_all();

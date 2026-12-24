@@ -14,10 +14,8 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
 
 use crate::{
-    RuntimeComponents,
     app::{
         api::{
             AppState,
@@ -26,7 +24,7 @@ use crate::{
                 utils::DelayRequest,
             },
         },
-        outbound::manager::{ProxyEntry, ThreadSafeOutboundManager},
+        outbound::manager::ProxyEntry,
         remote_content_manager::providers::{
             ProviderInfo, proxy_provider::ArcProxyProvider,
             rule_provider::ThreadSafeRuleProvider,
@@ -36,21 +34,7 @@ use crate::{
     proxy::AnyOutboundHandler,
     session::{Network, Session, SocksAddr, Type},
 };
-#[derive(Clone)]
-struct ProviderState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-impl ProviderState {
-    fn outbound_manager(&self) -> ThreadSafeOutboundManager {
-        self.components.read().unwrap().outbound_manager.clone()
-    }
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
-    let state = ProviderState { components };
+pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_providers))
         .nest(
@@ -113,7 +97,7 @@ impl UniqueHandlers {
     }
 }
 
-async fn get_providers(State(state): State<ProviderState>) -> impl IntoResponse {
+async fn get_providers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
     let mut provider_rows = Vec::new();
     let mut unique = UniqueHandlers::new();
@@ -156,7 +140,7 @@ struct ProviderNamePath {
     provider_name: String,
 }
 async fn find_proxy_provider_by_name(
-    State(state): State<ProviderState>,
+    State(state): State<Arc<AppState>>,
     Path(ProviderNamePath { provider_name }): Path<ProviderNamePath>,
     mut req: Request<axum::body::Body>,
     next: Next,
@@ -241,14 +225,14 @@ async fn find_proxy_provider_proxy_by_name(
 
 async fn get_proxy(
     Extension(proxy): Extension<AnyOutboundHandler>,
-    State(state): State<ProviderState>,
+    State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
     Json(outbound_manager.get_proxy(&proxy).await)
 }
 
 async fn get_proxy_delay(
-    State(state): State<ProviderState>,
+    State(state): State<Arc<AppState>>,
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
 ) -> impl IntoResponse {
@@ -256,17 +240,6 @@ async fn get_proxy_delay(
 }
 
 // ── Rule provider routes ────────────────────────────────────────────────────
-
-#[derive(Clone)]
-struct RuleProviderState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-impl RuleProviderState {
-    fn router(&self) -> ArcRouter {
-        self.components.read().unwrap().router.clone()
-    }
-}
 
 fn find_rule_provider(
     router: &ArcRouter,
@@ -284,10 +257,7 @@ fn find_rule_provider(
         })
 }
 
-pub fn rule_routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
-    let state = RuleProviderState { components };
+pub fn rule_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_rule_providers))
         .route(
@@ -296,14 +266,13 @@ pub fn rule_routes(
         )
         .route("/{provider_name}/rules", get(get_rule_provider_rules))
         .route("/{provider_name}/match", get(match_rule_provider))
-        .with_state(state)
 }
 
 async fn get_rule_providers(
-    State(state): State<RuleProviderState>,
+    State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let mut providers = HashMap::new();
-    for (name, p) in state.router().get_rule_providers() {
+    for (name, p) in state.components().router.get_rule_providers() {
         providers.insert(name.clone(), p.info().await);
     }
     Json(ProvidersResponse { providers })
@@ -315,21 +284,21 @@ struct RuleProviderNamePath {
 }
 
 async fn get_rule_provider(
-    State(state): State<RuleProviderState>,
+    State(state): State<Arc<AppState>>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(
-        find_rule_provider(&state.router(), &provider_name)?
+        find_rule_provider(&state.components().router, &provider_name)?
             .info()
             .await,
     ))
 }
 
 async fn update_rule_provider(
-    State(state): State<RuleProviderState>,
+    State(state): State<Arc<AppState>>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<(StatusCode, Json<Message>), ApiError> {
-    find_rule_provider(&state.router(), &provider_name)?
+    find_rule_provider(&state.components().router, &provider_name)?
         .update()
         .await
         .map_err(|err| {
@@ -345,10 +314,10 @@ async fn update_rule_provider(
 }
 
 async fn get_rule_provider_rules(
-    State(state): State<RuleProviderState>,
+    State(state): State<Arc<AppState>>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let rules = find_rule_provider(&state.router(), &provider_name)?
+    let rules = find_rule_provider(&state.components().router, &provider_name)?
         .list_rules(500)
         .await;
     Ok(Json(RulesResponse { rules }))
@@ -368,12 +337,12 @@ struct MatchResponse {
 }
 
 async fn match_rule_provider(
-    State(state): State<RuleProviderState>,
+    State(state): State<Arc<AppState>>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
     Query(q): Query<MatchQuery>,
 ) -> Result<Json<MatchResponse>, ApiError> {
     // One router for both steps, as a reload may replace it in between.
-    let router = state.router();
+    let router = state.components().router.clone();
     let p = find_rule_provider(&router, &provider_name)?;
     let destination = SocksAddr::from_str(&q.target)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid target"))?;
@@ -396,8 +365,10 @@ async fn match_rule_provider(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::RwLock;
+
     use super::*;
-    use crate::proxy::direct;
+    use crate::{GlobalState, app::process::ProcessControl, proxy::direct};
     use http_body_util::BodyExt;
 
     #[test]
@@ -448,9 +419,17 @@ proxy-groups:
             crate::create_components(cwd.path().into(), "cache.db", cfg, None)
                 .await?,
         );
-        let state = ProviderState {
+        let state = Arc::new(AppState {
+            log_source_tx: tokio::sync::broadcast::channel(1).0,
             components: Arc::new(RwLock::new(components)),
-        };
+            global: Arc::new(GlobalState {
+                reload_tx: tokio::sync::mpsc::channel(1).0,
+                cwd: String::new(),
+                config_path: None,
+            }),
+            process: ProcessControl::new(false, None),
+            closing: Default::default(),
+        });
 
         let response = get_providers(State(state)).await.into_response();
         assert_eq!(response.status(), StatusCode::OK);

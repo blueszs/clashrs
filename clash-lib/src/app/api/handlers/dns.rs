@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -13,30 +13,12 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::ApiError;
-use crate::{
-    RuntimeComponents,
-    app::{api::AppState, dns::ThreadSafeDNSResolver},
-};
+use crate::app::api::AppState;
 
-#[derive(Clone)]
-struct DNSState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-impl DNSState {
-    fn resolver(&self) -> ThreadSafeDNSResolver {
-        self.components.read().unwrap().dns_resolver.clone()
-    }
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
-    let state = DNSState { components };
+pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/query", get(query_dns))
         .route("/stats", get(dns_stats))
-        .with_state(state)
 }
 
 #[derive(Serialize)]
@@ -49,14 +31,19 @@ struct DnsStats {
 }
 
 async fn dns_stats(
-    State(state): State<DNSState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Json<DnsStats>, ApiError> {
-    let stats = state.resolver().statistics().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "DNS statistics are unavailable for the system resolver",
-        )
-    })?;
+    let stats = state
+        .components()
+        .dns_resolver
+        .clone()
+        .statistics()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "DNS statistics are unavailable for the system resolver",
+            )
+        })?;
     Ok(Json(DnsStats {
         cache_hit_rate: stats.cache_hit_rate(),
         upstream_duration_ms_average: stats.upstream_duration_ms_average(),
@@ -148,10 +135,10 @@ impl From<Message> for DnsQueryResponse {
 }
 
 async fn query_dns(
-    State(state): State<DNSState>,
+    State(state): State<Arc<AppState>>,
     q: Query<DnsQuery>,
 ) -> Result<Json<DnsQueryResponse>, ApiError> {
-    let resolver = state.resolver();
+    let resolver = state.components().dns_resolver.clone();
     if let crate::app::dns::ResolverKind::System = resolver.kind() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
