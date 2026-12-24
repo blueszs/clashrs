@@ -1,5 +1,4 @@
 use crate::def::LogLevel;
-use anyhow::anyhow;
 #[cfg(feature = "telemetry")]
 use opentelemetry::trace::TracerProvider;
 #[cfg(feature = "telemetry")]
@@ -12,7 +11,7 @@ use opentelemetry_semantic_conventions::{
 use serde::Serialize;
 use std::{
     io::IsTerminal,
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 use tokio::sync::broadcast::Sender;
 use tracing::{
@@ -104,19 +103,37 @@ struct LoggingGuard {
     _tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
 }
 
-static LOGGING: OnceLock<anyhow::Result<LoggingGuard>> = OnceLock::new();
+#[derive(Debug, thiserror::Error)]
+pub enum LoggingError {
+    #[error("log filter is managed by the host")]
+    HostManaged,
+    #[error("log filter unavailable: {0}")]
+    Unavailable(#[source] Arc<LoggingError>),
+    #[error("a tracing subscriber is already installed")]
+    SubscriberInstalled,
+    #[error("setup logging error: {0}")]
+    SetGlobal(#[from] tracing::subscriber::SetGlobalDefaultError),
+    #[error(transparent)]
+    Filter(#[from] tracing_subscriber::filter::ParseError),
+    #[error(transparent)]
+    Reload(#[from] tracing_subscriber::reload::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+static LOGGING: OnceLock<Result<LoggingGuard, Arc<LoggingError>>> = OnceLock::new();
 
 /// Embedders using `start` can install their own subscriber.
 pub(crate) fn manages_log_level() -> bool {
     LOGGING.get().is_some_and(Result::is_ok)
 }
 
-pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
+pub(crate) fn set_log_level(level: LogLevel) -> Result<(), LoggingError> {
     let guard = LOGGING
         .get()
-        .ok_or_else(|| anyhow!("log filter is managed by the host"))?
+        .ok_or(LoggingError::HostManaged)?
         .as_ref()
-        .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
+        .map_err(|e| LoggingError::Unavailable(e.clone()))?;
     static RELOAD: Mutex<()> = Mutex::new(());
     let _reload = RELOAD.lock().unwrap_or_else(PoisonError::into_inner);
     // `reload` also sets `log`'s level, which a host logger owns.
@@ -191,6 +208,7 @@ pub fn setup_logging(
             .is_ok();
         setup_logging_inner(level, collector, cwd, log_file, owns_log)
             .inspect_err(|e| eprintln!("Failed to setup logging: {e}"))
+            .map_err(Arc::new)
     });
 }
 
@@ -200,10 +218,10 @@ fn setup_logging_inner(
     cwd: &str,
     log_file: Option<String>,
     owns_log: bool,
-) -> anyhow::Result<LoggingGuard> {
+) -> Result<LoggingGuard, LoggingError> {
     // Checked first: dropping a rejected telemetry subscriber can deadlock.
     if !dispatcher::get_default(|current| current.is::<NoSubscriber>()) {
-        return Err(anyhow!("a tracing subscriber is already installed"));
+        return Err(LoggingError::SubscriberInstalled);
     }
 
     let default_log_level = format!("warn,clash={level}");
@@ -371,8 +389,7 @@ fn setup_logging_inner(
     let subscriber =
         subscriber.with(Some(OsLogger::new("com.watfaq.clash", "default")));
 
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|x| anyhow!("setup logging error: {}", x))?;
+    tracing::subscriber::set_global_default(subscriber)?;
 
     let guard = LoggingGuard {
         filter: filter_handle,
@@ -395,7 +412,7 @@ fn is_core_target(target: &str) -> bool {
 fn runtime_log_filter(
     base: &EnvFilter,
     level: LogLevel,
-) -> anyhow::Result<LogFilter> {
+) -> Result<LogFilter, LoggingError> {
     let filter = base
         .clone()
         .add_directive(format!("clash={level}").parse()?)
@@ -504,7 +521,9 @@ where
     }
 }
 
-fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)> {
+fn parse_log_filters(
+    directives: &str,
+) -> Result<(EnvFilter, EnvFilter), LoggingError> {
     // The Tokio console needs both directives at startup and after a reload.
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let directives = format!("{directives},tokio=trace,runtime=trace");

@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
 use axum::{
     Json,
     extract::{Query, State},
@@ -18,7 +17,7 @@ use tracing::{info, warn};
 use super::{ApiError, restart::refuse_process_change};
 use crate::app::{
     api::AppState,
-    http_client::{HttpClient, download_to_temp},
+    http_client::{HttpClient, HttpError, download_to_temp},
     process,
     process::ProcessControl,
 };
@@ -27,6 +26,69 @@ const LATEST_RELEASE: &str =
     "https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+enum UpgradeError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("timed out checking for a new release")]
+    CheckTimeout(#[source] tokio::time::error::Elapsed),
+    #[error("failed to check for a new release: {0}")]
+    Check(#[source] HttpError),
+    #[error("unexpected release metadata: {0}")]
+    Metadata(#[source] serde_json::Error),
+    #[error("unsupported version '{version}'")]
+    UnsupportedVersion {
+        version: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("release {version} has no {name}")]
+    MissingAsset { version: String, name: String },
+    #[error("{0} has no SHA-256 digest")]
+    MissingDigest(String),
+    #[error("executable has no parent directory")]
+    NoParent,
+    #[error("timed out downloading the new binary")]
+    DownloadTimeout(#[source] tokio::time::error::Elapsed),
+    #[error("failed to download {name} to {}: {source}", dir.display())]
+    Download {
+        name: String,
+        dir: PathBuf,
+        #[source]
+        source: HttpError,
+    },
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+    #[error("{0} does not match its SHA-256 digest")]
+    DigestMismatch(String),
+    #[error("the new binary did not respond")]
+    NoResponse(#[source] tokio::time::error::Elapsed),
+    #[error("the new binary cannot run on this system: {0}")]
+    CannotRun(#[source] std::io::Error),
+    #[error("the new binary failed its version check ({status}): {stdout}{stderr}")]
+    VersionCheck {
+        status: std::process::ExitStatus,
+        stdout: String,
+        stderr: String,
+    },
+    #[error("failed to back up {}: {source}", path.display())]
+    Backup {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to install the new binary: {0}")]
+    Install(#[source] std::io::Error),
+    #[cfg(not(unix))]
+    #[error("failed to restore {} from {}: {source}", exe.display(), old.display())]
+    Restore {
+        exe: PathBuf,
+        old: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
 
 #[derive(Deserialize)]
 pub struct UpgradeQuery {
@@ -102,7 +164,7 @@ pub async fn handle(
     let task = tokio::spawn(async move {
         let result = upgrade(&client, force, &control).await;
         drop(guard);
-        result.inspect_err(|e| warn!("upgrade failed: {e:#}"))
+        result.inspect_err(|e| warn!("upgrade failed: {e}"))
     });
     match task.await.unwrap_or_else(|e| Err(e.into())) {
         Ok(Some(version)) => {
@@ -123,7 +185,7 @@ pub async fn handle(
         )),
         Err(e) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{e:#}"),
+            e.to_string(),
         )),
     }
 }
@@ -132,16 +194,16 @@ async fn upgrade(
     client: &HttpClient,
     force: bool,
     control: &Arc<ProcessControl>,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, UpgradeError> {
     let metadata = tokio::time::timeout(
         CHECK_TIMEOUT,
         download_to_temp(LATEST_RELEASE, &std::env::temp_dir(), client),
     )
     .await
-    .context("timed out checking for a new release")?
-    .context("failed to check for a new release")?;
+    .map_err(UpgradeError::CheckTimeout)?
+    .map_err(UpgradeError::Check)?;
     let release: Release = serde_json::from_slice(&fs::read(metadata.path())?)
-        .context("unexpected release metadata")?;
+        .map_err(UpgradeError::Metadata)?;
 
     let version = release.tag_name.trim_start_matches('v');
     if !force && !is_newer(version, env!("CARGO_PKG_VERSION"))? {
@@ -157,32 +219,41 @@ async fn upgrade(
         .assets
         .iter()
         .find(|asset| asset.name == name)
-        .with_context(|| format!("release {version} has no {name}"))?;
+        .ok_or_else(|| UpgradeError::MissingAsset {
+            version: version.to_owned(),
+            name: name.clone(),
+        })?;
     let digest = asset
         .digest
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
-        .with_context(|| format!("{name} has no SHA-256 digest"))?;
+        .ok_or_else(|| UpgradeError::MissingDigest(name.clone()))?;
 
     let exe = process::executable()?;
-    let dir = exe.parent().context("executable has no parent directory")?;
+    let dir = exe.parent().ok_or(UpgradeError::NoParent)?;
     info!("downloading {name} {version}");
     let download = tokio::time::timeout(
         DOWNLOAD_TIMEOUT,
         download_to_temp(&asset.browser_download_url, dir, client),
     )
     .await
-    .context("timed out downloading the new binary")?
-    .with_context(|| format!("failed to download {name} to {}", dir.display()))?;
+    .map_err(UpgradeError::DownloadTimeout)?
+    .map_err(|source| UpgradeError::Download {
+        name: name.clone(),
+        dir: dir.to_owned(),
+        source,
+    })?;
     let (download, actual) = tokio::task::spawn_blocking(move || {
         // Make sure the content is on disk before the file takes the place of
         // the binary.
         download.as_file().sync_all()?;
         let hash = sha256(download.path())?;
-        anyhow::Ok((download, hash))
+        Ok::<_, std::io::Error>((download, hash))
     })
     .await??;
-    ensure!(actual == digest, "{name} does not match its SHA-256 digest");
+    if actual != digest {
+        return Err(UpgradeError::DigestMismatch(name));
+    }
 
     // Linux refuses to execute a file that is still open for writing.
     let new = download.into_temp_path();
@@ -210,19 +281,22 @@ fn sha256(path: &Path) -> std::io::Result<String> {
 
 /// Nightlies carry the version of the release they follow, so only the numeric
 /// part counts: a nightly must not be "upgraded" to the older release.
-fn is_newer(candidate: &str, current: &str) -> anyhow::Result<bool> {
+fn is_newer(candidate: &str, current: &str) -> Result<bool, UpgradeError> {
     let parse = |version: &str| {
         version
             .split('.')
             .map(str::parse::<u64>)
             .collect::<Result<Vec<_>, _>>()
-            .with_context(|| format!("unsupported version '{version}'"))
+            .map_err(|source| UpgradeError::UnsupportedVersion {
+                version: version.to_owned(),
+                source,
+            })
     };
     Ok(parse(candidate)? > parse(current)?)
 }
 
 /// Make sure the new binary runs on this machine before switching to it.
-async fn check_binary(path: &Path, version: &str) -> anyhow::Result<()> {
+async fn check_binary(path: &Path, version: &str) -> Result<(), UpgradeError> {
     let output = tokio::time::timeout(
         CHECK_TIMEOUT,
         tokio::process::Command::new(path)
@@ -231,20 +305,21 @@ async fn check_binary(path: &Path, version: &str) -> anyhow::Result<()> {
             .output(),
     )
     .await
-    .context("the new binary did not respond")?
-    .context("the new binary cannot run on this system")?;
+    .map_err(UpgradeError::NoResponse)?
+    .map_err(UpgradeError::CannotRun)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    ensure!(
-        output.status.success() && stdout.trim().ends_with(version),
-        "the new binary failed its version check ({}): {stdout}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() || !stdout.trim().ends_with(version) {
+        return Err(UpgradeError::VersionCheck {
+            status: output.status,
+            stdout: stdout.into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
     Ok(())
 }
 
 /// Install the new binary. The old one stays as `<name>.old`, a way back.
-fn replace(exe: &Path, new: tempfile::TempPath) -> anyhow::Result<()> {
+fn replace(exe: &Path, new: tempfile::TempPath) -> Result<(), UpgradeError> {
     let mut old = exe.as_os_str().to_owned();
     old.push(".old");
     let old = PathBuf::from(old);
@@ -253,12 +328,13 @@ fn replace(exe: &Path, new: tempfile::TempPath) -> anyhow::Result<()> {
     {
         let _ = fs::remove_file(&old);
         if fs::hard_link(exe, &old).is_err() {
-            fs::copy(exe, &old)
-                .with_context(|| format!("failed to back up {}", exe.display()))?;
+            fs::copy(exe, &old).map_err(|source| UpgradeError::Backup {
+                path: exe.to_owned(),
+                source,
+            })?;
         }
         new.persist(exe)
-            .map_err(|e| e.error)
-            .context("failed to install the new binary")?;
+            .map_err(|e| UpgradeError::Install(e.error))?;
         // A rename is only durable once its directory is.
         if let Some(dir) = exe.parent()
             && let Err(e) = fs::File::open(dir).and_then(|dir| dir.sync_all())
@@ -277,14 +353,18 @@ fn replace_by_rename(
     exe: &Path,
     old: &Path,
     new: tempfile::TempPath,
-) -> anyhow::Result<()> {
-    fs::rename(exe, old)
-        .with_context(|| format!("failed to back up {}", exe.display()))?;
+) -> Result<(), UpgradeError> {
+    fs::rename(exe, old).map_err(|source| UpgradeError::Backup {
+        path: exe.to_owned(),
+        source,
+    })?;
     if let Err(e) = new.persist(exe) {
-        fs::rename(old, exe).with_context(|| {
-            format!("failed to restore {} from {}", exe.display(), old.display())
+        fs::rename(old, exe).map_err(|source| UpgradeError::Restore {
+            exe: exe.to_owned(),
+            old: old.to_owned(),
+            source,
         })?;
-        return Err(e).context("failed to install the new binary");
+        return Err(UpgradeError::Install(e.error));
     }
     Ok(())
 }

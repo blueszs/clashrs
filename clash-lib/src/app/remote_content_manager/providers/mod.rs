@@ -17,6 +17,30 @@ pub mod rule_provider;
 #[cfg(test)]
 use mockall::automock;
 
+/// Provider content that is not valid YAML of the expected shape.
+#[derive(Debug, thiserror::Error)]
+#[error("{kind} provider {name} parse error: {source}")]
+pub struct ParseError {
+    kind: &'static str,
+    name: String,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl ParseError {
+    pub fn new(
+        kind: &'static str,
+        name: &str,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self {
+            kind,
+            name: name.to_owned(),
+            source: source.into(),
+        }
+    }
+}
+
 #[derive(Deserialize, PartialEq, Clone, Copy, Debug)]
 pub enum ProviderVehicleType {
     File,

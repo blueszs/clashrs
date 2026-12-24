@@ -10,8 +10,6 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use hyper::Uri;
 
-use std::io;
-
 use std::path::{Path, PathBuf};
 
 pub struct Vehicle {
@@ -53,8 +51,7 @@ impl ProviderVehicle for Vehicle {
         let headers = self.headers.header_map().clone();
         self.http_client
             .get_via(&self.url.to_string(), headers, self.proxy.as_deref())
-            .await
-            .map_err(|e| io::Error::other(format!("{e:#}")))?
+            .await?
             .try_fold(Vec::new(), |mut data, chunk| async move {
                 data.extend_from_slice(&chunk);
                 Ok(data)
@@ -75,12 +72,19 @@ impl ProviderVehicle for Vehicle {
 mod tests {
     use super::ProviderVehicle;
     use crate::{
-        app::dns::{EnhancedResolver, ThreadSafeDNSResolver},
+        app::{
+            dns::{EnhancedResolver, ThreadSafeDNSResolver},
+            http_client::HttpError,
+        },
         tests::initialize,
     };
     use httpmock::{Method::GET, MockServer};
     use hyper::Uri;
     use std::{str, sync::Arc};
+
+    fn http_error(err: &std::io::Error) -> Option<&HttpError> {
+        err.get_ref()?.downcast_ref()
+    }
 
     #[tokio::test]
     async fn test_http_vehicle() {
@@ -126,7 +130,40 @@ mod tests {
             None,
         );
         let err = v.read().await.unwrap_err();
-        assert!(err.to_string().contains("404"), "{err}");
+        assert!(
+            matches!(http_error(&err), Some(HttpError::Status(s)) if s.as_u16() == 404),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_body_names_the_cause() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        initialize();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let _ = stream.read(&mut [0; 1024]).await?;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\npartial")
+                .await
+        });
+        let v = super::Vehicle::new(
+            url.parse::<Uri>()?,
+            std::env::temp_dir().join("test_http_vehicle_truncated"),
+            None,
+            Default::default(),
+            Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
+            None,
+        );
+        let err = v.read().await.err().map(|err| err.to_string());
+        server.await??;
+        assert!(
+            err.as_ref().is_some_and(|err| err.contains("end of file")),
+            "{err:?}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -327,7 +364,9 @@ mod tests {
             .await?
             .read()
             .await;
-        assert!(read.is_err_and(|e| e.to_string().contains("too many redirects")));
+        assert!(read.is_err_and(|e| {
+            matches!(http_error(&e), Some(HttpError::TooManyRedirects))
+        }));
         Ok(())
     }
 
@@ -337,9 +376,9 @@ mod tests {
         let server = MockServer::start();
         let url = format!("ftp://{}/list", server.address());
         let read = vehicle(url, Default::default()).await?.read().await;
-        assert!(
-            read.is_err_and(|e| format!("{e:?}").contains("unsupported scheme"))
-        );
+        assert!(read.is_err_and(|e| {
+            matches!(http_error(&e), Some(HttpError::UnsupportedScheme(_)))
+        }));
         Ok(())
     }
 

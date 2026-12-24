@@ -1,6 +1,7 @@
 use crate::{
     app::remote_content_manager::providers::{
-        ThreadSafeProviderVehicle, fetcher::Fetcher,
+        ParseError, ThreadSafeProviderVehicle,
+        fetcher::{FetchError, Fetcher},
     },
     config::{internal::listener::InboundOpts, yaml},
 };
@@ -30,7 +31,7 @@ struct ProviderScheme {
 type InboundUpdater =
     Box<dyn Fn(Vec<InboundOpts>) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
 type InboundParser =
-    Box<dyn Fn(&[u8]) -> anyhow::Result<Vec<InboundOpts>> + Send + Sync + 'static>;
+    Box<dyn Fn(&[u8]) -> crate::Result<Vec<InboundOpts>> + Send + Sync + 'static>;
 
 pub struct InboundSetProvider {
     fetcher: Fetcher<InboundUpdater, InboundParser>,
@@ -49,12 +50,10 @@ impl InboundSetProvider {
     ) -> Self {
         let n = name.clone();
         let parser: InboundParser = Box::new(move |input: &[u8]| {
-            let scheme: ProviderScheme = yaml::parse(input)
-                .map_err(anyhow::Error::from)
-                .and_then(|value| Ok(serde_yaml::from_value(value)?))
-                .map_err(|e| {
-                    anyhow::anyhow!("inbound provider {n} parse error: {e}")
-                })?;
+            let value =
+                yaml::parse(input).map_err(|e| ParseError::new("inbound", &n, e))?;
+            let scheme: ProviderScheme = serde_yaml::from_value(value)
+                .map_err(|e| ParseError::new("inbound", &n, e))?;
             let mut opts = scheme.listeners.unwrap_or_default();
             if let Some(root) = crate::config::safe_paths::SafePaths::current() {
                 for listener in &mut opts {
@@ -73,7 +72,7 @@ impl InboundSetProvider {
     }
 
     /// A failed first load is returned, and retried in the background.
-    pub async fn initialize(&self) -> anyhow::Result<()> {
+    pub async fn initialize(&self) -> Result<(), FetchError> {
         self.fetcher.start().await
     }
 }

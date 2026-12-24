@@ -98,7 +98,9 @@ impl RuntimeComponents {
 
     /// Returns `false` when no GeoData source is configured, so nothing was
     /// updated.
-    pub(crate) async fn update_geo(&self) -> anyhow::Result<bool> {
+    pub(crate) async fn update_geo(
+        &self,
+    ) -> std::result::Result<bool, crate::app::geo_update::GeoUpdateError> {
         if !self.geo_databases.is_configured() {
             return Ok(false);
         }

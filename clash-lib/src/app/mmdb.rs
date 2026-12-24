@@ -1,10 +1,6 @@
-use super::http_client::{HttpClient, download, forces_download};
-use crate::{
-    Error,
-    common::errors::{map_io_error, new_io_error},
-};
-use maxminddb::geoip2;
-use std::{fs, net::IpAddr, path::Path, sync::Arc};
+use super::http_client::{HttpClient, HttpError, download, forces_download};
+use maxminddb::{MaxMindDbError, geoip2};
+use std::{fs, io, net::IpAddr, path::Path, sync::Arc};
 use tracing::{debug, info, warn};
 
 pub static DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL: &str =
@@ -16,6 +12,33 @@ pub struct Mmdb {
 }
 
 pub type MmdbLookup = Arc<dyn MmdbLookupTrait + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MmdbError {
+    #[error("mmdb download failed: {0}")]
+    Download(#[from] HttpError),
+    #[error("cant open mmdb `{path}`: {source}")]
+    Open {
+        path: String,
+        #[source]
+        source: MaxMindDbError,
+    },
+}
+
+/// A lookup that found no record of the kind asked for.
+#[derive(Debug, thiserror::Error)]
+enum NotFound {
+    #[error("country not found")]
+    Country,
+    #[error("asn not found")]
+    Asn,
+}
+
+impl From<NotFound> for io::Error {
+    fn from(err: NotFound) -> Self {
+        io::Error::new(io::ErrorKind::NotFound, err)
+    }
+}
 
 // mockall can't seem to mock the return value mmdb::Country<'a> with lifetime
 // issue
@@ -51,7 +74,7 @@ pub trait MmdbLookupTrait {
 
 impl MmdbLookupTrait for Mmdb {
     fn lookup_country(&self, ip: IpAddr) -> std::io::Result<MmdbLookupCountry> {
-        let record = self.reader.lookup(ip).map_err(map_io_error)?;
+        let record = self.reader.lookup(ip).map_err(io::Error::other)?;
         let mut codes = if let Ok(country) = record.decode::<geoip2::Country>() {
             let code = country.and_then(|c| c.country.iso_code);
             code.map(str::to_owned).into_iter().collect()
@@ -59,15 +82,12 @@ impl MmdbLookupTrait for Mmdb {
             // mihomo's geoip.metadb stores a string or a list of strings.
             code.into_iter().collect()
         } else {
-            let codes = record.decode::<Vec<String>>().map_err(new_io_error)?;
+            let codes = record.decode::<Vec<String>>().map_err(io::Error::other)?;
             codes.unwrap_or_default()
         };
         codes.retain(|code| !code.is_empty());
         if codes.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "country not found",
-            ));
+            return Err(NotFound::Country.into());
         }
         codes
             .iter_mut()
@@ -79,10 +99,10 @@ impl MmdbLookupTrait for Mmdb {
         match self
             .reader
             .lookup(ip)
-            .map_err(map_io_error)?
+            .map_err(io::Error::other)?
             .decode::<geoip2::Asn>()
         {
-            Err(err) => Err(new_io_error(err)),
+            Err(err) => Err(io::Error::other(err)),
             Ok(Some(asn)) => Ok(MmdbLookupAsn {
                 number: asn.autonomous_system_number,
                 asn_name: asn
@@ -90,16 +110,13 @@ impl MmdbLookupTrait for Mmdb {
                     .unwrap_or_default()
                     .to_string(),
             }),
-            Ok(None) => Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "asn not found",
-            )),
+            Ok(None) => Err(NotFound::Asn.into()),
         }
     }
 }
 
 impl Mmdb {
-    pub fn open_verified(path: &Path) -> anyhow::Result<Self> {
+    pub fn open_verified(path: &Path) -> Result<Self, MaxMindDbError> {
         let reader = maxminddb::Reader::open_readfile(path)?;
         reader.verify()?;
         Ok(Self { reader })
@@ -109,7 +126,7 @@ impl Mmdb {
         path: P,
         download_url: String,
         http_client: HttpClient,
-    ) -> Result<Mmdb, Error> {
+    ) -> Result<Mmdb, MmdbError> {
         debug!("mmdb path: {}", path.as_ref().to_string_lossy());
         let reader = Self::load_mmdb(path, download_url, &http_client).await?;
         Ok(Self { reader })
@@ -119,16 +136,12 @@ impl Mmdb {
         path: P,
         download_url: String,
         http_client: &HttpClient,
-    ) -> Result<maxminddb::Reader<Vec<u8>>, Error> {
+    ) -> Result<maxminddb::Reader<Vec<u8>>, MmdbError> {
         let mmdb_file = path.as_ref().to_path_buf();
 
         if !mmdb_file.exists() || forces_download(&download_url) {
             info!("downloading mmdb from {}", download_url);
-            download(&download_url, &mmdb_file, http_client)
-                .await
-                .map_err(|x| {
-                    Error::InvalidConfig(format!("mmdb download failed: {x}"))
-                })?;
+            download(&download_url, &mmdb_file, http_client).await?;
         }
 
         match maxminddb::Reader::open_readfile(&path) {
@@ -148,18 +161,13 @@ impl Mmdb {
                     "mmdb {:?} corrupt, re-downloading mmdb from {download_url}",
                     mmdb_file.file_name()
                 );
-                download(&download_url, &mmdb_file, http_client)
-                    .await
-                    .map_err(|x| {
-                        Error::InvalidConfig(format!("mmdb download failed: {x}"))
-                    })?;
-                Ok(maxminddb::Reader::open_readfile(&path).map_err(|x| {
-                    Error::InvalidConfig(format!(
-                        "cant open mmdb `{}`: {}",
-                        path.as_ref().to_string_lossy(),
-                        x
-                    ))
-                })?)
+                download(&download_url, &mmdb_file, http_client).await?;
+                maxminddb::Reader::open_readfile(&path).map_err(|source| {
+                    MmdbError::Open {
+                        path: path.as_ref().to_string_lossy().into_owned(),
+                        source,
+                    }
+                })
             }
         }
     }

@@ -38,6 +38,18 @@ pub struct DelayRequest {
     pub timeout: u16,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum GroupTestError {
+    #[error("proxy is not a group")]
+    NotAGroup,
+    #[error("missing latency result for active proxy")]
+    NoActiveResult,
+    #[error("no proxies in group")]
+    Empty,
+    #[error("no result")]
+    NoResult,
+}
+
 fn resolve_latency_test_url<'a>(
     group_url: Option<&'a str>,
     fallback_url: &'a str,
@@ -59,7 +71,7 @@ pub async fn group_url_test(
     timeout: Duration,
 ) -> std::io::Result<(Duration, Duration)> {
     let group = proxy.try_as_group_handler().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "proxy is not a group")
+        io::Error::new(io::ErrorKind::InvalidInput, GroupTestError::NotAGroup)
     })?;
     let members = group.get_proxies().await;
     let active_proxy = group.get_active_proxy().await;
@@ -89,22 +101,15 @@ pub async fn group_url_test(
     // if found active proxy, return the latency of the active proxy, otherwise
     // return the latency of the first proxy (which is the latency of the
     // group).
-    let result = if let Some(idx) = active_idx {
+    let mut results = results.into_iter();
+    let first = results.next();
+    if let Some(idx) = active_idx {
         results
-            .get(idx + 1)
-            .or_else(|| results.first())
-            .ok_or_else(|| {
-                io::Error::other("missing latency result for active proxy")
-            })?
+            .nth(idx)
+            .or(first)
+            .ok_or_else(|| io::Error::other(GroupTestError::NoActiveResult))?
     } else {
-        results
-            .first()
-            .ok_or_else(|| io::Error::other("no proxies in group"))?
-    };
-
-    match result {
-        Ok(latency) => Ok(*latency),
-        Err(err) => Err(io::Error::other(err.to_string())),
+        first.ok_or_else(|| io::Error::other(GroupTestError::Empty))?
     }
 }
 

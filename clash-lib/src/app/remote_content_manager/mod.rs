@@ -2,17 +2,13 @@ use super::dns::ThreadSafeDNSResolver;
 use crate::{
     app::net::OutboundInterface,
     common::{
-        errors::{map_io_error, new_io_error},
-        singleflight::SingleFlight,
-        socket_mark::SocketMark,
-        timed_future::TimedFuture,
-        tls::GLOBAL_ROOT_STORE,
+        singleflight::SingleFlight, socket_mark::SocketMark,
+        timed_future::TimedFuture, tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
     },
     proxy::{AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType},
     session::Session,
 };
-use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -36,7 +32,70 @@ use tracing::{debug, instrument, trace, warn};
 pub mod healthcheck;
 pub mod providers;
 
-type UrlTestResult = Result<(Duration, Duration), (std::io::ErrorKind, String)>;
+type UrlTestResult = Result<(Duration, Duration), Arc<std::io::Error>>;
+
+/// Why a URL test failed before reaching the proxy's response.
+#[derive(Debug, thiserror::Error)]
+pub enum UrlTestError {
+    #[error(
+        "healthcheck skipped (backoff: {failures} consecutive failures, next test \
+         in {rounds} round(s))"
+    )]
+    Backoff { failures: u32, rounds: u64 },
+    #[error("invalid url: {url}: {source}")]
+    InvalidUrl {
+        url: String,
+        #[source]
+        source: http::uri::InvalidUri,
+    },
+    #[error("invalid url: {0}: no host found")]
+    NoHost(String),
+    #[error("invalid url: {0}: unsupported scheme")]
+    UnsupportedScheme(String),
+    #[error(transparent)]
+    ServerName(#[from] rustls::pki_types::InvalidDnsNameError),
+    #[error(transparent)]
+    Request(#[from] http::Error),
+    #[error("URL test timeout")]
+    ConnectTimeout(#[source] tokio::time::error::Elapsed),
+    #[error("HTTP handshake timed out")]
+    HandshakeTimeout(#[source] tokio::time::error::Elapsed),
+    #[error("failed to handshake: {0}")]
+    Handshake(#[source] hyper::Error),
+    #[error("timeout for {url}")]
+    ResponseTimeout {
+        url: String,
+        #[source]
+        source: tokio::time::error::Elapsed,
+    },
+    #[error("urltest for proxy {name} failed: {source}")]
+    Response {
+        name: String,
+        #[source]
+        source: hyper::Error,
+    },
+}
+
+impl From<UrlTestError> for std::io::Error {
+    fn from(err: UrlTestError) -> Self {
+        use std::io::ErrorKind;
+        let kind = match &err {
+            UrlTestError::InvalidUrl { .. }
+            | UrlTestError::NoHost(_)
+            | UrlTestError::UnsupportedScheme(_)
+            | UrlTestError::ServerName(_)
+            | UrlTestError::Request(_) => ErrorKind::InvalidInput,
+            UrlTestError::ConnectTimeout(_)
+            | UrlTestError::HandshakeTimeout(_)
+            | UrlTestError::ResponseTimeout { .. } => ErrorKind::TimedOut,
+            UrlTestError::Backoff { .. }
+            | UrlTestError::Handshake(_)
+            | UrlTestError::Response { .. } => ErrorKind::Other,
+        };
+        std::io::Error::new(kind, err)
+    }
+}
+
 /// Handler identity, URL, timeout. The identity keeps a replacement handler
 /// with the same name from joining the old one's test.
 type UrlTestKey = (usize, String, Duration);
@@ -217,7 +276,7 @@ fn rtt(history: &VecDeque<DelayHistory>) -> Option<f64> {
 }
 
 fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
-    r.map_err(|(kind, msg)| std::io::Error::new(kind, msg))
+    r.map_err(|e| std::io::Error::new(e.kind(), e))
 }
 
 impl ProxyHealth {
@@ -382,12 +441,11 @@ impl ProxyHealth {
                         }
                         results.push((
                             index,
-                            Err(new_io_error(format!(
-                                "healthcheck skipped (backoff: {} consecutive \
-                                 failures, next test in {} round(s))",
-                                cf,
-                                backoff - elapsed
-                            ))),
+                            Err(UrlTestError::Backoff {
+                                failures: cf,
+                                rounds: backoff - elapsed,
+                            }
+                            .into()),
                         ));
                         continue;
                     }
@@ -697,7 +755,7 @@ impl ProxyHealth {
                 let result = self
                     .run_url_test(&outbound, &key.1, key.2)
                     .await
-                    .map_err(|e| (e.kind(), e.to_string()));
+                    .map_err(Arc::new);
                 if result.is_err() && !force {
                     let mut state = self.proxy_state.write().await;
                     let mut entry = state.entry(&outbound);
@@ -733,13 +791,16 @@ impl ProxyHealth {
 
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
-            let uri = url
-                .parse::<http::Uri>()
-                .map_err(|e| new_io_error(format!("invalid url: {url}: {e}")))?;
-
-            let authority = uri.authority().ok_or_else(|| {
-                new_io_error(format!("invalid url: {url}: no host found"))
+            let uri = url.parse::<http::Uri>().map_err(|source| {
+                UrlTestError::InvalidUrl {
+                    url: url.to_owned(),
+                    source,
+                }
             })?;
+
+            let authority = uri
+                .authority()
+                .ok_or_else(|| UrlTestError::NoHost(url.to_owned()))?;
             let host = authority.host().to_owned();
             let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
                 None => 80,
@@ -747,9 +808,9 @@ impl ProxyHealth {
                     "http" => 80,
                     "https" => 443,
                     _ => {
-                        return Err(new_io_error(format!(
-                            "invalid url: {url}: unsupported scheme {s}"
-                        )));
+                        return Err(
+                            UrlTestError::UnsupportedScheme(url.to_owned()).into()
+                        );
                     }
                 },
             });
@@ -768,8 +829,7 @@ impl ProxyHealth {
                 ),
             )
             .await
-            .context("URL test timeout")
-            .map_err(map_io_error)?;
+            .map_err(UrlTestError::ConnectTimeout)?;
 
             let stream = match stream {
                 Ok(s) => s.io,
@@ -801,7 +861,7 @@ impl ProxyHealth {
                     )
                     .version(hyper::Version::HTTP_11)
                     .body(Empty::<Bytes>::new())
-                    .map_err(new_io_error)
+                    .map_err(UrlTestError::from)
             };
 
             let mut tls_handshake_delay = None;
@@ -823,7 +883,7 @@ impl ProxyHealth {
                     let (stream, delay) = tokio::time::timeout_at(
                         deadline,
                         TimedFuture::new(connector.connect(
-                            host.try_into().map_err(new_io_error)?,
+                            host.try_into().map_err(UrlTestError::from)?,
                             stream,
                         )),
                     )
@@ -832,9 +892,9 @@ impl ProxyHealth {
                     Box::new(stream?)
                 }
                 _ => {
-                    return Err(new_io_error(format!(
-                        "invalid url: {url}: unsupported scheme"
-                    )));
+                    return Err(
+                        UrlTestError::UnsupportedScheme(url.to_owned()).into()
+                    );
                 }
             };
 
@@ -843,8 +903,8 @@ impl ProxyHealth {
                 hyper::client::conn::http1::handshake(TokioIo::new(stream)),
             )
             .await
-            .map_err(|_| new_io_error("HTTP handshake timed out"))?
-            .map_err(|e| new_io_error(format!("failed to handshake: {e}")))?;
+            .map_err(UrlTestError::HandshakeTimeout)?
+            .map_err(UrlTestError::Handshake)?;
             tokio::task::spawn(async move {
                 if let Err(err) = conn.await {
                     warn!("HTTP connection error: {}", err);
@@ -856,9 +916,13 @@ impl ProxyHealth {
                 TimedFuture::new(Box::pin(sender.send_request(request()?))),
             )
             .await
-            .map_err(|_| new_io_error(format!("timeout for {url}")))?;
-            let first = first.map_err(|e| {
-                new_io_error(format!("urltest for proxy {name} failed: {e}"))
+            .map_err(|source| UrlTestError::ResponseTimeout {
+                url: url.to_owned(),
+                source,
+            })?;
+            let first = first.map_err(|source| UrlTestError::Response {
+                name: name.to_owned(),
+                source,
             })?;
             trace!(status = ?first.status(), delay = ?first_delay, "URL test succeeded");
             drop(first);
@@ -950,6 +1014,13 @@ impl ProxyHealth {
 
 #[cfg(test)]
 mod tests {
+    fn is_backoff(e: &std::io::Error) -> bool {
+        matches!(
+            e.get_ref().and_then(|e| e.downcast_ref()),
+            Some(super::UrlTestError::Backoff { .. })
+        )
+    }
+
     use crate::{
         app::{
             dns::{MockClashResolver, ThreadSafeDNSResolver},
@@ -991,9 +1062,7 @@ mod tests {
             health.check(&proxies[..1].to_vec(), url, None, false).await;
         }
         let results = health.check(&proxies, url, None, false).await;
-        let skipped = results
-            .iter()
-            .map(|r| r.as_ref().is_err_and(|e| e.to_string().contains("backoff")));
+        let skipped = results.iter().map(|r| r.as_ref().is_err_and(is_backoff));
         assert_eq!(skipped.collect::<Vec<_>>(), [true, false]);
     }
 
@@ -1208,9 +1277,7 @@ mod tests {
         let dead: Vec<AnyOutboundHandler> = vec![proxy("dead")];
         let other: Vec<AnyOutboundHandler> = vec![proxy("other")];
         let url = "http://www.gstatic.com/generate_204";
-        let skipped = |r: &std::io::Result<_>| {
-            r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
-        };
+        let skipped = |r: &std::io::Result<_>| r.as_ref().is_err_and(is_backoff);
 
         // Three failures put "dead" into backoff.
         for _ in 0..3 {
@@ -1240,9 +1307,7 @@ mod tests {
         let dead: Vec<AnyOutboundHandler> = vec![proxy("dead")];
         let url = "http://www.gstatic.com/generate_204";
         let max_age = Duration::from_secs(60);
-        let skipped = |r: &std::io::Result<_>| {
-            r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
-        };
+        let skipped = |r: &std::io::Result<_>| r.as_ref().is_err_and(is_backoff);
 
         for _ in 0..3 {
             manager.check(&dead, url, None, false).await;

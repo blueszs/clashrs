@@ -65,7 +65,7 @@ impl GeoSiteMatcher {
         country_code: String,
         target: String,
         loader: Option<&GeoDataLookup>,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::Result<Self> {
         let matcher_group = loader
             .ok_or_else(|| {
                 Error::InvalidConfig(

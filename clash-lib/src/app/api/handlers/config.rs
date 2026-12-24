@@ -18,6 +18,7 @@ use crate::{
     ConfigCommand, GlobalState, RuntimeComponents,
     app::{
         api::AppState,
+        geo_update::GeoUpdateError,
         inbound::manager::{InboundEndpoint, Ports},
         logging,
     },
@@ -82,10 +83,9 @@ async fn update_geo(
         .await
         .is_ok()
     {
-        wait.await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("GeoData update interrupted")))
+        wait.await.unwrap_or(Err(GeoUpdateError::Interrupted))
     } else {
-        Err(anyhow::anyhow!("could not signal GeoData update"))
+        Err(GeoUpdateError::NotSignalled)
     };
     match result {
         Ok(true) => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -93,7 +93,7 @@ async fn update_geo(
         Ok(false) => Ok(Json(UpdateGeoResponse { updated: false }).into_response()),
         Err(e) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{e:#}"),
+            e.to_string(),
         )),
     }
 }

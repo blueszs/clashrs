@@ -61,10 +61,15 @@ impl SafePaths {
             &std::env::var_os("SAFE_PATHS").unwrap_or_default(),
             &std::env::var("SKIP_SAFE_PATH_CHECK").unwrap_or_default(),
         )?;
-        ROOT.set(policy)
-            .map_err(|_| Error::InvalidConfig("path policy already set".into()))?;
-        ROOT.get()
-            .ok_or_else(|| Error::Operation("missing path policy".into()))
+        let mut installed = false;
+        let root = ROOT.get_or_init(|| {
+            installed = true;
+            policy
+        });
+        if !installed {
+            return Err(Error::InvalidConfig("path policy already set".into()));
+        }
+        Ok(root)
     }
 
     fn from_settings(

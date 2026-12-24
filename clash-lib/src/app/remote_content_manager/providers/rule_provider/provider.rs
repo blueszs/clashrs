@@ -16,14 +16,13 @@ use crate::{
         geodata::GeoDataLookup,
         mmdb::MmdbLookup,
         remote_content_manager::providers::{
-            Provider, ProviderInfo, ProviderType, ProviderVehicleType,
+            ParseError, Provider, ProviderInfo, ProviderType, ProviderVehicleType,
             ThreadSafeProviderVehicle, fetcher::Fetcher,
         },
         router::{RuleMatcher, map_rule_type},
     },
     common::{
         domain_name::{normalize_domain, punycode, unicode_domain},
-        errors::map_io_error,
         succinct_set, trie,
     },
     config::{
@@ -160,7 +159,23 @@ pub type ThreadSafeRuleProvider = Arc<dyn RuleProvider + Send + Sync>;
 type RuleUpdater =
     Box<dyn Fn(RuleSet) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
 type RuleParser =
-    Box<dyn Fn(&[u8]) -> anyhow::Result<RuleSet> + Send + Sync + 'static>;
+    Box<dyn Fn(&[u8]) -> Result<RuleSet, RuleParseError> + Send + Sync + 'static>;
+
+#[derive(Debug, thiserror::Error)]
+enum RuleParseError {
+    #[error(transparent)]
+    Config(#[from] Error),
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    #[error(transparent)]
+    Mrs(#[from] super::mrs::MrsError),
+    #[error("failed to initialize inline rule provider {name}: {source}")]
+    Inline {
+        name: String,
+        #[source]
+        source: Error,
+    },
+}
 
 pub struct RuleProviderImpl {
     name: String,
@@ -277,14 +292,12 @@ impl RuleProviderImpl {
         let mmdb_clone = mmdb.clone();
         let geodata_clone = geodata.clone();
         let parser: RuleParser =
-            Box::new(move |input: &[u8]| -> anyhow::Result<RuleSet> {
+            Box::new(move |input: &[u8]| -> Result<RuleSet, RuleParseError> {
                 match current_format {
                     RuleSetFormat::Yaml => {
                         let scheme: ProviderScheme = serde_yaml::from_slice(input)
                             .map_err(|x| {
-                            Error::InvalidConfig(format!(
-                                "rule provider parse error (yaml) {n_parser}: {x}"
-                            ))
+                            ParseError::new("rule", &n_parser, x)
                         })?;
 
                         // Fn: we need to clone the values anyway to avoid
@@ -302,7 +315,7 @@ impl RuleProviderImpl {
                             mmdb_clone.clone(),
                             geodata_clone.clone(),
                         )
-                        .map_err(anyhow::Error::new)
+                        .map_err(RuleParseError::from)
                     }
                     RuleSetFormat::Text => {
                         let text = std::str::from_utf8(input).map_err(|e| {
@@ -334,21 +347,20 @@ impl RuleProviderImpl {
                             mmdb_clone.clone(),
                             geodata_clone.clone(),
                         )
-                        .map_err(anyhow::Error::new)
+                        .map_err(RuleParseError::from)
                     }
                     RuleSetFormat::Mrs => {
                         if matches!(current_behavior, RuleSetBehavior::Classical) {
-                            return Err(anyhow::Error::new(Error::InvalidConfig(
-                                format!(
-                                    "MRS format is not supported for classical \
-                                     behavior in rule provider {n_parser}"
-                                ),
-                            )));
+                            return Err(Error::InvalidConfig(format!(
+                                "MRS format is not supported for classical \
+                                 behavior in rule provider {n_parser}"
+                            ))
+                            .into());
                         }
                         // Parse MRS format using the updated function
                         // signature. It directly
                         // returns the required RuleContent.
-                        super::mrs::rules_mrs_parse(input, current_behavior)
+                        Ok(super::mrs::rules_mrs_parse(input, current_behavior)?)
                     }
                 }
             });
@@ -444,7 +456,7 @@ impl Provider for RuleProviderImpl {
 
         if let Some(fetcher) = &self.fetcher {
             trace!("initializing rule provider {} with fetcher", self.name());
-            fetcher.start().await.map_err(map_io_error)?;
+            fetcher.start().await?;
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(
@@ -461,14 +473,13 @@ impl Provider for RuleProviderImpl {
                         resolver.rule_set_loaded(&self.name).await;
                     }
                 }
-                Err(e) => {
+                Err(source) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!(
-                            "failed to initialize inline rule provider {}: {}",
-                            self.name(),
-                            e
-                        ),
+                        RuleParseError::Inline {
+                            name: self.name().to_owned(),
+                            source,
+                        },
                     ));
                 }
             }
@@ -478,7 +489,7 @@ impl Provider for RuleProviderImpl {
 
     async fn update(&self) -> std::io::Result<()> {
         if let Some(fetcher) = &self.fetcher {
-            let changed = fetcher.update().await.map_err(map_io_error)?;
+            let changed = fetcher.update().await?;
             debug!(
                 "rule provider {} updated. changed? {}",
                 self.name(),

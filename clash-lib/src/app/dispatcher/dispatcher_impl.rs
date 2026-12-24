@@ -158,9 +158,7 @@ impl Dispatcher {
             None,
         )
         .await
-        .ok_or_else(|| {
-            std::io::Error::other("no outbound for internal connection")
-        })?;
+        .ok_or(crate::common::errors::ProxyError::NoOutbound)?;
         handler.connect_stream(&sess, self.resolver.clone()).await
     }
 

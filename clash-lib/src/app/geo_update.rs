@@ -1,8 +1,9 @@
 use super::{
     geodata::{
-        DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData, GeoDataLookup, GeoDataLookupTrait,
+        DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData, GeoDataError, GeoDataLookup,
+        GeoDataLookupTrait,
     },
-    http_client::{HttpClient, download_to_temp},
+    http_client::{HttpClient, HttpError, download_to_temp},
     mmdb::{
         DEFAULT_ASN_MMDB_DOWNLOAD_URL, DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL, Mmdb,
         MmdbLookup, MmdbLookupAsn, MmdbLookupCountry, MmdbLookupTrait,
@@ -12,7 +13,6 @@ use crate::{
     app::router::rules::geodata::{DomainGroupMatcher, SuccinctMatcherGroup},
     config::internal::config::General,
 };
-use anyhow::{Context, bail};
 use std::{
     collections::HashMap,
     fs, io,
@@ -24,6 +24,91 @@ use std::{
 use tempfile::NamedTempFile;
 
 const GEODATA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Why a GeoData update failed. The old databases stay in use.
+#[derive(Debug, thiserror::Error)]
+pub enum GeoUpdateError {
+    #[error("GeoData download timed out")]
+    Timeout(#[from] tokio::time::error::Elapsed),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("conflicting GeoData download URLs for {}", .0.display())]
+    ConflictingUrls(PathBuf),
+    #[error("GeoData path has no parent")]
+    NoParent,
+    #[error("downloading GeoSite: {0}")]
+    GeoSite(#[source] GeoDataError),
+    #[error("downloading {kind:?}: {source}")]
+    Download {
+        kind: Database,
+        #[source]
+        source: HttpError,
+    },
+    #[error("validating {kind:?} MMDB: {source}")]
+    InvalidMmdb {
+        kind: Database,
+        #[source]
+        source: maxminddb::MaxMindDbError,
+    },
+    #[error(transparent)]
+    Invalid(Box<crate::Error>),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+    #[error("installing {}: {source}", path.display())]
+    Install {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("install failed: {error}; rollback failed: {}", join(failures))]
+    Rollback {
+        #[source]
+        error: io::Error,
+        failures: Vec<RollbackFailure>,
+    },
+    #[error("GeoData update interrupted")]
+    Interrupted,
+    #[error("could not signal GeoData update")]
+    NotSignalled,
+}
+
+impl From<crate::Error> for GeoUpdateError {
+    fn from(err: crate::Error) -> Self {
+        Self::Invalid(Box::new(err))
+    }
+}
+
+/// A file that could not be put back after a failed install.
+#[derive(Debug)]
+pub struct RollbackFailure {
+    path: PathBuf,
+    /// Where the old file was kept, if it could not be restored.
+    backup: Option<PathBuf>,
+    error: io::Error,
+}
+
+impl std::fmt::Display for RollbackFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.backup {
+            Some(backup) => write!(
+                f,
+                "{} (backup {}): {}",
+                self.path.display(),
+                backup.display(),
+                self.error
+            ),
+            None => write!(f, "{}: {}", self.path.display(), self.error),
+        }
+    }
+}
+
+fn join(failures: &[RollbackFailure]) -> String {
+    failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Database {
@@ -63,9 +148,7 @@ impl GeoDatabases {
             Self::load_initial(cwd, config, client),
         )
         .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "initial GeoData load timed out")
-        })?
+        .map_err(|e| crate::Error::Timeout("initial GeoData load", e))?
     }
 
     async fn load_initial(
@@ -151,13 +234,12 @@ impl GeoDatabases {
         !self.sources.is_empty()
     }
 
-    pub async fn update(&self, client: &HttpClient) -> anyhow::Result<()> {
+    pub async fn update(&self, client: &HttpClient) -> Result<(), GeoUpdateError> {
         let mut files = tokio::time::timeout(
             GEODATA_DOWNLOAD_TIMEOUT,
             self.stage_downloads(client),
         )
-        .await
-        .context("GeoData download timed out")??;
+        .await??;
 
         let live = self.live.clone();
         tokio::task::spawn_blocking(move || {
@@ -173,8 +255,11 @@ impl GeoDatabases {
                             });
                         }
                         _ => {
-                            let mmdb = Mmdb::open_verified(candidate).with_context(
-                                || format!("validating {kind:?} MMDB"),
+                            let mmdb = Mmdb::open_verified(candidate).map_err(
+                                |source| GeoUpdateError::InvalidMmdb {
+                                    kind,
+                                    source,
+                                },
                             )?;
                             next.mmdb.insert(kind, mmdb);
                         }
@@ -197,7 +282,7 @@ impl GeoDatabases {
             }
             std::mem::swap(&mut *current, &mut next);
             drop(current);
-            Ok(())
+            Ok::<_, GeoUpdateError>(())
         })
         .await?
     }
@@ -205,7 +290,7 @@ impl GeoDatabases {
     async fn stage_downloads(
         &self,
         client: &HttpClient,
-    ) -> anyhow::Result<Vec<StagedFile>> {
+    ) -> Result<Vec<StagedFile>, GeoUpdateError> {
         let mut files = Vec::<StagedFile>::new();
         for source in &self.sources {
             let path = match fs::canonicalize(&source.path) {
@@ -218,24 +303,24 @@ impl GeoDatabases {
             };
             if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
                 if existing.urls != source.urls {
-                    bail!(
-                        "conflicting GeoData download URLs for {}",
-                        path.display()
-                    );
+                    return Err(GeoUpdateError::ConflictingUrls(path));
                 }
                 existing.kinds.push(source.kind);
             } else {
-                let parent = path.parent().context("GeoData path has no parent")?;
+                let parent = path.parent().ok_or(GeoUpdateError::NoParent)?;
                 let (data, sites) = if source.kind == Database::GeoSite {
                     let (data, sites) =
                         GeoData::download(&source.urls, parent, client)
                             .await
-                            .context("downloading GeoSite")?;
+                            .map_err(GeoUpdateError::GeoSite)?;
                     (data, Some(sites))
                 } else {
                     let data = download_to_temp(&source.urls[0], parent, client)
                         .await
-                        .with_context(|| format!("downloading {:?}", source.kind))?;
+                        .map_err(|source_err| GeoUpdateError::Download {
+                            kind: source.kind,
+                            source: source_err,
+                        })?;
                     (data, None)
                 };
                 files.push(StagedFile {
@@ -291,9 +376,7 @@ impl GeoDataLookupTrait for LiveSites {
             let group = snapshot
                 .sites
                 .as_ref()
-                .ok_or_else(|| {
-                    crate::Error::Operation("geosite database released".into())
-                })?
+                .ok_or(crate::Error::GeoSiteReleased)?
                 .compile(code)?;
             let key: Arc<str> = code.into();
             snapshot.groups.retain(|key, _| Arc::strong_count(key) > 1);
@@ -350,7 +433,7 @@ impl StagedFile {
 fn persist_batch(
     files: Vec<StagedFile>,
     backups: Vec<Option<NamedTempFile>>,
-) -> anyhow::Result<()> {
+) -> Result<(), GeoUpdateError> {
     let mut installed = Vec::<(PathBuf, Option<NamedTempFile>)>::new();
     for (file, backup) in files.into_iter().zip(backups) {
         if let Err(error) = file.data.persist(&file.path) {
@@ -360,30 +443,30 @@ fn persist_batch(
                     Some(old) => old.persist(&path).map(|_| ()).map_err(|e| {
                         // Preserve a recoverable copy if even rollback is
                         // denied.
-                        let location = e.file.path().to_owned();
+                        let backup = Some(e.file.path().to_owned());
                         let _ = e.file.keep();
-                        format!(
-                            "{} (backup {}): {}",
-                            path.display(),
-                            location.display(),
-                            e.error
-                        )
+                        (backup, e.error)
                     }),
-                    None => fs::remove_file(&path)
-                        .map_err(|e| format!("{}: {e}", path.display())),
+                    None => fs::remove_file(&path).map_err(|e| (None, e)),
                 };
-                if let Err(e) = result {
-                    failures.push(e);
+                if let Err((backup, error)) = result {
+                    failures.push(RollbackFailure {
+                        path,
+                        backup,
+                        error,
+                    });
                 }
             }
             if !failures.is_empty() {
-                bail!(
-                    "install failed: {error}; rollback failed: {}",
-                    failures.join(", ")
-                );
+                return Err(GeoUpdateError::Rollback {
+                    error: error.error,
+                    failures,
+                });
             }
-            return Err(error.error)
-                .with_context(|| format!("installing {}", file.path.display()));
+            return Err(GeoUpdateError::Install {
+                path: file.path,
+                source: error.error,
+            });
         }
         installed.push((file.path, backup));
     }
@@ -438,9 +521,7 @@ mod tests {
         pause();
         advance(GEODATA_DOWNLOAD_TIMEOUT).await;
         let result = timeout(Duration::from_secs(1), &mut load).await;
-        assert!(
-            matches!(result, Ok(Err(crate::Error::Io(e))) if e.kind() == io::ErrorKind::TimedOut)
-        );
+        assert!(matches!(result, Ok(Err(crate::Error::Timeout(..)))));
         assert!(cwd.path().read_dir().unwrap().next().is_none());
     }
 

@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Cursor},
+    io::Cursor,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -53,10 +53,8 @@ pub async fn download_dashboard<P: AsRef<Path>>(
         download_to_temp(download_url, base_dir, http_client),
     )
     .await
-    .map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, "dashboard download timed out")
-    })?
-    .map_err(|e| Error::InvalidConfig(format!("dashboard download failed: {e}")))?;
+    .map_err(|e| Error::Timeout("dashboard download", e))?
+    .map_err(Error::DashboardDownload)?;
     let bytes = fs::read(archive.path())?;
     drop(archive);
 
@@ -419,9 +417,7 @@ mod tests {
             let result = timeout(Duration::from_secs(1), &mut download).await;
             resume();
 
-            assert!(
-                matches!(result, Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::TimedOut)
-            );
+            assert!(matches!(result, Ok(Err(Error::Timeout(..)))));
             assert!(temp.path().read_dir().unwrap().next().is_none());
         }
     }

@@ -32,11 +32,7 @@ pub async fn serve_tcp(
              This is insecure!"
         );
         error!("Please set a secret in the configuration to secure the API server.");
-        return Err(crate::Error::Operation(
-            "API server is listening on a non-loopback address without a secret. \
-             This is insecure!"
-                .to_string(),
-        ));
+        return Err(super::ApiServerError::NoSecret.into());
     }
     if !is_loopback && cors_allow_origins.is_none() {
         error!(
@@ -46,11 +42,7 @@ pub async fn serve_tcp(
         error!(
             "Please set CORS origins in the configuration to secure the API server."
         );
-        return Err(crate::Error::Operation(
-            "API server is listening on a non-loopback address without CORS \
-             origins configured. This is insecure!"
-                .to_string(),
-        ));
+        return Err(super::ApiServerError::NoCorsOrigins.into());
     }
     let guard =
         RequestGuard::new(origin_policy, is_loopback, !auth_secret.is_empty());
@@ -64,7 +56,9 @@ pub async fn serve_tcp(
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(closing.cancelled_owned());
-    Ok(Box::pin(server.into_future().map_err(|x| {
-        crate::Error::Operation(format!("API server error: {x}"))
-    })))
+    Ok(Box::pin(
+        server
+            .into_future()
+            .map_err(|x| super::ApiServerError::Serve(x).into()),
+    ))
 }

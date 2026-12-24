@@ -10,7 +10,6 @@ use crate::{
         internal::{proxy::OutboundProxy, rule::RuleType},
     },
 };
-use anyhow::anyhow;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -406,8 +405,12 @@ impl<'de> Deserialize<'de> for BindAddress {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid BindAddress value {0}")]
+pub struct InvalidBindAddress(String);
+
 impl FromStr for BindAddress {
-    type Err = anyhow::Error;
+    type Err = InvalidBindAddress;
 
     fn from_str(str: &str) -> Result<Self, Self::Err> {
         match str {
@@ -418,7 +421,7 @@ impl FromStr for BindAddress {
                 if let Ok(ip) = str.parse::<IpAddr>() {
                     Ok(Self(ip))
                 } else {
-                    Err(anyhow!("Invalid BindAddress value {str}"))
+                    Err(InvalidBindAddress(str.to_owned()))
                 }
             }
         }

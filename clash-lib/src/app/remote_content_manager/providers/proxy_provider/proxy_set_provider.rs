@@ -4,11 +4,10 @@ use crate::{
     app::remote_content_manager::{
         healthcheck::HealthCheck,
         providers::{
-            Provider, ProviderInfo, ProviderType, ProviderVehicleType,
+            ParseError, Provider, ProviderInfo, ProviderType, ProviderVehicleType,
             ThreadSafeProviderVehicle, fetcher::Fetcher,
         },
     },
-    common::errors::map_io_error,
     config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths, yaml},
     proxy::{
         AnyOutboundHandler, Plugins, reject,
@@ -35,7 +34,7 @@ type ProxyUpdater = Box<
         + 'static,
 >;
 type ProxyParser = Box<
-    dyn Fn(&[u8]) -> anyhow::Result<Vec<AnyOutboundHandler>> + Send + Sync + 'static,
+    dyn Fn(&[u8]) -> crate::Result<Vec<AnyOutboundHandler>> + Send + Sync + 'static,
 >;
 
 pub struct ProxySetProvider {
@@ -60,7 +59,7 @@ impl ProxySetProvider {
         registry: Option<OutboundHandlerRegistry>,
         cwd: Option<std::path::PathBuf>,
         plugins: Plugins,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let hc = Arc::new(hc);
 
         if hc.auto() {
@@ -115,15 +114,11 @@ impl ProxySetProvider {
 
         let n = name.clone();
         let parser: ProxyParser = Box::new(
-            move |input: &[u8]| -> anyhow::Result<Vec<AnyOutboundHandler>> {
-                let scheme: ProviderScheme = yaml::parse(input)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|value| Ok(serde_yaml::from_value(value)?))
-                    .map_err(|x| {
-                        Error::InvalidConfig(format!(
-                            "proxy provider parse error {n}: {x}"
-                        ))
-                    })?;
+            move |input: &[u8]| -> crate::Result<Vec<AnyOutboundHandler>> {
+                let value = yaml::parse(input)
+                    .map_err(|x| ParseError::new("proxy", &n, x))?;
+                let scheme: ProviderScheme = serde_yaml::from_value(value)
+                    .map_err(|x| ParseError::new("proxy", &n, x))?;
                 let proxies = scheme.proxies.ok_or_else(|| {
                     Error::InvalidConfig(format!("{n}: proxies is empty"))
                 })?;
@@ -189,11 +184,9 @@ impl ProxySetProvider {
                     .collect();
                 // Keep the previous proxies if none of the new ones work.
                 if !usable && listed {
-                    return Err(error
-                        .unwrap_or_else(|| {
-                            Error::InvalidConfig(format!("{n}: no usable proxy"))
-                        })
-                        .into());
+                    return Err(error.unwrap_or_else(|| {
+                        Error::InvalidConfig(format!("{n}: no usable proxy"))
+                    }));
                 }
                 Ok(handlers)
             },
@@ -203,7 +196,7 @@ impl ProxySetProvider {
         // stops this configuration's ProxyHealth.
         let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
             .with_cancel_token(hc.cancel_token());
-        Ok(Self { fetcher, hc, inner })
+        Self { fetcher, hc, inner }
     }
 }
 
@@ -222,11 +215,11 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        self.fetcher.start().await.map_err(map_io_error)
+        Ok(self.fetcher.start().await?)
     }
 
     async fn update(&self) -> std::io::Result<()> {
-        let changed = self.fetcher.update().await.map_err(map_io_error)?;
+        let changed = self.fetcher.update().await?;
         debug!("{} updated, changed? {}", self.name(), changed);
         Ok(())
     }
@@ -333,8 +326,7 @@ mod tests {
             None,
             Some(dir.path().into()),
             Default::default(),
-        )
-        .unwrap();
+        );
 
         let proxies = provider.fetcher.initial().await.unwrap();
         assert_eq!(proxies.len(), 1);
@@ -395,7 +387,7 @@ mod tests {
                 None,
                 None,
                 Default::default(),
-            )?;
+            );
             let loaded = provider.fetcher.initial().await.ok().map(|proxies| {
                 proxies
                     .iter()
@@ -455,8 +447,7 @@ proxies:
             None,
             None,
             Default::default(),
-        )
-        .unwrap();
+        );
 
         assert_eq!(provider.proxies().await.len(), 0);
 

@@ -22,7 +22,7 @@ use crate::{
             AppState,
             handlers::{
                 ApiError, Message,
-                utils::{DelayRequest, group_url_test},
+                utils::{DelayRequest, GroupTestError, group_url_test},
             },
         },
         outbound::manager::ThreadSafeOutboundManager,
@@ -169,7 +169,7 @@ pub(super) async fn test_delay(
         .url_test(&vec![proxy], &q.url, timeout, true)
         .await
         .pop()
-        .unwrap_or_else(|| Err(std::io::Error::other("no result")));
+        .unwrap_or_else(|| Err(std::io::Error::other(GroupTestError::NoResult)));
     delay_response(&name, result)
 }
 

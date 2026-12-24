@@ -15,6 +15,9 @@
 ^proxy::plugin::tests::tcp_half_close_
 ^http_proxy_forwards_protocol_upgrades$
 
+# The client does not see the server close the connection.
+^app::remote_content_manager::providers::http_vehicle::tests::a_truncated_body_names_the_cause$
+
 # Hang, the second one only sometimes.
 ^proxy::anytls::inbound::handler::tests::test_anytls_fallback_to_mock_generate_204$
 ^audit_and_leaks_follow_runtime_state$

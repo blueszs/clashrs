@@ -23,6 +23,38 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// waiting.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Why a provider's content could not be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("provider stopped")]
+    Stopped,
+    #[error("download timed out")]
+    Timeout(#[from] tokio::time::error::Elapsed),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Parse(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+}
+
+impl From<FetchError> for std::io::Error {
+    fn from(err: FetchError) -> Self {
+        use std::io::ErrorKind;
+        let kind = match &err {
+            FetchError::Io(e) => e.kind(),
+            FetchError::Stopped => ErrorKind::Interrupted,
+            FetchError::Timeout(_) => ErrorKind::TimedOut,
+            FetchError::Parse(_) => ErrorKind::InvalidData,
+            FetchError::Join(_) => ErrorKind::Other,
+        };
+        match err {
+            FetchError::Io(e) => e,
+            err => std::io::Error::new(kind, err),
+        }
+    }
+}
+
 struct Inner {
     updated_at: SystemTime,
     /// Of the installed content. `None` while other content replaces it, so
@@ -66,12 +98,12 @@ impl<U, P> Drop for Fetcher<U, P> {
 async fn read_vehicle(
     vehicle: &ThreadSafeProviderVehicle,
     cancel_token: &CancellationToken,
-) -> anyhow::Result<Vec<u8>> {
+) -> Result<Vec<u8>, FetchError> {
     tokio::select! {
         biased;
-        _ = cancel_token.cancelled() => anyhow::bail!("provider stopped"),
+        _ = cancel_token.cancelled() => Err(FetchError::Stopped),
         content = tokio::time::timeout(DOWNLOAD_TIMEOUT, vehicle.read()) => {
-            Ok(content.map_err(|_| anyhow::anyhow!("download timed out"))??)
+            Ok(content??)
         }
     }
 }
@@ -122,7 +154,7 @@ async fn save_cache(
     path: String,
     content: Vec<u8>,
     cancel_token: &CancellationToken,
-) -> std::io::Result<()> {
+) -> Result<(), FetchError> {
     // One at a time, so that a write which began before the stop ends before
     // the successor's.
     static SAVING: Mutex<()> = Mutex::const_new(());
@@ -130,7 +162,7 @@ async fn save_cache(
     tokio::task::spawn_blocking(move || {
         let _saving = SAVING.blocking_lock();
         if cancel_token.is_cancelled() {
-            return Err(std::io::Error::other("provider stopped"));
+            return Err(FetchError::Stopped);
         }
         let path = Path::new(&path);
         if let Some(prefix) = path.parent()
@@ -138,16 +170,17 @@ async fn save_cache(
         {
             fs::create_dir_all(prefix)?;
         }
-        utils::write_atomic(path, &content)
+        Ok(utils::write_atomic(path, &content)?)
     })
     .await?
 }
 
-impl<T, U, P> Fetcher<U, P>
+impl<T, E, U, P> Fetcher<U, P>
 where
     T: Send + Sync + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
     U: Fn(T) -> BoxFuture<'static, ()> + Send + Sync + 'static,
-    P: Fn(&[u8]) -> anyhow::Result<T> + Send + Sync + 'static,
+    P: Fn(&[u8]) -> Result<T, E> + Send + Sync + 'static,
 {
     pub fn new(
         name: String,
@@ -205,7 +238,7 @@ where
     /// refresh it periodically and watch a local file.
     ///
     /// A failed first load is returned, and retried in the background.
-    pub async fn start(&self) -> anyhow::Result<()> {
+    pub async fn start(&self) -> Result<(), FetchError> {
         let loaded = {
             // Held until the content is installed, see `update_inner`.
             let _updating = self.state.updating.lock().await;
@@ -225,7 +258,7 @@ where
     }
 
     /// Reads the cache or local file, or downloads it.
-    pub(super) async fn initial(&self) -> anyhow::Result<T> {
+    pub(super) async fn initial(&self) -> Result<T, FetchError> {
         let mut is_local = false;
         let mut immediately_update = false;
 
@@ -264,12 +297,12 @@ where
             Ok(proxies) => proxies,
             Err(e) => {
                 if !is_local {
-                    return Err(e);
+                    return Err(FetchError::Parse(e.into()));
                 }
                 // The cache is unreadable: replace it with a fresh copy.
                 content = read_vehicle(&self.vehicle, &self.cancel_token).await?;
                 downloaded = true;
-                (parser_guard)(&content)?
+                (parser_guard)(&content).map_err(|e| FetchError::Parse(e.into()))?
             }
         };
 
@@ -329,7 +362,7 @@ where
 
     /// Fetch the content and install it with `on_update` if it changed.
     /// Returns whether it changed.
-    pub async fn update(&self) -> anyhow::Result<bool> {
+    pub async fn update(&self) -> Result<bool, FetchError> {
         Fetcher::<U, P>::update_inner(
             self.state.clone(),
             self.vehicle.clone(),
@@ -346,12 +379,12 @@ where
         parser: Arc<P>,
         on_update: Option<Arc<U>>,
         cancel_token: &CancellationToken,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, FetchError> {
         // Held until the content is installed, so that an older update can't
         // overwrite a newer one.
         let _updating = state.updating.lock().await;
         let content = read_vehicle(&vehicle, cancel_token).await?;
-        let proxies = parser(&content)?;
+        let proxies = parser(&content).map_err(|e| FetchError::Parse(e.into()))?;
 
         let now = SystemTime::now();
         let hash = utils::md5(&content)[..16]
@@ -1145,7 +1178,7 @@ mod tests {
             "p".into(),
             Duration::ZERO,
             Arc::new(SlowVehicle(path, release.clone())),
-            |_: &[u8]| Ok(()),
+            |_: &[u8]| anyhow::Ok(()),
             None::<fn(()) -> BoxFuture<'static, ()>>,
         );
 
@@ -1169,7 +1202,7 @@ mod tests {
             "late".to_owned(),
             Duration::ZERO,
             Arc::new(file_vehicle::Vehicle::new(&file.to_string_lossy())),
-            |i: &[u8]| Ok(String::from_utf8(i.to_vec())?),
+            |i: &[u8]| anyhow::Ok(String::from_utf8(i.to_vec())?),
             Some(move |content: String| -> BoxFuture<'static, ()> {
                 let _ = tx.send(content);
                 Box::pin(async {})

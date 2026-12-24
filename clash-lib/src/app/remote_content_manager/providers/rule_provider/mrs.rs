@@ -1,4 +1,3 @@
-use anyhow::{Context, Result, bail};
 use byteorder::{BigEndian, ReadBytesExt};
 use ipnet::IpNet;
 use std::{
@@ -27,13 +26,88 @@ const IP_CIDR_SET_VERSION: u8 = 0x01;
 const BEHAVIOR_DOMAIN: u8 = 0x00;
 const BEHAVIOR_IPCIDR: u8 = 0x01;
 
+/// Why an MRS rule set could not be parsed.
+#[derive(Debug, thiserror::Error)]
+pub enum MrsError {
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Invalid MRS magic bytes. Expected {MRS_MAGIC_BYTES:?} but got {0:?}")]
+    Magic([u8; 4]),
+    #[error("Invalid MRS behavior byte: {0}")]
+    Behavior(u8),
+    #[error(
+        "MRS behavior mismatch: file contains {actual:?} but expected {expected:?}"
+    )]
+    BehaviorMismatch {
+        actual: RuleSetBehavior,
+        expected: RuleSetBehavior,
+    },
+    #[error("Invalid MRS rule count: {0}")]
+    Count(i64),
+    #[error("Invalid MRS extra length for v1: expected 0, got {0}")]
+    ExtraLength(i64),
+    #[error("Classical behavior is not supported by MRS format")]
+    Classical,
+    #[error("Unsupported {set} version: expected {expected}, got {got}")]
+    Version {
+        set: &'static str,
+        expected: u8,
+        got: u8,
+    },
+    #[error("Corrupt MRS domain set")]
+    CorruptDomainSet,
+    #[error("Invalid length for {field}: {len}")]
+    Length {
+        field: String,
+        len: i64,
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+    #[error("{field} data length ({bytes}) exceeds maximum allowed size ({max})")]
+    FieldTooLarge {
+        field: String,
+        bytes: usize,
+        max: usize,
+    },
+    #[error("Start and end IP addresses must be of the same family")]
+    MixedFamilies,
+    #[error(transparent)]
+    Prefix(#[from] ipnet::PrefixLenError),
+    #[error("Error processing IP range #{index}: {source}")]
+    Range {
+        index: usize,
+        #[source]
+        source: Box<MrsError>,
+    },
+}
+
+type Result<T, E = MrsError> = std::result::Result<T, E>;
+
+/// Attaches what was being read to an I/O error.
+trait IoContext<T> {
+    fn read_context(self, context: impl FnOnce() -> String) -> Result<T>;
+}
+
+impl<T> IoContext<T> for std::io::Result<T> {
+    fn read_context(self, context: impl FnOnce() -> String) -> Result<T> {
+        self.map_err(|source| MrsError::Io {
+            context: context(),
+            source,
+        })
+    }
+}
+
 impl RuleSetBehavior {
     /// Create behavior from MRS byte representation
     pub fn from_mrs_byte(b: u8) -> Result<Self> {
         match b {
             BEHAVIOR_DOMAIN => Ok(RuleSetBehavior::Domain),
             BEHAVIOR_IPCIDR => Ok(RuleSetBehavior::Ipcidr),
-            _ => bail!("Invalid MRS behavior byte: {}", b),
+            _ => Err(MrsError::Behavior(b)),
         }
     }
 }
@@ -46,60 +120,51 @@ pub fn rules_mrs_parse(
     // 1. Decompress using Zstandard
     let cursor = Cursor::new(buf);
     let mut reader = BufReader::new(
-        zstd::Decoder::new(cursor).context("Failed to create zstd decoder")?,
+        zstd::Decoder::new(cursor)
+            .read_context(|| "Failed to create zstd decoder".into())?,
     );
 
     // --- Header Parsing ---
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
-        .context("Failed to read MRS magic bytes")?;
+        .read_context(|| "Failed to read MRS magic bytes".into())?;
     if magic != MRS_MAGIC_BYTES {
-        bail!(
-            "Invalid MRS magic bytes. Expected {:?} but got {:?}",
-            MRS_MAGIC_BYTES,
-            magic
-        );
+        return Err(MrsError::Magic(magic));
     }
 
     let behavior_byte = reader
         .read_u8()
-        .context("Failed to read MRS behavior byte")?;
+        .read_context(|| "Failed to read MRS behavior byte".into())?;
     let actual_behavior = RuleSetBehavior::from_mrs_byte(behavior_byte)?;
 
     if actual_behavior != expected_behavior {
-        bail!(
-            "MRS behavior mismatch: file contains {:?} but expected {:?}",
-            actual_behavior,
-            expected_behavior
-        );
+        return Err(MrsError::BehaviorMismatch {
+            actual: actual_behavior,
+            expected: expected_behavior,
+        });
     }
 
     let count = reader
         .read_i64::<BigEndian>()
-        .context("Failed to read MRS rule count")?;
+        .read_context(|| "Failed to read MRS rule count".into())?;
     if count < 0 {
-        bail!("Invalid MRS rule count: {}", count);
+        return Err(MrsError::Count(count));
     }
     debug!("MRS rule count: {}", count);
 
     let extra_length = reader
         .read_i64::<BigEndian>()
-        .context("Failed to read MRS extra length")?;
+        .read_context(|| "Failed to read MRS extra length".into())?;
     if extra_length != 0 {
-        bail!(
-            "Invalid MRS extra length for v1: expected 0, got {}",
-            extra_length
-        );
+        return Err(MrsError::ExtraLength(extra_length));
     }
 
     // --- Payload Parsing ---
     let content = match actual_behavior {
         RuleSetBehavior::Domain => parse_domain_payload(&mut reader),
         RuleSetBehavior::Ipcidr => parse_ipcidr_payload(&mut reader),
-        RuleSetBehavior::Classical => {
-            bail!("Classical behavior is not supported by MRS format")
-        }
+        RuleSetBehavior::Classical => return Err(MrsError::Classical),
     }?;
     Ok(RuleSet {
         content,
@@ -111,13 +176,13 @@ pub fn rules_mrs_parse(
 fn parse_domain_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let version = reader
         .read_u8()
-        .context("Failed to read DomainSet version")?;
+        .read_context(|| "Failed to read DomainSet version".into())?;
     if version != DOMAIN_SET_VERSION {
-        bail!(
-            "Unsupported DomainSet version: expected {}, got {}",
-            DOMAIN_SET_VERSION,
-            version
-        );
+        return Err(MrsError::Version {
+            set: "DomainSet",
+            expected: DOMAIN_SET_VERSION,
+            got: version,
+        });
     }
 
     let leaves_len = read_u64_length(reader, "Leaves")?;
@@ -130,7 +195,7 @@ fn parse_domain_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let labels = read_byte_vec(reader, labels_len, "Labels")?;
 
     let domain_set = DomainSet::from_mrs_parts(leaves, label_bitmap, labels)
-        .context("Corrupt MRS domain set")?;
+        .ok_or(MrsError::CorruptDomainSet)?;
     Ok(RuleContent::Domain(domain_set))
 }
 
@@ -138,13 +203,13 @@ fn parse_domain_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
 fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let version = reader
         .read_u8()
-        .context("Failed to read IpCidrSet version")?;
+        .read_context(|| "Failed to read IpCidrSet version".into())?;
     if version != IP_CIDR_SET_VERSION {
-        bail!(
-            "Unsupported IpCidrSet version: expected {}, got {}",
-            IP_CIDR_SET_VERSION,
-            version
-        );
+        return Err(MrsError::Version {
+            set: "IpCidrSet",
+            expected: IP_CIDR_SET_VERSION,
+            got: version,
+        });
     }
 
     let ranges_len = read_u64_length(reader, "Ranges")?;
@@ -156,7 +221,7 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
         let mut range_buf = [0u8; 32];
         reader
             .read_exact(&mut range_buf)
-            .with_context(|| format!("Failed to read IP range #{i}"))?;
+            .read_context(|| format!("Failed to read IP range #{i}"))?;
 
         let from_ip_bytes: [u8; 16] = range_buf[0..16].try_into().unwrap();
         let to_ip_bytes: [u8; 16] = range_buf[16..32].try_into().unwrap();
@@ -185,7 +250,10 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
                 );
                 // Decide whether to continue or bail out
                 // continue; // Skip this range
-                return Err(e).context(format!("Error processing IP range #{i}")); // Bail out
+                return Err(MrsError::Range {
+                    index: i,
+                    source: Box::new(e),
+                });
             }
         }
     }
@@ -201,18 +269,22 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
 fn read_u64_length<R: Read>(reader: &mut R, field_name: &str) -> Result<usize> {
     let len = reader
         .read_i64::<BigEndian>()
-        .with_context(|| format!("Failed to read MRS {field_name} length"))?;
-    usize::try_from(len)
-        .with_context(|| format!("Invalid length for {field_name}: {len}"))
+        .read_context(|| format!("Failed to read MRS {field_name} length"))?;
+    usize::try_from(len).map_err(|source| MrsError::Length {
+        field: field_name.to_owned(),
+        len,
+        source,
+    })
 }
 
 fn check_field_size(bytes: usize, field_name: &str) -> Result<()> {
     const MAX_FIELD_BYTES: usize = 512 * 1024 * 1024;
     if bytes > MAX_FIELD_BYTES {
-        bail!(
-            "{field_name} data length ({bytes}) exceeds maximum allowed size \
-             ({MAX_FIELD_BYTES})"
-        );
+        return Err(MrsError::FieldTooLarge {
+            field: field_name.to_owned(),
+            bytes,
+            max: MAX_FIELD_BYTES,
+        });
     }
     Ok(())
 }
@@ -225,7 +297,7 @@ fn read_u64_vec<R: Read>(
     check_field_size(count.saturating_mul(8), field_name)?;
     let mut vec = Vec::with_capacity(count);
     for i in 0..count {
-        let val = reader.read_u64::<BigEndian>().with_context(|| {
+        let val = reader.read_u64::<BigEndian>().read_context(|| {
             format!("Failed to read {field_name} data element #{i}")
         })?;
         vec.push(val);
@@ -240,7 +312,7 @@ fn read_byte_vec<R: Read>(
 ) -> Result<Vec<u8>> {
     check_field_size(len, field_name)?;
     let mut vec = vec![0u8; len];
-    reader.read_exact(&mut vec).with_context(|| {
+    reader.read_exact(&mut vec).read_context(|| {
         format!("Failed to read {field_name} data ({len} bytes)")
     })?;
     Ok(vec)
@@ -274,7 +346,7 @@ fn range_to_cidrs(start: IpAddr, end: IpAddr) -> Result<Vec<IpNet>> {
 
     // Ensure start and end are the same address family
     if start.is_ipv4() != end.is_ipv4() {
-        bail!("Start and end IP addresses must be of the same family");
+        return Err(MrsError::MixedFamilies);
     }
 
     match (start, end) {

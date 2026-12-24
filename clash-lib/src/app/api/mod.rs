@@ -19,6 +19,32 @@ mod websocket;
 
 pub use runner::ApiRunner;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ApiServerError {
+    #[error(
+        "API server is listening on a non-loopback address without a secret. This \
+         is insecure!"
+    )]
+    NoSecret,
+    #[error(
+        "API server is listening on a non-loopback address without CORS origins \
+         configured. This is insecure!"
+    )]
+    NoCorsOrigins,
+    #[error("Cannot remove existing IPC file: {0}")]
+    RemoveIpcFile(#[source] std::io::Error),
+    #[error("Cannot create IPC dir: {0}")]
+    CreateIpcDir(#[source] std::io::Error),
+    #[error("Cannot bind on IPC address: {0}")]
+    BindIpc(#[source] std::io::Error),
+    #[error("Cannot create pipe {0}")]
+    CreatePipe(#[source] std::io::Error),
+    #[error("IPC only get supported on Unix and Windows")]
+    IpcUnsupported,
+    #[error("API server error: {0}")]
+    Serve(#[source] std::io::Error),
+}
+
 pub struct AppState {
     pub log_source_tx: Sender<LogEvent>,
     pub components: Arc<RwLock<Arc<RuntimeComponents>>>,

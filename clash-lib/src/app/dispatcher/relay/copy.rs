@@ -134,7 +134,7 @@ impl CopyBuffer {
     fn reserve(size: usize) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(size)
-            .map_err(|e| io::Error::other(format!("new buffer failed: {e}")))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         Ok(buf)
     }
 

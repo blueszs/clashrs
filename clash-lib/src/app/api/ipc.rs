@@ -4,6 +4,8 @@ use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
+use super::ApiServerError;
+
 /// Pipes of this process. The listener and each connection of a pipe hold its
 /// entry alive.
 #[cfg(windows)]
@@ -27,7 +29,9 @@ fn claim_pipe(
     let first = match create_named_pipe_with_security(path, true, sddl) {
         Ok(server) => Some(server),
         // The client asking for this restart may still hold the pipe.
-        Err(crate::Error::Operation(e)) if open.is_some() => {
+        Err(crate::Error::ApiServer(e @ ApiServerError::CreatePipe(_)))
+            if open.is_some() =>
+        {
             tracing::warn!("{path} is still in use, retrying: {e}");
             None
         }
@@ -64,7 +68,9 @@ pub async fn serve_ipc(
     let (next, open) = loop {
         match claim_pipe(path, &sddl) {
             Ok(claimed) => break claimed,
-            Err(crate::Error::Operation(_)) if retries.next().is_some() => {
+            Err(crate::Error::ApiServer(ApiServerError::CreatePipe(_)))
+                if retries.next().is_some() =>
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             Err(e) => return Err(e),
@@ -81,9 +87,11 @@ pub async fn serve_ipc(
 
     let server = axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(closing.cancelled_owned());
-    Ok(Box::pin(server.into_future().map_err(|e| {
-        crate::Error::Operation(format!("NamedPipe API server error: {e}"))
-    })))
+    Ok(Box::pin(
+        server
+            .into_future()
+            .map_err(|e| ApiServerError::Serve(e).into()),
+    ))
 }
 
 /// Binds the socket. The result serves it until `closing` or an error.
@@ -106,28 +114,27 @@ pub async fn serve_ipc(
     if let Err(e) = tokio::fs::remove_file(&path).await
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        return Err(crate::Error::Operation(format!(
-            "Cannot remove existing IPC file: {e}",
-        )));
+        return Err(ApiServerError::RemoveIpcFile(e).into());
     }
 
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            crate::Error::Operation(format!("Cannot create IPC dir: {e}"))
-        })?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(ApiServerError::CreateIpcDir)?;
     }
 
-    let uds = tokio::net::UnixListener::bind(&path).map_err(|e| {
-        crate::Error::Operation(format!("Cannot bind on IPC address: {e}"))
-    })?;
+    let uds =
+        tokio::net::UnixListener::bind(&path).map_err(ApiServerError::BindIpc)?;
 
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
     let server = axum::serve(uds, app.into_make_service())
         .with_graceful_shutdown(closing.cancelled_owned());
-    Ok(Box::pin(server.into_future().map_err(|e| {
-        crate::Error::Operation(format!("IPC API Server error: {e}"))
-    })))
+    Ok(Box::pin(
+        server
+            .into_future()
+            .map_err(|e| ApiServerError::Serve(e).into()),
+    ))
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -137,9 +144,7 @@ pub async fn serve_ipc(
     _closing: CancellationToken,
 ) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     tracing::error!("IPC only get supported on Unix and Windows");
-    Err(crate::Error::Operation(
-        "IPC only get supported on Unix and Windows".to_string(),
-    ))
+    Err(ApiServerError::IpcUnsupported.into())
 }
 
 #[cfg(windows)]
@@ -225,7 +230,7 @@ fn create_named_pipe_with_security(
         #[allow(clippy::let_and_return)]
         let result = options
             .create_with_security_attributes_raw(path, guard.as_mut_ptr())
-            .map_err(|e| crate::Error::Operation(format!("Cannot create pipe {e}")));
+            .map_err(|e| crate::Error::from(ApiServerError::CreatePipe(e)));
 
         // SecurityAttributesGuard::drop will automatically free the security
         // descriptor here

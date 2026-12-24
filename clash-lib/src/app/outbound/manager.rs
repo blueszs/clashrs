@@ -29,7 +29,6 @@ use crate::{
         utils::{DialerConnector, OutboundHandlerRegistry},
     },
 };
-use anyhow::Result;
 use hyper::Uri;
 use serde::Serialize;
 use std::{
@@ -626,12 +625,8 @@ impl OutboundManager {
         // consistent with plain outbounds.
         let provider_cwd = PathBuf::from(&cwd);
         let make_proxy_set_provider =
-            move |name: &str,
-                  vehicle: ThreadSafeProviderVehicle,
-                  interval_secs: u64,
-                  hc: HealthCheck|
-                  -> Result<ArcProxyProvider, Error> {
-                ProxySetProvider::new(
+            move |name: &str, vehicle, interval_secs, hc| -> ArcProxyProvider {
+                Arc::new(ProxySetProvider::new(
                     name.to_owned(),
                     Duration::from_secs(interval_secs),
                     vehicle,
@@ -639,11 +634,7 @@ impl OutboundManager {
                     Some(registry.clone()),
                     Some(provider_cwd.clone()),
                     plugins.clone(),
-                )
-                .map(|p| Arc::new(p) as ArcProxyProvider)
-                .map_err(|x| {
-                    Error::InvalidConfig(format!("invalid provider config: {x}"))
-                })
+                ))
             };
 
         // Downloaded through a group, so loaded once the groups are.
@@ -712,7 +703,7 @@ impl OutboundManager {
             );
 
             let provider =
-                make_proxy_set_provider(&name, vehicle, interval_secs, hc)?;
+                make_proxy_set_provider(&name, vehicle, interval_secs, hc);
             provider_registry.insert(name, provider);
         }
 

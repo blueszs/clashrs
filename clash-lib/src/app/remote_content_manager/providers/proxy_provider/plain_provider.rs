@@ -28,13 +28,11 @@ impl PlainProvider {
         name: String,
         proxies: Vec<AnyOutboundHandler>,
         hc: HealthCheck,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::Result<Self> {
         let hc = Arc::new(hc);
 
         if proxies.is_empty() {
-            return Err(
-                Error::InvalidConfig(format!("{name}: proxies is empty")).into()
-            );
+            return Err(Error::InvalidConfig(format!("{name}: proxies is empty")));
         }
 
         if hc.auto() {

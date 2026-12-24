@@ -1,4 +1,4 @@
-use super::http_client::{HttpClient, download_to_temp, forces_download};
+use super::http_client::{HttpClient, HttpError, download_to_temp, forces_download};
 use crate::{Error, app::router::rules::geodata::DomainGroupMatcher};
 use geodata_proto::domain::Type;
 use prost::Message;
@@ -24,6 +24,25 @@ pub(crate) fn compile_domain_regex(pattern: &str) -> crate::Result<regex::Regex>
 
 pub struct GeoData {
     cache: geodata_proto::GeoSiteList,
+}
+
+/// Why no GeoSite database could be downloaded.
+#[derive(Debug, thiserror::Error)]
+pub enum GeoDataError {
+    #[error(transparent)]
+    Download(#[from] HttpError),
+    #[error(transparent)]
+    Invalid(Box<Error>),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+    #[error("no GeoSite download URLs configured")]
+    NoUrls,
+}
+
+impl From<Error> for GeoDataError {
+    fn from(err: Error) -> Self {
+        Self::Invalid(Box::new(err))
+    }
 }
 
 pub type GeoDataLookup = std::sync::Arc<dyn GeoDataLookupTrait + Send + Sync>;
@@ -57,10 +76,9 @@ impl GeoData {
             return Self::from_file(path).await;
         }
         let parent = path.parent().unwrap_or(Path::new("."));
-        let (file, sites) =
-            Self::download(urls, parent, client).await.map_err(|e| {
-                Error::InvalidConfig(format!("geosite download failed: {e}"))
-            })?;
+        let (file, sites) = Self::download(urls, parent, client)
+            .await
+            .map_err(Error::GeoSiteDownload)?;
         file.persist(path).map_err(|e| e.error)?;
         Ok(sites)
     }
@@ -69,14 +87,14 @@ impl GeoData {
         urls: &[impl AsRef<str>],
         parent: &Path,
         client: &HttpClient,
-    ) -> anyhow::Result<(NamedTempFile, Self)> {
+    ) -> Result<(NamedTempFile, Self), GeoDataError> {
         let mut mirrors = urls.iter().peekable();
         while let Some(url) = mirrors.next() {
             let attempt = async {
                 let file = download_to_temp(url.as_ref(), parent, client).await?;
                 tokio::task::spawn_blocking(move || {
                     let sites = Self::open_verified(file.path())?;
-                    Ok((file, sites))
+                    Ok::<_, GeoDataError>((file, sites))
                 })
                 .await?
             };
@@ -93,7 +111,7 @@ impl GeoData {
                 Err(_) => warn!("GeoSite mirror timed out, trying the next URL"),
             }
         }
-        anyhow::bail!("no GeoSite download URLs configured")
+        Err(GeoDataError::NoUrls)
     }
 
     pub(crate) fn open_verified(path: &Path) -> Result<Self, Error> {

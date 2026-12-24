@@ -60,6 +60,24 @@ pub enum Error {
     #[error(transparent)]
     Tun(oxi_tun::Error),
     #[error(transparent)]
+    ApiServer(#[from] app::api::ApiServerError),
+    #[error(transparent)]
+    Logging(#[from] app::logging::LoggingError),
+    #[error(transparent)]
+    Mmdb(#[from] app::mmdb::MmdbError),
+    #[error("geosite download failed: {0}")]
+    GeoSiteDownload(#[source] app::geodata::GeoDataError),
+    #[error("dashboard download failed: {0}")]
+    DashboardDownload(#[source] app::http_client::HttpError),
+    #[error("geosite database released")]
+    GeoSiteReleased,
+    #[error("{0} timed out")]
+    Timeout(&'static str, #[source] tokio::time::error::Elapsed),
+    #[error("shutting down")]
+    ShuttingDown,
+    #[error(transparent)]
+    ProviderParse(#[from] app::remote_content_manager::providers::ParseError),
+    #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -183,7 +201,9 @@ impl Config {
 enum ConfigCommand {
     Reload(Box<Config>, oneshot::Sender<Result<()>>),
     /// Answers whether any GeoData source is configured (and so updated).
-    UpdateGeo(oneshot::Sender<anyhow::Result<bool>>),
+    UpdateGeo(
+        oneshot::Sender<std::result::Result<bool, app::geo_update::GeoUpdateError>>,
+    ),
 }
 
 pub struct GlobalState {
@@ -507,7 +527,7 @@ pub async fn start(
             // components, whose TUN is suspended.
             if reload_token.is_cancelled() {
                 new_components.stop_listeners().await;
-                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                let _ = done.send(Err(Error::ShuttingDown));
                 break;
             }
             let activation = async {
@@ -542,7 +562,7 @@ pub async fn start(
                 #[cfg(feature = "tun")]
                 new_components.tun_runner.stop().await;
                 new_components.stop_listeners().await;
-                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                let _ = done.send(Err(Error::ShuttingDown));
                 break;
             }
             old_components.stop_listeners().await;
