@@ -28,16 +28,16 @@ impl ClashResolver for NoopResolver {
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
-        Ok(None)
+    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
+        Ok(vec![])
     }
 
     async fn resolve_v6(
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv6Addr>> {
-        Ok(None)
+    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>> {
+        Ok(vec![])
     }
 
     async fn cached_for(&self, _ip: std::net::IpAddr) -> Option<String> {

@@ -76,9 +76,9 @@ impl ClashResolver for SystemResolver {
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
+    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
         if let Some(std::net::IpAddr::V4(ip)) = parse_ip_literal(host) {
-            return Ok(Some(ip));
+            return Ok(vec![ip]);
         }
         let response = self
             .lookup_host(host)
@@ -88,20 +88,20 @@ impl ClashResolver for SystemResolver {
                 std::net::IpAddr::V4(ip) => Some(ip),
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        Ok(response.into_iter().choose(&mut rand::rng()))
+            .collect();
+        Ok(response)
     }
 
     async fn resolve_v6(
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv6Addr>> {
+    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>> {
         if !self.ipv6() {
             return Err(Error::DNSError("ipv6 disabled".into()).into());
         }
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
-            return Ok(Some(ip));
+            return Ok(vec![ip]);
         }
         let response = self
             .lookup_host(host)
@@ -111,8 +111,8 @@ impl ClashResolver for SystemResolver {
                 std::net::IpAddr::V6(ip) => Some(ip),
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        Ok(response.into_iter().choose(&mut rand::rng()))
+            .collect();
+        Ok(response)
     }
 
     async fn resolve_all(
@@ -190,7 +190,9 @@ mod tests {
             resolver.resolve_all("localhost", false),
             resolver.resolve_v4("localhost", false),
         );
-        let v4 = std::net::IpAddr::V4(v4.unwrap().unwrap());
-        assert!(all.unwrap().contains(&v4));
+        let all = all.unwrap();
+        let v4 = v4.unwrap();
+        assert!(!v4.is_empty());
+        assert!(v4.into_iter().all(|ip| all.contains(&ip.into())));
     }
 }

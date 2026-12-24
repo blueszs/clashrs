@@ -151,16 +151,18 @@ pub trait ClashResolver: Sync + Send {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<std::net::IpAddr>>;
+    /// Every IPv4 address of `host`, in the order to try them.
     async fn resolve_v4(
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv4Addr>>;
+    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>>;
+    /// Every IPv6 address of `host`, in the order to try them.
     async fn resolve_v6(
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv6Addr>>;
+    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>>;
 
     /// Resolve all IPv4 and IPv6 addresses for Happy Eyeballs dual-stack racing
     /// (RFC 8305).
@@ -183,19 +185,12 @@ pub trait ClashResolver: Sync + Send {
                 (Err(_), Err(err)) => return Err(err),
                 results => results,
             };
-            let mut addrs = Vec::new();
-            if let Ok(Some(v6)) = v6 {
-                addrs.push(std::net::IpAddr::V6(v6));
-            }
-            if let Ok(Some(v4)) = v4 {
-                addrs.push(std::net::IpAddr::V4(v4));
-            }
-            Ok(addrs)
+            let v6 = v6.unwrap_or_default().into_iter().map(Into::into);
+            let v4 = v4.unwrap_or_default().into_iter().map(Into::into);
+            Ok(v6.chain(v4).collect())
         } else {
-            match self.resolve_v4(host, enhanced).await? {
-                Some(v4) => Ok(vec![std::net::IpAddr::V4(v4)]),
-                None => Ok(Vec::new()),
-            }
+            let v4 = self.resolve_v4(host, enhanced).await?;
+            Ok(v4.into_iter().map(Into::into).collect())
         }
     }
 

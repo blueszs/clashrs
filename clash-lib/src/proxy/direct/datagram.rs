@@ -108,6 +108,8 @@ impl DirectUdpIo {
                         .resolve_v4(&domain, false)
                         .await
                         .map_err(map_io_error)?
+                        .first()
+                        .copied()
                         .map(IpAddr::V4)
                 };
                 match ip {
@@ -241,7 +243,7 @@ mod tests {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve_v4()
-            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+            .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)))
     }
@@ -322,7 +324,7 @@ mod tests {
         resolver
             .expect_resolve_v4()
             .times(1)
-            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+            .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
@@ -403,7 +405,7 @@ mod tests {
             if call_count == 1 {
                 Err(anyhow::anyhow!("simulated DNS failure"))
             } else {
-                Ok(Some(Ipv4Addr::LOCALHOST))
+                Ok(vec![Ipv4Addr::LOCALHOST])
             }
         });
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();

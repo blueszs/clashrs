@@ -677,12 +677,12 @@ impl ClashMcp {
             resolver
                 .resolve_v6(&args.name, false)
                 .await
-                .map(|ip| ip.map(|ip| ip.to_string()))
+                .map(|ips| ips.first().map(ToString::to_string))
         } else {
             resolver
                 .resolve_v4(&args.name, false)
                 .await
-                .map(|ip| ip.map(|ip| ip.to_string()))
+                .map(|ips| ips.first().map(ToString::to_string))
         };
         match res {
             Ok(ip) => ok(json!({
@@ -1516,6 +1516,8 @@ async fn resolver_echo(
             .resolve_v4(RESOLVER_ECHO, false)
             .await
             .map_err(|e| e.to_string())?
+            .first()
+            .copied()
             .map(IpAddr::V4)
             .ok_or_else(|| "no answer".to_owned());
     }

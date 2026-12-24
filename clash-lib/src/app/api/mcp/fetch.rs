@@ -80,14 +80,16 @@ pub async fn get_public_https(
         Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
         Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
         _ => {
-            let v4 = resolver.resolve_v4(&host, false).await.ok().flatten();
-            let v6 = if v4.is_none() {
-                resolver.resolve_v6(&host, false).await.ok().flatten()
+            let v4 = resolver.resolve_v4(&host, false).await.unwrap_or_default();
+            let v6 = if v4.is_empty() {
+                resolver.resolve_v6(&host, false).await.unwrap_or_default()
             } else {
-                None
+                vec![]
             };
-            v4.map(IpAddr::V4)
-                .or(v6.map(IpAddr::V6))
+            v4.first()
+                .copied()
+                .map(IpAddr::V4)
+                .or(v6.first().copied().map(IpAddr::V6))
                 .ok_or_else(|| format!("cannot resolve {host}"))?
         }
     };

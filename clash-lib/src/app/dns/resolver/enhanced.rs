@@ -17,7 +17,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use hickory_proto::{op, rr};
-use rand::seq::IteratorRandom;
+use rand::seq::SliceRandom;
 use std::{
     net,
     sync::{
@@ -66,22 +66,27 @@ enum Policy {
     RuleSets(Vec<String>, Vec<ThreadSafeDNSClient>),
 }
 
-fn pick_v4(ips: &[net::IpAddr]) -> Option<net::Ipv4Addr> {
-    ips.iter()
-        .filter_map(|ip| match ip {
-            net::IpAddr::V4(ip) => Some(*ip),
-            net::IpAddr::V6(_) => None,
-        })
-        .choose(&mut rand::rng())
+/// The distinct addresses, in random order to spread the load.
+fn shuffled<T: Ord>(ips: impl Iterator<Item = T>) -> Vec<T> {
+    let mut ips: Vec<T> = ips.collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips.shuffle(&mut rand::rng());
+    ips
 }
 
-fn pick_v6(ips: &[net::IpAddr]) -> Option<net::Ipv6Addr> {
-    ips.iter()
-        .filter_map(|ip| match ip {
-            net::IpAddr::V6(ip) => Some(*ip),
-            net::IpAddr::V4(_) => None,
-        })
-        .choose(&mut rand::rng())
+fn pick_v4(ips: &[net::IpAddr]) -> Vec<net::Ipv4Addr> {
+    shuffled(ips.iter().filter_map(|ip| match ip {
+        net::IpAddr::V4(ip) => Some(*ip),
+        net::IpAddr::V6(_) => None,
+    }))
+}
+
+fn pick_v6(ips: &[net::IpAddr]) -> Vec<net::Ipv6Addr> {
+    shuffled(ips.iter().filter_map(|ip| match ip {
+        net::IpAddr::V6(ip) => Some(*ip),
+        net::IpAddr::V4(_) => None,
+    }))
 }
 
 const MAX_HOSTS_CNAME_DEPTH: usize = 8;
@@ -706,10 +711,10 @@ impl ClashResolver for EnhancedResolver {
             true => {
                 let fut1 = self
                     .resolve_v6(host, enhanced)
-                    .map(|x| x.map(|v6| v6.map(net::IpAddr::from)));
+                    .map(|x| x.map(|v6| v6.first().copied().map(net::IpAddr::from)));
                 let fut2 = self
                     .resolve_v4(host, enhanced)
-                    .map(|x| x.map(|v4| v4.map(net::IpAddr::from)));
+                    .map(|x| x.map(|v4| v4.first().copied().map(net::IpAddr::from)));
 
                 let futs = vec![fut1.boxed(), fut2.boxed()];
                 let r = futures::future::select_ok(futs).await?;
@@ -722,7 +727,7 @@ impl ClashResolver for EnhancedResolver {
             false => self
                 .resolve_v4(host, enhanced)
                 .await
-                .map(|ip| ip.map(net::IpAddr::from)),
+                .map(|v4| v4.first().copied().map(net::IpAddr::from)),
         }
     }
 
@@ -731,9 +736,9 @@ impl ClashResolver for EnhancedResolver {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<net::Ipv4Addr>> {
+    ) -> anyhow::Result<Vec<net::Ipv4Addr>> {
         if let Ok(ip) = host.parse::<net::Ipv4Addr>() {
-            return Ok(Some(ip));
+            return Ok(vec![ip]);
         }
 
         let lookup_host = match self.resolve_hosts_target(host) {
@@ -741,22 +746,14 @@ impl ClashResolver for EnhancedResolver {
             Some(ResolvedHost::Domain(target)) => target,
             None => {
                 if enhanced && let Some(fake) = self.fake_dns_for(host) {
-                    return Ok(fake.lookup_v4(host).await);
+                    return Ok(fake.lookup_v4(host).await.into_iter().collect());
                 }
                 host.to_owned()
             }
         };
 
-        match self.lookup_ip(&lookup_host, rr::RecordType::A).await {
-            Ok(result) => Ok(result
-                .iter()
-                .filter_map(|ip| match ip {
-                    net::IpAddr::V4(v4) => Some(*v4),
-                    _ => None,
-                })
-                .choose(&mut rand::rng())),
-            Err(e) => Err(e),
-        }
+        let ips = self.lookup_ip(&lookup_host, rr::RecordType::A).await?;
+        Ok(pick_v4(&ips))
     }
 
     #[instrument(skip(self), level = "trace")]
@@ -764,9 +761,9 @@ impl ClashResolver for EnhancedResolver {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<net::Ipv6Addr>> {
+    ) -> anyhow::Result<Vec<net::Ipv6Addr>> {
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
-            return Ok(Some(ip));
+            return Ok(vec![ip]);
         }
 
         if !self.ipv6.load(Relaxed) {
@@ -778,23 +775,14 @@ impl ClashResolver for EnhancedResolver {
             Some(ResolvedHost::Domain(target)) => target,
             None => {
                 if enhanced && let Some(fake) = self.fake_dns_for(host) {
-                    return Ok(fake.lookup_v6(host).await);
+                    return Ok(fake.lookup_v6(host).await.into_iter().collect());
                 }
                 host.to_owned()
             }
         };
 
-        match self.lookup_ip(&lookup_host, rr::RecordType::AAAA).await {
-            Ok(result) => Ok(result
-                .iter()
-                .filter_map(|ip| match ip {
-                    net::IpAddr::V6(v6) => Some(*v6),
-                    _ => None,
-                })
-                .choose(&mut rand::rng())),
-
-            Err(e) => Err(e),
-        }
+        let ips = self.lookup_ip(&lookup_host, rr::RecordType::AAAA).await?;
+        Ok(pick_v6(&ips))
     }
 
     #[instrument(skip(self))]
@@ -930,14 +918,14 @@ impl ClashResolver for EnhancedResolver {
             // Not saved for the reverse lookup: the dispatcher would dial the
             // name, which a remote proxy resolves without `hosts`.
             Some(ResolvedHost::Ips(ips)) if wants_v4 => {
-                let picked = pick_v4(ips);
+                let picked = pick_v4(ips).first().copied();
                 if let Some(ip) = picked {
                     self.evict_reverse_lookup(&[net::IpAddr::V4(ip)]).await;
                 }
                 picked.map(rr::RData::from)
             }
             Some(ResolvedHost::Ips(ips)) if self.ipv6() => {
-                let picked = pick_v6(ips);
+                let picked = pick_v6(ips).first().copied();
                 if let Some(ip) = picked {
                     self.evict_reverse_lookup(&[net::IpAddr::V6(ip)]).await;
                 }

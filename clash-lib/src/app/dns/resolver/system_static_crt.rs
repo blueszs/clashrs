@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use hickory_resolver::TokioResolver;
 use rand::seq::IteratorRandom;
 
-use crate::app::dns::{ClashResolver, ResolverKind, parse_ip_literal};
+use crate::{
+    Error,
+    app::dns::{ClashResolver, ResolverKind, parse_ip_literal},
+};
 
 pub struct SystemResolver {
     inner: TokioResolver,
@@ -43,9 +46,9 @@ impl ClashResolver for SystemResolver {
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
+    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
         if let Some(std::net::IpAddr::V4(ip)) = parse_ip_literal(host) {
-            return Ok(Some(ip));
+            return Ok(vec![ip]);
         }
         let response = self.inner.ipv4_lookup(host).await?;
         Ok(response
@@ -55,16 +58,19 @@ impl ClashResolver for SystemResolver {
                 hickory_proto::rr::RData::A(a) => Some(a.0),
                 _ => None,
             })
-            .choose(&mut rand::rng()))
+            .collect())
     }
 
     async fn resolve_v6(
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv6Addr>> {
+    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>> {
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
-            return Ok(Some(ip));
+            return Ok(vec![ip]);
+        }
+        if !self.ipv6() {
+            return Err(Error::DNSError("ipv6 disabled".into()).into());
         }
         let response = self.inner.ipv6_lookup(host).await?;
         Ok(response
@@ -74,7 +80,7 @@ impl ClashResolver for SystemResolver {
                 hickory_proto::rr::RData::AAAA(aaaa) => Some(aaaa.0),
                 _ => None,
             })
-            .choose(&mut rand::rng()))
+            .collect())
     }
 
     async fn cached_for(&self, _: std::net::IpAddr) -> Option<String> {

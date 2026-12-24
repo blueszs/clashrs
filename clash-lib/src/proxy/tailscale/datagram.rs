@@ -43,11 +43,16 @@ pub fn new_datagram(
                         let ip = match peer_ip {
                             Some(ip) => ip,
                             None => {
-                                match resolver.resolve_v4(&domain, false).await {
+                                match resolver
+                                    .resolve_v4(&domain, false)
+                                    .await
+                                    .map(|ips| ips.first().copied())
+                                {
                                     Ok(Some(ip)) => IpAddr::V4(ip),
                                     _ => match resolver
                                         .resolve_v6(&domain, false)
                                         .await
+                                        .map(|ips| ips.first().copied())
                                     {
                                         Ok(Some(ip)) => IpAddr::V6(ip),
                                         Ok(None) => {
