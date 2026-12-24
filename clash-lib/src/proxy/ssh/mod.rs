@@ -33,13 +33,11 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, ProxyInfo,
-    utils::{DirectConnector, RemoteConnector},
+    OutboundType, PlainProxyAPIResponse, ProxyInfo, utils::RemoteConnector,
 };
 
 impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
 
-#[derive(Debug)]
 pub struct HandlerOptions {
     pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
@@ -69,7 +67,6 @@ pub struct HandlerOptions {
     pub host_key_algorithms: Option<Vec<Algorithm>>,
 }
 
-#[derive(Debug)]
 pub struct Handler {
     opts: HandlerOptions,
 
@@ -77,6 +74,14 @@ pub struct Handler {
 }
 
 impl_default_connector!(Handler);
+
+impl std::fmt::Debug for Handler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ssh")
+            .field("name", &self.opts.name)
+            .finish()
+    }
+}
 
 impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
@@ -180,21 +185,6 @@ impl OutboundHandler for Handler {
 
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::Tcp
-    }
-
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let dialer = self.connector.get().cloned();
-
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
     }
 
     async fn connect_stream_with_connector(

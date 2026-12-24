@@ -112,14 +112,12 @@ impl OutboundHandler for Handler {
                     .map_ok(|ips| ips.into_iter().map(IpAddr::from).collect())
                     .boxed(),
             );
-            let dns_started = std::time::Instant::now();
-            let first = first_addresses(&mut lookups).await;
-            sess.connect_diagnostics.record(
-                ConnectStageName::DestinationDns,
-                dns_started,
-                &first,
-            );
-            first?
+            sess.connect_diagnostics
+                .timed(
+                    ConnectStageName::DestinationDns,
+                    first_addresses(&mut lookups),
+                )
+                .await?
         };
         // A lookup that is still running joins the race when it answers, and is
         // dropped with it.
@@ -128,16 +126,17 @@ impl OutboundHandler for Handler {
             .chain(lookups.flat_map(|ips| stream::iter(ips.unwrap_or_default())))
             .map(|ip| SocketAddr::new(ip, port));
 
-        let tcp_started = std::time::Instant::now();
-        let tcp_result =
-            new_tcp_stream_happy_eyeballs(addrs, sess.iface.as_ref(), sess.so_mark)
-                .await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::TcpConnect,
-            tcp_started,
-            &tcp_result,
-        );
-        let s = tcp_result?;
+        let s = sess
+            .connect_diagnostics
+            .timed(
+                ConnectStageName::TcpConnect,
+                new_tcp_stream_happy_eyeballs(
+                    addrs,
+                    sess.iface.as_ref(),
+                    sess.so_mark,
+                ),
+            )
+            .await?;
 
         Ok(Connected::new(Box::new(s), self))
     }

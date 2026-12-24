@@ -214,13 +214,6 @@ impl Handler {
             .await
     }
 
-    /// The dialer of this proxy, if it has a `dialer-proxy`.
-    fn dialer(&self) -> Option<&dyn RemoteConnector> {
-        let dialer = self.connector.get()?;
-        debug!("{:?} is connecting via {:?}", self, dialer);
-        Some(dialer.as_ref())
-    }
-
     /// AnyTLS UDP follows udp-over-tcp v2:
     /// 1) open stream to sp.v2.udp-over-tcp.arpa
     /// 2) send connect request (isConnect + real udp destination)
@@ -289,15 +282,12 @@ impl OutboundHandler for Handler {
                     .await
             }
             None => {
-                let handshake_started = std::time::Instant::now();
-                let result =
-                    self.open_pooled(sess, &sess.destination, resolver).await;
-                sess.connect_diagnostics.record(
-                    ConnectStageName::ProxyHandshake,
-                    handshake_started,
-                    &result,
-                );
-                result
+                sess.connect_diagnostics
+                    .timed(
+                        ConnectStageName::ProxyHandshake,
+                        self.open_pooled(sess, &sess.destination, resolver),
+                    )
+                    .await
             }
         }
     }
@@ -328,16 +318,17 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        let handshake_started = std::time::Instant::now();
-        let handshake_result = self
-            .open_with_connector(sess, &sess.destination, resolver, connector)
-            .await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyHandshake,
-            handshake_started,
-            &handshake_result,
-        );
-        handshake_result
+        sess.connect_diagnostics
+            .timed(
+                ConnectStageName::ProxyHandshake,
+                self.open_with_connector(
+                    sess,
+                    &sess.destination,
+                    resolver,
+                    connector,
+                ),
+            )
+            .await
     }
 
     async fn connect_datagram_with_connector(

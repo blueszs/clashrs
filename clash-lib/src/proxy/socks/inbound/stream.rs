@@ -162,20 +162,18 @@ async fn serve(
     let accepted = std::time::Instant::now();
     sess.connect_diagnostics
         .record_success(ConnectStageName::InboundAccepted, accepted);
-    let handshake_started = std::time::Instant::now();
-    let handshake_result = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        handshake(&mut s, &mut buf, &authenticator),
-    )
-    .await
-    .map_err(|_| ProxyError::Timeout("SOCKS5 handshake").into())
-    .and_then(|result| result);
-    sess.connect_diagnostics.record(
-        ConnectStageName::InboundHandshake,
-        handshake_started,
-        &handshake_result,
-    );
-    let (cmd, dst) = handshake_result?;
+    let handshake = async {
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            handshake(&mut s, &mut buf, &authenticator),
+        )
+        .await
+        .map_err(|_| io::Error::from(ProxyError::Timeout("SOCKS5 handshake")))?
+    };
+    let (cmd, dst) = sess
+        .connect_diagnostics
+        .timed(ConnectStageName::InboundHandshake, handshake)
+        .await?;
 
     match cmd {
         socks_command::CONNECT => {

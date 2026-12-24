@@ -731,6 +731,18 @@ impl ConnectDiagnostics {
             .attempt += 1;
     }
 
+    /// Runs `stage` and records how long it took and whether it failed.
+    pub async fn timed<T, E: std::error::Error + 'static>(
+        &self,
+        name: ConnectStageName,
+        stage: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let started = Instant::now();
+        let result = stage.await;
+        self.record(name, started, &result);
+        result
+    }
+
     pub fn record<T, E: std::error::Error + 'static>(
         &self,
         name: ConnectStageName,

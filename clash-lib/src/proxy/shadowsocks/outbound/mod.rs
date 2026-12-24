@@ -13,11 +13,8 @@ use crate::{
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse, ProxyInfo,
-        datagram::PacketDatagram,
-        shadowsocks::map_cipher,
-        transport::TransportLayer,
-        utils::{DirectConnector, RemoteConnector},
+        PlainProxyAPIResponse, ProxyInfo, datagram::PacketDatagram,
+        shadowsocks::map_cipher, transport::TransportLayer, utils::RemoteConnector,
     },
     session::{ConnectStageName, ProxyName, Session},
 };
@@ -27,7 +24,6 @@ use shadowsocks::{
     context::Context, relay::udprelay::proxy_socket::UdpSocketType,
 };
 use std::{fmt::Debug, io, net::SocketAddr, sync::Arc};
-use tracing::debug;
 
 pub struct HandlerOptions {
     pub name: ProxyName,
@@ -69,7 +65,6 @@ impl Handler {
         &self,
         s: AnyStream,
         sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<AnyStream> {
         let stream: AnyStream = match &self.opts.plugin {
             Some(plugin) => plugin.wrap(s).await?,
@@ -119,44 +114,6 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_datagram_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::All
     }
@@ -171,7 +128,7 @@ impl OutboundHandler for Handler {
             io: stream, chain, ..
         } = connector
             .connect_stream(
-                resolver.clone(),
+                resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
@@ -182,16 +139,13 @@ impl OutboundHandler for Handler {
         // On success the stream records the handshake once the address is
         // sent with the first write.
         let handshake_started = std::time::Instant::now();
-        let s = self
-            .proxy_stream(stream, sess, resolver)
-            .await
-            .inspect_err(|err| {
-                sess.connect_diagnostics.record_failure(
-                    ConnectStageName::ProxyHandshake,
-                    handshake_started,
-                    err,
-                );
-            })?;
+        let s = self.proxy_stream(stream, sess).await.inspect_err(|err| {
+            sess.connect_diagnostics.record_failure(
+                ConnectStageName::ProxyHandshake,
+                handshake_started,
+                err,
+            );
+        })?;
         Ok(Connected::via(s, self, chain))
     }
 
@@ -267,6 +221,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::proxy::utils::DirectConnector;
 
     const PASSWORD: &str = "FzcLbKs2dY9mhL";
     const CIPHER: &str = "aes-256-gcm";

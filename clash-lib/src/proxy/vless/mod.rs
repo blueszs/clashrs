@@ -2,8 +2,7 @@ use self::{stream::VlessStream, vision::new_vision_stream};
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
-    transport::TransportLayer,
-    utils::{DirectConnector, RemoteConnector},
+    transport::TransportLayer, utils::RemoteConnector,
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -17,7 +16,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::{io, sync::Arc};
-use tracing::debug;
 
 mod stream;
 mod vision;
@@ -71,8 +69,7 @@ impl Handler {
 
         // Only Vision can trigger a splice; everything else takes the plain
         // TLS path so it doesn't pay for per-record reads in `RecordReads`.
-        let transport_started = std::time::Instant::now();
-        let wrapped = async {
+        let wrap = async {
             let (s, vision_opts) = match self.opts.tls.as_ref() {
                 Some(tls) if use_vision => tls.wrap_spliced(s).await?,
                 Some(tls) => (tls.wrap(s).await?, None),
@@ -83,14 +80,11 @@ impl Handler {
                 None => s,
             };
             io::Result::Ok((s, vision_opts))
-        }
-        .await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyTransport,
-            transport_started,
-            &wrapped,
-        );
-        let (s, vision_opts) = wrapped?;
+        };
+        let (s, vision_opts) = sess
+            .connect_diagnostics
+            .timed(ConnectStageName::ProxyTransport, wrap)
+            .await?;
 
         let vless_stream = SendHeader::new(VlessStream::new_with_diagnostics(
             s,
@@ -139,44 +133,6 @@ impl OutboundHandler for Handler {
         true
     }
 
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_datagram_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::All
     }
@@ -199,8 +155,7 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
-        let s = handshake_result?;
+        let s = self.inner_proxy_stream(stream, sess, false).await?;
         Ok(Connected::via(s, self, chain))
     }
 

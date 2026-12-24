@@ -10,14 +10,14 @@ use crate::{
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, ProxyInfo,
         transport::{TransportLayer, handshake_deadline},
-        utils::{DirectConnector, RemoteConnector},
+        utils::RemoteConnector,
     },
     session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
 use std::{fmt::Debug, sync::Arc};
-use tracing::{debug, trace};
+use tracing::trace;
 
 #[derive(Default)]
 pub struct HandlerOptions {
@@ -156,46 +156,6 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<ConnectedStream> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
-    // it;s up to the server to allow full cone UDP
-    // https://github.com/wzshiming/socks5/blob/0e66f80351778057703bd652e8b177fabe443f34/server.go#L368
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<ConnectedDatagram> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_datagram_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::All
     }
@@ -216,14 +176,13 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let handshake_started = std::time::Instant::now();
-        let handshake_result = self.inner_connect_stream(s, sess).await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyHandshake,
-            handshake_started,
-            &handshake_result,
-        );
-        let s = handshake_result?;
+        let s = sess
+            .connect_diagnostics
+            .timed(
+                ConnectStageName::ProxyHandshake,
+                self.inner_connect_stream(s, sess),
+            )
+            .await?;
 
         Ok(Connected::via(s, self, chain))
     }

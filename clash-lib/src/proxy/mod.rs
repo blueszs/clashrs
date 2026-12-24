@@ -16,7 +16,7 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use self::utils::RemoteConnector;
+use self::utils::{DirectConnector, RemoteConnector};
 
 pub mod direct;
 pub mod reject;
@@ -339,18 +339,29 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     }
 
     /// connect to remote target via TCP
+    ///
+    /// By default through its dialer, or directly. A handler without
+    /// `connect_stream_with_connector` must implement this.
     async fn connect_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream>;
+    ) -> io::Result<ConnectedStream> {
+        let connector = self.dialer().unwrap_or(&DirectConnector);
+        self.connect_stream_with_connector(sess, resolver, connector)
+            .await
+    }
 
-    /// connect to remote target via UDP
+    /// connect to remote target via UDP, like `connect_stream`
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram>;
+    ) -> io::Result<ConnectedDatagram> {
+        let connector = self.dialer().unwrap_or(&DirectConnector);
+        self.connect_datagram_with_connector(sess, resolver, connector)
+            .await
+    }
 
     /// relay related
     async fn support_connector(&self) -> ConnectorType;
@@ -393,6 +404,11 @@ pub type AnyOutboundHandler = Arc<dyn OutboundHandler>;
 #[async_trait]
 pub trait DialWithConnector {
     fn support_dialer(&self) -> Option<&str> {
+        None
+    }
+
+    /// The connector of its `dialer-proxy`, once registered.
+    fn dialer(&self) -> Option<&dyn RemoteConnector> {
         None
     }
 

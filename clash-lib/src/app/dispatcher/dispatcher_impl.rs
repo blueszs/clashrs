@@ -225,16 +225,15 @@ impl Dispatcher {
 
         sess.quality_run = self.manager.proxy_quality().run();
         sess.record_proxy_attempt(handler.as_ref());
-        let outbound_started = std::time::Instant::now();
-        let connect_result = handler
+        let connect = handler
             .connect_stream(&sess, self.resolver.clone())
-            .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
+            .instrument(
+                info_span!("connect_stream", outbound_name = outbound_name,),
+            );
+        let connect_result = sess
+            .connect_diagnostics
+            .timed(ConnectStageName::OutboundConnect, connect)
             .await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::OutboundConnect,
-            outbound_started,
-            &connect_result,
-        );
         match connect_result {
             Ok(rhs) => {
                 debug!("remote connection established {}", sess);
@@ -806,13 +805,13 @@ async fn connect_udp_association(
     debug!("building {} outbound datagram connecting", sess);
     sess.quality_run = manager.proxy_quality().run();
     sess.record_proxy_attempt(handler.as_ref());
-    let association_started = std::time::Instant::now();
-    let association_result = handler.connect_datagram(&sess, resolver).await;
-    sess.connect_diagnostics.record(
-        ConnectStageName::UdpAssociation,
-        association_started,
-        &association_result,
-    );
+    let association_result = sess
+        .connect_diagnostics
+        .timed(
+            ConnectStageName::UdpAssociation,
+            handler.connect_datagram(&sess, resolver),
+        )
+        .await;
     let outbound = match association_result {
         Ok(v) => v,
         Err(err) => {
