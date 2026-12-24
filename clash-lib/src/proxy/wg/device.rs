@@ -446,10 +446,6 @@ impl DeviceManager {
                                                 // the association must stay alive for later IPv4 packets.
                                                 let unroutable_v6 = ip.is_ipv6() && self.addr_v6.is_none();
                                                 if !socket.is_open() {
-                                                    let local_addr: IpAddr = match (ip, self.addr_v6) {
-                                                        (IpAddr::V6(_), Some(v6)) => v6.into(),
-                                                        _ => self.addr.into(),
-                                                    };
                                                     let local_port = match udp_port_pool.next() {
                                                         Ok(port) => port,
                                                         Err(e) => {
@@ -457,7 +453,9 @@ impl DeviceManager {
                                                             continue;
                                                         }
                                                     };
-                                                    if let Err(e) = socket.bind((local_addr, local_port)) {
+                                                    // No address: the socket serves both families, and
+                                                    // smoltcp panics if source and destination differ.
+                                                    if let Err(e) = socket.bind(local_port) {
                                                         // The next packet retries the bind.
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
                                                         udp_port_pool.release(local_port);

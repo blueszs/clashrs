@@ -91,6 +91,8 @@ impl Handler {
         sess.destination.write_buf(&mut buf);
         buf.put_slice(b"\r\n");
         s.write_all(&buf).await?;
+        // The server may speak first, and WebSocket holds unflushed frames.
+        s.flush().await?;
 
         Ok(s)
     }
@@ -229,6 +231,46 @@ impl PlainProxyAPIResponse for Handler {
             tls: self.opts.tls.is_some().then_some(true),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use tokio::io::{AsyncReadExt, BufWriter};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_header_goes_out_before_any_payload() -> anyhow::Result<()> {
+        let handler = Handler::new(HandlerOptions {
+            name: "trojan".into(),
+            common_opts: Default::default(),
+            server: "server.test".to_owned(),
+            port: 443,
+            password: "p".to_owned(),
+            udp: false,
+            tls: None,
+            transport: None,
+        });
+        let (client, mut server) = tokio::io::duplex(1024);
+        let _client = handler
+            .inner_proxy_stream(
+                Box::new(BufWriter::new(client)),
+                &Session::default(),
+                false,
+            )
+            .await?;
+        let mut hash = [0; 56];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.read_exact(&mut hash),
+        )
+        .await??;
+        assert_eq!(
+            utils::encode_hex(&Sha224::digest(b"p")[..]).as_bytes(),
+            hash
+        );
+        Ok(())
     }
 }
 

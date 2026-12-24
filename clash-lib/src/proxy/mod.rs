@@ -145,6 +145,10 @@ where
 #[cfg(test)]
 impl ProxyStream for tokio_test::io::Mock {}
 
+/// Test helper: holds what is written until it is flushed, like WebSocket.
+#[cfg(test)]
+impl ProxyStream for tokio::io::BufWriter<tokio::io::DuplexStream> {}
+
 /// Sends and receives UDP packets.
 pub trait ProxyDatagram:
     Stream<Item = UdpPacket> + Sink<UdpPacket, Error = io::Error> + Send + Sync + Unpin

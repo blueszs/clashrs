@@ -416,8 +416,10 @@ fn dns_reply(data: &[u8]) -> DnsReply {
     DnsReply::Spoofed(msg.to_vec().unwrap(), answer)
 }
 
-/// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1, and answers DNS
-/// queries on port 53 as [`dns_reply`] says.
+const PEER_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
+/// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1 and [`PEER_V6`], and
+/// answers DNS queries on port 53 as [`dns_reply`] says.
 async fn echo_peer(
     mut from_device: Receiver<Bytes>,
     to_device: Sender<(PortProtocol, Bytes)>,
@@ -435,6 +437,7 @@ async fn echo_peer(
         addrs
             .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
             .unwrap();
+        let _ = addrs.push(IpCidr::new(PEER_V6.into(), 64));
     });
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp = DeviceManager::new_client_socket();
@@ -610,10 +613,11 @@ async fn tunnel_with_dns() -> (
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    tunnel(vec!["10.0.0.1:53".parse().unwrap()]).await
+    tunnel(None, vec!["10.0.0.1:53".parse().unwrap()]).await
 }
 
 async fn tunnel(
+    addr_v6: Option<Ipv6Addr>,
     dns_servers: Vec<SocketAddr>,
 ) -> (
     Arc<DeviceManager>,
@@ -626,7 +630,7 @@ async fn tunnel(
     let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
     let manager = Arc::new(DeviceManager::new(
         Ipv4Addr::new(10, 0, 0, 2),
-        None,
+        addr_v6,
         dns_servers,
     ));
     let poller = tokio::spawn({
@@ -733,7 +737,7 @@ async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
         .expect_resolve()
         .withf(|host, _| host == "echo.test")
         .returning(|_, _| Ok(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))));
-    let (manager, poller, peer) = tunnel(vec![]).await;
+    let (manager, poller, peer) = tunnel(None, vec![]).await;
     let mut udp = manager.new_udp_socket(Arc::new(resolver)).await;
     let packet = UdpPacket::new(
         b"local".to_vec(),
@@ -748,4 +752,29 @@ async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
     assert_eq!(reply.data, b"local");
     poller.abort();
     peer.abort();
+}
+
+#[tokio::test]
+async fn one_udp_socket_serves_both_ip_versions() -> anyhow::Result<()> {
+    let addr_v6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    let (manager, poller, peer) = tunnel(Some(addr_v6), vec![]).await;
+    let mut udp = manager.new_udp_socket(no_lookups()).await;
+    let v4 = SocketAddr::from(([10, 0, 0, 1], 53));
+    let v6 = SocketAddr::from((PEER_V6, 53));
+    for remote in [v4, v6, v4] {
+        let remote = SocksAddr::Ip(remote);
+        udp.send(UdpPacket::new(
+            b"hello".to_vec(),
+            SocksAddr::any_ipv4(),
+            remote.clone(),
+        ))
+        .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("socket closed"))?;
+        assert_eq!(reply.src_addr, remote);
+    }
+    poller.abort();
+    peer.abort();
+    Ok(())
 }

@@ -353,8 +353,7 @@ impl Handler {
             .header("Hysteria-Auth", passwd)
             .header("Hysteria-CC-RX", rx_bps.to_string())
             .header("Hysteria-Padding", codec::padding(64..=512))
-            .body(())
-            .unwrap();
+            .body(())?;
         let mut r = sender.send_request(req).await?;
         r.finish().await?;
 
@@ -975,6 +974,32 @@ mod lifetime_tests {
             inbound::{authenticate, build_quic_server_config},
         },
     };
+
+    #[tokio::test]
+    async fn a_password_no_header_can_carry_is_an_error() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let server = quinn::Endpoint::server(
+            build_quic_server_config(None, None)?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let config: crate::config::internal::proxy::OutboundHysteria2 =
+            serde_yaml::from_str(&format!(
+                "{{name: hy2, server: 127.0.0.1, port: {}, password: \"p\\n\", \
+                 skip-cert-verify: true}}",
+                server.local_addr()?.port()
+            ))?;
+        let handler = Handler::try_from(config)?;
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await?.await.ok()?;
+            Some(conn.closed().await)
+        });
+        let sess = Session::default();
+        let connect =
+            handler.connect_stream(&sess, Arc::new(MockClashResolver::new()));
+        assert!(timeout(Duration::from_secs(10), connect).await?.is_err());
+        accept.abort();
+        Ok(())
+    }
 
     /// A reload drops the handler. What it opened keeps working, and the
     /// connection ends with the last of that.

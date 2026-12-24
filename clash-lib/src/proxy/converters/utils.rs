@@ -171,9 +171,9 @@ impl TryFrom<(&H2Opt, &CommonConfigOptions)> for H2Client {
         let (x, common) = pair;
         let host = x
             .host
-            .as_ref()
-            .map(|x| x.to_owned())
-            .unwrap_or(vec![common.server.to_owned()]);
+            .clone()
+            .filter(|hosts| !hosts.is_empty())
+            .unwrap_or_else(|| vec![common.server.clone()]);
         let path = x.path.as_ref().map(|x| x.to_owned()).unwrap_or_default();
 
         Ok(H2Client::new(
@@ -289,6 +289,26 @@ mod tests {
             };
             assert_eq!(network.tls_options(&common).sni, expected);
         }
+    }
+
+    #[test]
+    fn an_empty_h2_host_list_falls_back_to_the_server() -> anyhow::Result<()> {
+        let common = CommonConfigOptions {
+            server: "server".into(),
+            ..Default::default()
+        };
+        for (host, expected) in [
+            (None, "server"),
+            (Some(vec![]), "server"),
+            (Some(vec!["h2".to_owned()]), "h2"),
+        ] {
+            let opt = H2Opt {
+                host,
+                path: Some("/".into()),
+            };
+            assert_eq!(H2Client::try_from((&opt, &common))?.hosts, [expected]);
+        }
+        Ok(())
     }
 
     #[tokio::test]

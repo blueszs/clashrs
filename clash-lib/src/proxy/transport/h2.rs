@@ -3,6 +3,7 @@ use bytes::Bytes;
 use futures::{Sink, Stream, ready};
 use h2::{RecvStream, SendStream};
 use http::Request;
+use rand::seq::IndexedRandom;
 use std::{
     collections::HashMap,
     io,
@@ -40,11 +41,13 @@ impl Client {
     }
 
     fn req(&self) -> std::io::Result<Request<()>> {
-        let uri_idx = rand::random_range(0..self.hosts.len());
+        let host = self.hosts.choose(&mut rand::rng()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "h2 has no host")
+        })?;
         let uri = {
             http::Uri::builder()
                 .scheme("https")
-                .authority(self.hosts[uri_idx].as_str())
+                .authority(host.as_str())
                 .path_and_query(self.path.clone())
                 .build()
                 .map_err(|e| {
@@ -61,7 +64,9 @@ impl Client {
             }
         }
 
-        Ok(request.body(()).expect("build req"))
+        request
+            .body(())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 }
 
@@ -212,6 +217,23 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn a_request_that_cannot_be_built_is_an_error() -> anyhow::Result<()> {
+        let client = |hosts, value: &str| -> anyhow::Result<Client> {
+            Ok(Client::new(
+                hosts,
+                [("X-Test".to_owned(), value.to_owned())].into(),
+                http::Method::GET,
+                "/".try_into()?,
+            ))
+        };
+        let host = vec!["example.com".to_owned()];
+        assert!(client(host.clone(), "ok")?.req().is_ok());
+        assert!(client(host, "line\nbreak")?.req().is_err());
+        assert!(client(vec![], "ok")?.req().is_err());
+        Ok(())
+    }
 
     /// A client `Http2Stream` talking to an in-memory h2 server. Returns the
     /// client stream and the server's request body and response sender.

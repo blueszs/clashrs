@@ -5,6 +5,10 @@
 
 use crate::common::utils::current_timestamp_secs;
 
+/// Decays to nothing in about 235 seconds. Without a cap, an outage could
+/// bring the penalty to infinity, which never decays.
+const MAX_PENALTY: f64 = 100_000.0;
+
 /// Tracks and manages the penalty score for a proxy
 ///
 /// The penalty system uses exponential growth for failures and exponential
@@ -47,7 +51,7 @@ impl ProxyPenalty {
     /// growth: penalty = (penalty + 1) * 2
     #[inline]
     pub fn add_penalty(&mut self) {
-        self.value = (self.value + 1.0) * 2.0; // Exponential growth
+        self.value = ((self.value + 1.0) * 2.0).min(MAX_PENALTY);
         self.last_update_secs = current_timestamp_secs();
     }
 
@@ -61,6 +65,8 @@ impl ProxyPenalty {
         let now_secs = current_timestamp_secs(); // u64Add commentMore actions
         let elapsed_secs = now_secs.saturating_sub(self.last_update_secs) as f64; // u64 -> f64
 
+        // A cache written before the cap may hold more.
+        self.value = self.value.min(MAX_PENALTY);
         // Reset to zero if penalty becomes negligible or too old
         if self.value < 0.01 || elapsed_secs > 300.0 {
             // 5-minute timeout
@@ -115,6 +121,21 @@ mod tests {
 
         penalty.add_penalty();
         assert_eq!(penalty.value(), 14.0); // (6 + 1) * 2
+    }
+
+    #[test]
+    fn penalty_recovers_after_a_long_outage() {
+        let mut penalty = ProxyPenalty::new();
+        for _ in 0..2000 {
+            penalty.add_penalty();
+        }
+        assert_eq!(penalty.value(), MAX_PENALTY);
+
+        // As loaded from a cache written before the cap.
+        penalty.value = f64::INFINITY;
+        penalty.last_update_secs = current_timestamp_secs().saturating_sub(240);
+        penalty.decay();
+        assert!(penalty.value() < 0.1);
     }
 
     #[test]

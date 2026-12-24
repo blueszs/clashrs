@@ -462,6 +462,14 @@ impl Handler {
                     }
                     sess.record_proxy_attempt(proxy.as_ref());
 
+                    if retries > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            retry_delay,
+                        ))
+                        .await;
+                        retry_delay = (retry_delay * 2).min(5000);
+                    }
+
                     let start = Instant::now();
                     match proxy.connect_stream(sess, resolver.clone()).await {
                         Ok(stream) => {
@@ -517,12 +525,6 @@ impl Handler {
                             first_failure.get_or_insert_with(|| failure.clone());
                             last_failure = Some(failure);
 
-                            // Exponential backoff with jitter
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                retry_delay,
-                            ))
-                            .await;
-                            retry_delay = (retry_delay * 2).min(5000); // Cap at 5 seconds
                             retries += 1;
 
                             debug!(
