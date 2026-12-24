@@ -189,7 +189,7 @@ mod tests {
                 config.dns,
                 cache,
                 None,
-                Default::default(),
+                &Default::default(),
                 None,
                 None,
                 None,

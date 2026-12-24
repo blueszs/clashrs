@@ -361,7 +361,7 @@ pub(crate) async fn create_components(
         config.dns,
         Some(cache_store.clone()),
         pending_country_mmdb.clone(),
-        outbound_registry.clone(),
+        &outbound_registry,
         rule_dispatch.clone(),
         Some(default_interface.clone()),
         events.clone(),
@@ -560,4 +560,94 @@ pub(crate) async fn create_components(
         dns_enabled: dns_enable,
         config_facts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn replaced_runtime_components_drop_without_reference_cycles()
+    -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let yaml = r#"
+mixed-port: 0
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  nameserver:
+    - 192.0.2.53
+  fallback:
+    - 198.51.100.53
+  nameserver-policy:
+    "example.test": 203.0.113.53
+proxies:
+  - name: node-a
+    type: anytls
+    server: 192.0.2.10
+    port: 443
+    password: secret
+proxy-groups:
+  - name: Auto
+    type: url-test
+    url: http://192.0.2.1/generate_204
+    interval: 300
+    proxies:
+      - node-a
+  - name: Fallback
+    type: fallback
+    url: http://192.0.2.1/generate_204
+    interval: 300
+    proxies:
+      - node-a
+  - name: Proxy
+    type: select
+    proxies:
+      - Auto
+      - Fallback
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        let cfg1 = crate::Config::Str(yaml.to_owned()).try_parse()?;
+        let old = Arc::new(
+            create_components(cwd.path().into(), "cache.db", cfg1, None).await?,
+        );
+
+        let weak_components = Arc::downgrade(&old);
+        let weak_outbounds = Arc::downgrade(&old.outbound_manager);
+        let weak_resolver = Arc::downgrade(&old.dns_resolver);
+        let weak_router = Arc::downgrade(&old.router);
+        let weak_dispatcher = Arc::downgrade(&old.dispatcher);
+        let weak_inbounds = Arc::downgrade(&old.inbound_manager);
+
+        let cfg2 = crate::Config::Str(yaml.to_owned()).try_parse()?;
+        let replacement = Arc::new(
+            create_components(cwd.path().into(), "cache.db", cfg2, Some(&old))
+                .await?,
+        );
+        replacement.replace_listeners(&old).await;
+        old.events.revoke();
+        drop(old);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while weak_components.strong_count() > 0
+                || weak_outbounds.strong_count() > 0
+                || weak_resolver.strong_count() > 0
+                || weak_router.strong_count() > 0
+                || weak_dispatcher.strong_count() > 0
+                || weak_inbounds.strong_count() > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        replacement.stop_listeners().await;
+        replacement.statistics_manager.stop().await;
+        Ok(())
+    }
 }

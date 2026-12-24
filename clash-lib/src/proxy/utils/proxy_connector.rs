@@ -2,7 +2,6 @@ use crate::common::socket_mark::SocketMark;
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
 use std::{
-    collections::HashMap,
     fmt::Debug,
     net::SocketAddr,
     sync::{Arc, Weak},
@@ -11,7 +10,9 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::trace;
 
-use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
+use super::{
+    WeakOutboundHandlerRegistry, new_tcp_stream_happy_eyeballs, new_udp_socket,
+};
 use crate::{
     app::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
@@ -260,7 +261,7 @@ pub struct DialerConnector {
     /// The proxy that dials through `name`.
     owner: String,
     /// Weak: the registry owns the handlers that own this connector.
-    registry: Weak<RwLock<HashMap<String, AnyOutboundHandler>>>,
+    registry: WeakOutboundHandlerRegistry,
     /// The proxies of the provider that the dialling proxy is from.
     siblings: Weak<RwLock<Vec<AnyOutboundHandler>>>,
 }
@@ -269,7 +270,7 @@ impl DialerConnector {
     /// Makes `handler` use its `dialer-proxy`, if it has one.
     pub async fn register(
         handler: &AnyOutboundHandler,
-        registry: Weak<RwLock<HashMap<String, AnyOutboundHandler>>>,
+        registry: WeakOutboundHandlerRegistry,
         siblings: Weak<RwLock<Vec<AnyOutboundHandler>>>,
     ) {
         if let Some(name) = handler.support_dialer() {

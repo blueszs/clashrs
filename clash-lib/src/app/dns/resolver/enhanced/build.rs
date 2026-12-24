@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use std::{
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Weak, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::sync::RwLock;
@@ -85,9 +85,7 @@ impl EnhancedResolver {
                     proxy: None,
                 }],
                 None,
-                std::sync::Arc::new(tokio::sync::RwLock::new(
-                    std::collections::HashMap::new(),
-                )),
+                Weak::new(),
                 None,
                 None,
                 None,
@@ -101,7 +99,7 @@ impl EnhancedResolver {
         cfg: Config,
         store: ThreadSafeCacheFile,
         mmdb: Option<PendingMmdb>,
-        outbounds: crate::proxy::utils::OutboundHandlerRegistry,
+        outbounds: &crate::proxy::utils::OutboundHandlerRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
         interface: Option<SharedOutboundInterface>,
         events: Option<crate::app::events::EventPublisher>,
@@ -109,6 +107,7 @@ impl EnhancedResolver {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
         let main_uses_proxy = uses_proxy(&cfg);
         let hosts = cfg.hosts.map(Arc::new);
+        let weak_outbounds = Arc::downgrade(outbounds);
 
         let default_resolver = Arc::new(Self {
             hosts: hosts.clone(),
@@ -116,7 +115,7 @@ impl EnhancedResolver {
                 make_clients(
                     direct(cfg.default_nameserver.clone()),
                     None,
-                    Arc::new(RwLock::new(std::collections::HashMap::new())),
+                    Weak::new(),
                     edns_client_subnet.clone(),
                     cfg.fw_mark,
                     // default-nameserver is the bootstrap path used to resolve
@@ -134,7 +133,7 @@ impl EnhancedResolver {
                 let clients = make_clients(
                     direct(servers),
                     Some(default_resolver.clone()),
-                    Arc::new(RwLock::new(std::collections::HashMap::new())),
+                    Weak::new(),
                     edns_client_subnet.clone(),
                     cfg.fw_mark,
                     // proxy-server-nameserver resolves the proxies themselves;
@@ -209,7 +208,7 @@ impl EnhancedResolver {
             let clients = make_clients(
                 entry.nameservers.clone(),
                 Some(nameserver_resolver.clone()),
-                outbounds.clone(),
+                weak_outbounds.clone(),
                 edns_client_subnet.clone(),
                 cfg.fw_mark,
                 rule_dispatch.clone(),
@@ -255,7 +254,7 @@ impl EnhancedResolver {
         let main = make_clients(
             cfg.nameserver.clone(),
             Some(nameserver_resolver.clone()),
-            outbounds.clone(),
+            weak_outbounds.clone(),
             edns_client_subnet.clone(),
             cfg.fw_mark,
             rule_dispatch.clone(),
@@ -267,7 +266,7 @@ impl EnhancedResolver {
             let fallback = make_clients(
                 cfg.fallback.clone(),
                 Some(nameserver_resolver.clone()),
-                outbounds.clone(),
+                weak_outbounds,
                 edns_client_subnet.clone(),
                 cfg.fw_mark,
                 rule_dispatch.clone(),

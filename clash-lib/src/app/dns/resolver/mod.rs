@@ -25,7 +25,7 @@ pub(crate) async fn new(
     cfg: Config,
     store: Option<ThreadSafeCacheFile>,
     mmdb: Option<PendingMmdb>,
-    outbounds: OutboundHandlerRegistry,
+    outbounds: &OutboundHandlerRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
     interface: Option<SharedOutboundInterface>,
     events: crate::app::events::EventPublisher,

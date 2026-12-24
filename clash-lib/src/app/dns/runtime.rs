@@ -18,7 +18,7 @@ use crate::{
     proxy::{
         AnyOutboundHandler,
         datagram::UdpPacket,
-        utils::{OutboundHandlerRegistry, find_outbound},
+        utils::{WeakOutboundHandlerRegistry, find_outbound},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -34,7 +34,7 @@ use hickory_net::runtime::{
 pub struct DnsRuntimeProvider {
     handle: TokioHandle,
     proxy: String,
-    outbounds: OutboundHandlerRegistry,
+    outbounds: WeakOutboundHandlerRegistry,
     dns_resolver: ThreadSafeDNSResolver,
     iface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
@@ -44,7 +44,7 @@ pub struct DnsRuntimeProvider {
 impl DnsRuntimeProvider {
     pub fn new(
         proxy: String,
-        outbounds: OutboundHandlerRegistry,
+        outbounds: WeakOutboundHandlerRegistry,
         dns_resolver: ThreadSafeDNSResolver,
         iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
@@ -325,16 +325,23 @@ mod tests {
 
     fn provider_through(
         proxy: AnyOutboundHandler,
-    ) -> anyhow::Result<DnsRuntimeProvider> {
-        let registry =
-            std::collections::HashMap::from([("proxy".to_owned(), proxy)]);
-        Ok(DnsRuntimeProvider::new(
-            "proxy".to_owned(),
-            std::sync::Arc::new(tokio::sync::RwLock::new(registry)),
-            std::sync::Arc::new(SystemResolver::new(false)?),
-            Some(missing_interface()),
-            None,
-            None,
+    ) -> anyhow::Result<(
+        DnsRuntimeProvider,
+        crate::proxy::utils::OutboundHandlerRegistry,
+    )> {
+        let registry = std::sync::Arc::new(tokio::sync::RwLock::new(
+            std::collections::HashMap::from([("proxy".to_owned(), proxy)]),
+        ));
+        Ok((
+            DnsRuntimeProvider::new(
+                "proxy".to_owned(),
+                std::sync::Arc::downgrade(&registry),
+                std::sync::Arc::new(SystemResolver::new(false)?),
+                Some(missing_interface()),
+                None,
+                None,
+            ),
+            registry,
         ))
     }
 
@@ -362,7 +369,7 @@ mod tests {
             .withf(|sess, _| sess.iface.is_some())
             .times(1)
             .returning(|_, _| Err(std::io::ErrorKind::Unsupported.into()));
-        let provider = provider_through(std::sync::Arc::new(proxy))?;
+        let (provider, _registry) = provider_through(std::sync::Arc::new(proxy))?;
         let result = provider
             .bind_udp("0.0.0.0:0".parse()?, "127.0.0.1:53".parse()?)
             .await;
@@ -394,7 +401,8 @@ mod tests {
             Default::default(),
             ProxyHealth::for_test(std::sync::Arc::new(SystemResolver::new(false)?)),
         );
-        provider_through(std::sync::Arc::new(group))?
+        let (provider, _registry) = provider_through(std::sync::Arc::new(group))?;
+        provider
             .bind_udp("0.0.0.0:0".parse()?, "127.0.0.1:53".parse()?)
             .await?;
         Ok(())

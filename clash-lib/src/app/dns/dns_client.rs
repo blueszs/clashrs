@@ -46,7 +46,7 @@ use crate::{
     common::tls::{self, GLOBAL_ROOT_STORE},
     config::proxy::PROXY_DIRECT,
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
-    proxy::utils::OutboundHandlerRegistry,
+    proxy::utils::WeakOutboundHandlerRegistry,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,10 +123,27 @@ mod tests {
     async fn reset_drops_the_connection() {
         let client = client_with_ecs(None);
         let bg = tokio::spawn(std::future::pending::<()>());
-        client.inner.write().await.bg_handle = Some(bg);
+        client.inner.write().await.bg_handle = Some(AbortOnDropHandle::new(bg));
         client.reset().await;
         let inner = client.inner.read().await;
         assert!(inner.c.is_none() && inner.bg_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_client_aborts_background_task() {
+        let client = client_with_ecs(None);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let bg = tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        });
+        client.inner.write().await.bg_handle = Some(AbortOnDropHandle::new(bg));
+        drop(client);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -135,12 +152,22 @@ mod tests {
         let generation = client.inner.read().await.generation;
         let (c, bg) = client.rebuild_with_retries().await.unwrap();
         client.reset().await;
-        assert!(client.publish(generation, c, bg).await.is_none());
+        assert!(
+            client
+                .publish(generation, c, AbortOnDropHandle::new(bg))
+                .await
+                .is_none()
+        );
         assert!(client.live_client().await.is_none());
 
         let generation = client.inner.read().await.generation;
         let (c, bg) = client.rebuild_with_retries().await.unwrap();
-        assert!(client.publish(generation, c, bg).await.is_some());
+        assert!(
+            client
+                .publish(generation, c, AbortOnDropHandle::new(bg))
+                .await
+                .is_some()
+        );
         assert!(client.live_client().await.is_some());
     }
 
@@ -613,9 +640,10 @@ pub struct Opts {
     /// Interface to follow when `iface` is unset; read on every reconnect.
     pub default_iface: Option<SharedOutboundInterface>,
     /// Looked up in `outbounds` on every dial: DNS clients are built before
-    /// the proxy groups they may go through.
+    /// the proxy groups they may go through. Weak so DNS clients do not keep a
+    /// replaced configuration's outbound registry alive across reloads.
     pub proxy: String,
-    pub outbounds: OutboundHandlerRegistry,
+    pub outbounds: WeakOutboundHandlerRegistry,
     pub ecs: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     /// When set, upstream dials consult the rule engine (see
@@ -635,7 +663,7 @@ impl Opts {
 #[derive(Default)]
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
-    bg_handle: Option<JoinHandle<()>>,
+    bg_handle: Option<AbortOnDropHandle<()>>,
     /// Bumped by `reset`: a connection set up before it may use the old
     /// interface, and is not kept.
     generation: u64,
@@ -682,6 +710,7 @@ impl DnsClient {
         loop {
             let generation = self.inner.read().await.generation;
             let (client, bg) = self.rebuild_with_retries().await?;
+            let bg = AbortOnDropHandle::new(bg);
             if let Some(client) = self.publish(generation, client, bg).await {
                 return Ok(client);
             }
@@ -697,11 +726,10 @@ impl DnsClient {
         &self,
         generation: u64,
         client: client::Client<DnsRuntimeProvider>,
-        bg: JoinHandle<()>,
+        bg: AbortOnDropHandle<()>,
     ) -> Option<client::Client<DnsRuntimeProvider>> {
         let mut inner = self.inner.write().await;
         if inner.generation != generation {
-            bg.abort();
             return None;
         }
         inner.c = Some(client.clone());
@@ -910,9 +938,7 @@ impl Client for DnsClient {
     async fn reset(&self) {
         let mut inner = self.inner.write().await;
         inner.generation += 1;
-        if let Some(bg) = inner.bg_handle.take() {
-            bg.abort();
-        }
+        inner.bg_handle = None;
         inner.c = None;
     }
 

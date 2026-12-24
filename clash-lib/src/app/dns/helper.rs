@@ -6,7 +6,7 @@ use crate::{
         ClashResolver, EdnsClientSubnet, RuleDispatch, ThreadSafeDNSClient,
         dns_client::{DNSNetMode, DnsClient, Opts},
     },
-    proxy::utils::OutboundHandlerRegistry,
+    proxy::utils::WeakOutboundHandlerRegistry,
 };
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use super::config::NameServer;
 pub async fn make_clients(
     servers: Vec<NameServer>,
     resolver: Option<Arc<dyn ClashResolver>>,
-    outbounds: OutboundHandlerRegistry,
+    outbounds: WeakOutboundHandlerRegistry,
     edns_client_subnet: Option<EdnsClientSubnet>,
     fw_mark: Option<SocketMark>,
     rule_dispatch: Option<Arc<RuleDispatch>>,

@@ -9,8 +9,10 @@ use crate::{
     },
     config::internal::proxy::PROXY_DIRECT,
     proxy::{
-        AnyOutboundHandler, AnyStream,
-        utils::{OutboundHandlerRegistry, find_outbound},
+        AnyStream,
+        utils::{
+            OutboundHandlerRegistry, WeakOutboundHandlerRegistry, find_outbound,
+        },
     },
     session::{Session, SocksAddr},
 };
@@ -19,14 +21,7 @@ use futures::{Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, header};
 use http_body_util::{BodyDataStream, Empty};
 use hyper_util::rt::TokioIo;
-use std::{
-    collections::HashMap,
-    io,
-    path::Path,
-    pin::pin,
-    sync::{Arc, Weak},
-};
-use tokio::sync::RwLock;
+use std::{io, path::Path, pin::pin, sync::Arc};
 use tracing::{debug, trace, warn};
 
 const MAX_REDIRECTS: usize = 10;
@@ -111,7 +106,7 @@ struct ClashHTTPClientExt {
 #[derive(Clone)]
 enum HttpRouting {
     /// Weak: provider vehicles hold the client, and the registry holds them.
-    Bootstrap(Option<Weak<RwLock<HashMap<String, AnyOutboundHandler>>>>),
+    Bootstrap(WeakOutboundHandlerRegistry),
     GeoData {
         outbounds: ThreadSafeOutboundManager,
         dispatcher: Option<Arc<Dispatcher>>,
@@ -144,7 +139,10 @@ impl HttpClient {
         Ok(HttpClient {
             dns_resolver,
             routing: HttpRouting::Bootstrap(
-                bootstrap_outbounds.as_ref().map(Arc::downgrade),
+                bootstrap_outbounds
+                    .as_ref()
+                    .map(Arc::downgrade)
+                    .unwrap_or_default(),
             ),
             tls_config: Arc::new(tls_config),
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
@@ -187,12 +185,8 @@ impl HttpClient {
                     .ok_or_else(|| HttpError::OutboundNotFound(name.to_owned()))?
             }
             HttpRouting::Bootstrap(registry) => {
-                let registry = registry
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .unwrap_or_default();
                 let name = outbound_name.unwrap_or(PROXY_DIRECT);
-                find_outbound(&registry, name)
+                find_outbound(registry, name)
                     .await
                     .map_err(|_| HttpError::OutboundNotFound(name.to_owned()))?
             }

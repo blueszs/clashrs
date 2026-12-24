@@ -222,7 +222,7 @@ dns:
                 Config::try_from(raw).unwrap(),
                 cache.clone(),
                 None,
-                Default::default(),
+                &Default::default(),
                 None,
                 None,
                 None,
@@ -690,7 +690,7 @@ async fn test_proxy_server_nameserver_initialization() {
         config,
         cache_store,
         None,
-        Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        &Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         None,
         None,
         None,
@@ -749,7 +749,7 @@ async fn test_proxy_server_nameserver_without_config() {
         config,
         cache_store,
         None,
-        Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        &Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         None,
         None,
         None,
@@ -853,7 +853,7 @@ async fn test_proxy_server_domains_populated_from_outbounds() {
         config,
         cache_store,
         None,
-        outbounds,
+        &outbounds,
         None,
         None,
         None,
@@ -888,7 +888,7 @@ async fn test_proxy_server_domain_resolved_via_proxy_nameserver() {
         config,
         cache_store,
         None,
-        outbounds,
+        &outbounds,
         None,
         None,
         None,
@@ -940,7 +940,7 @@ async fn test_proxy_server_domains_tracked_without_proxy_nameserver() {
         config,
         cache_store,
         None,
-        outbounds,
+        &outbounds,
         None,
         None,
         None,
@@ -973,7 +973,7 @@ async fn test_proxy_server_domain_never_uses_fake_ip() {
         config,
         cache_store,
         None,
-        outbounds,
+        &outbounds,
         None,
         None,
         None,
@@ -1036,7 +1036,7 @@ async fn test_fake_ip_lookup_skipped_for_proxy_server_domain() {
         config,
         cache_store,
         None,
-        outbounds,
+        &outbounds,
         None,
         None,
         None,
@@ -1133,7 +1133,7 @@ async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
             },
             ThreadSafeCacheFile::new("", false),
             None,
-            Default::default(),
+            &Default::default(),
             None,
             None,
             None,
@@ -1505,7 +1505,7 @@ async fn test_nameserver_policy_without_fallback_matches_policy() {
         config,
         cache_store,
         None,
-        Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        &Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         None,
         None,
         None,
@@ -2128,6 +2128,7 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
 -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let cache_path = temp_dir.path().join("cache.db");
+    let outbounds = Default::default();
     let build = |main_proxy: Option<&str>, net: DNSNetMode| {
         let (mut config, _) = make_proxy_nameserver_config();
         config.proxy_server_nameserver = None;
@@ -2147,7 +2148,7 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
                 false,
             ),
             None,
-            Default::default(),
+            &outbounds,
             None,
             None,
             None,
@@ -2188,7 +2189,7 @@ async fn providers_keep_the_main_resolver_without_proxied_nameservers()
             false,
         ),
         None,
-        Default::default(),
+        &Default::default(),
         None,
         None,
         None,
@@ -2444,6 +2445,10 @@ async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
         proxy
             .expect_connect_stream()
             .returning(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
+        let outbounds =
+            Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::from([
+                ("mock".to_owned(), Arc::new(proxy) as _),
+            ])));
         let client = DnsClient::new_client(Opts {
             father: None,
             host: url::Host::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
@@ -2453,12 +2458,7 @@ async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
             iface: None,
             default_iface: None,
             proxy: "mock".to_owned(),
-            outbounds: Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::from([(
-                    "mock".to_owned(),
-                    Arc::new(proxy) as _,
-                )]),
-            )),
+            outbounds: Arc::downgrade(&outbounds),
             ecs: None,
             fw_mark: None,
             rule_dispatch: None,
@@ -2508,7 +2508,7 @@ async fn diagnostics_dns_keeps_different_nameservers_apart() -> anyhow::Result<(
             false,
         ),
         None,
-        Default::default(),
+        &Default::default(),
         None,
         None,
         None,
@@ -2577,6 +2577,9 @@ async fn proxied_nameservers_find_the_proxy_with_the_proxy_nameserver()
         proxy: proxy.map(str::to_owned),
     };
     let udp = |port| nameserver(DNSNetMode::Udp, [127, 0, 0, 1], port, None);
+    let outbounds = Arc::new(tokio::sync::RwLock::new(
+        [("p".to_owned(), outbound)].into(),
+    ));
     let resolver = EnhancedResolver::new(
         Config {
             default_nameserver: vec![udp(9)],
@@ -2591,9 +2594,7 @@ async fn proxied_nameservers_find_the_proxy_with_the_proxy_nameserver()
         },
         ThreadSafeCacheFile::new("", false),
         None,
-        Arc::new(tokio::sync::RwLock::new(
-            [("p".to_owned(), outbound)].into(),
-        )),
+        &outbounds,
         None,
         None,
         None,

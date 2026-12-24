@@ -21,6 +21,8 @@ mod proxy_connector;
 mod socket_helpers;
 
 pub(crate) use outbound_registry::DIRECT;
-pub use outbound_registry::{OutboundHandlerRegistry, find_outbound};
+pub use outbound_registry::{
+    OutboundHandlerRegistry, WeakOutboundHandlerRegistry, find_outbound,
+};
 pub use proxy_connector::*;
 pub use socket_helpers::*;
