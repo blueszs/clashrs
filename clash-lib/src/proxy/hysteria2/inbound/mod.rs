@@ -40,6 +40,7 @@ use crate::{
     common::{io::join_prefixed, tls::resolve_server_cert_and_key},
     config::internal::listener::InboundUser,
     proxy::{
+        ProxyError,
         datagram::{PacketDatagram, PacketIo, UdpPacket, sink_closed},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::{InboundHandlerTrait, Serving},
@@ -68,19 +69,11 @@ pub(super) fn build_quic_server_config(
     let mut tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("hysteria2 TLS config error: {e}"),
-            )
-        })?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_server_config: QuicServerConfig =
-        tls_config.try_into().map_err(|e| {
-            std::io::Error::other(format!(
-                "failed to build hysteria2 QUIC server config: {e}"
-            ))
-        })?;
+    let quic_server_config: QuicServerConfig = tls_config
+        .try_into()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
     // Allow datagrams for UDP proxying
@@ -377,30 +370,44 @@ async fn handle_connection(
 pub(super) async fn authenticate(
     conn: &Connection,
     user_map: &HashMap<String, String>,
-) -> anyhow::Result<(Option<String>, H3ServerConnection)> {
+) -> std::io::Result<(Option<String>, H3ServerConnection)> {
     use h3::server::RequestResolver;
+    use std::io::Error;
 
     let h3_conn = H3QuinnConnection::new(conn.clone());
-    let mut h3_server = h3::server::builder().build::<_, Bytes>(h3_conn).await?;
+    let mut h3_server = h3::server::builder()
+        .build::<_, Bytes>(h3_conn)
+        .await
+        .map_err(Error::other)?;
 
     let resolver: RequestResolver<_, _> = h3_server
         .accept()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no auth request received"))?;
+        .await
+        .map_err(Error::other)?
+        .ok_or_else(|| {
+            ProxyError::Protocol("no hysteria2 auth request received".into())
+        })?;
 
-    let (req, mut stream) = resolver.resolve_request().await?;
+    let (req, mut stream) =
+        resolver.resolve_request().await.map_err(Error::other)?;
+    let response = |builder: http::response::Builder| {
+        builder
+            .body(())
+            .map_err(|e| Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
 
     // The Hysteria2 auth handshake is `POST https://hysteria/auth`. Reject
     // anything else with a 404 so unrelated requests aren't treated as auth.
     if req.method() != http::Method::POST || req.uri().path() != "/auth" {
-        let resp = http::Response::builder().status(404).body(()).unwrap();
+        let resp = response(http::Response::builder().status(404))?;
         let _ = stream.send_response(resp).await;
         let _ = stream.finish().await;
-        return Err(anyhow::anyhow!(
+        return Err(ProxyError::Protocol(format!(
             "unexpected hysteria2 auth request: {} {}",
             req.method(),
             req.uri().path()
-        ));
+        ))
+        .into());
     }
 
     // `http::HeaderMap::get` is case-insensitive, so a single lookup covers any
@@ -419,17 +426,17 @@ pub(super) async fn authenticate(
 
     if let Some(user_name) = matched {
         // Send 233 success response
-        let resp = http::Response::builder()
-            .status(233)
-            .header("Hysteria-CC-RX", "auto")
-            .header("Hysteria-UDP", "true")
-            .header(
-                "Hysteria-Padding",
-                String::from_utf8_lossy(&padding(64..=512)).into_owned(),
-            )
-            .body(())
-            .unwrap();
-        stream.send_response(resp).await?;
+        let resp = response(
+            http::Response::builder()
+                .status(233)
+                .header("Hysteria-CC-RX", "auto")
+                .header("Hysteria-UDP", "true")
+                .header(
+                    "Hysteria-Padding",
+                    String::from_utf8_lossy(&padding(64..=512)).into_owned(),
+                ),
+        )?;
+        stream.send_response(resp).await.map_err(Error::other)?;
         let _ = stream.finish().await;
         let name = if user_name.is_empty() {
             None
@@ -439,17 +446,13 @@ pub(super) async fn authenticate(
         Ok((name, h3_server))
     } else {
         // Send 401 failure response
-        let resp = http::Response::builder()
-            .status(401)
-            .header(
-                "Hysteria-Padding",
-                String::from_utf8_lossy(&padding(64..=512)).into_owned(),
-            )
-            .body(())
-            .unwrap();
+        let resp = response(http::Response::builder().status(401).header(
+            "Hysteria-Padding",
+            String::from_utf8_lossy(&padding(64..=512)).into_owned(),
+        ))?;
         let _ = stream.send_response(resp).await;
         let _ = stream.finish().await;
-        Err(anyhow::anyhow!("invalid password"))
+        Err(ProxyError::AuthenticationFailed("invalid password".into()).into())
     }
 }
 

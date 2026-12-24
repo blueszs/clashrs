@@ -1,5 +1,4 @@
-use crate::session::SocksAddr;
-use anyhow::anyhow;
+use crate::{proxy::ProxyError, session::SocksAddr};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use quinn_proto::{VarInt, coding::Codec};
 use rand::distr::Distribution;
@@ -83,13 +82,10 @@ impl Decoder for Hy2TcpReqCodec {
         };
         const EXPECTED_REQ_ID: u64 = 0x401;
         if req_id.into_inner() != EXPECTED_REQ_ID {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "unexpected hysteria2 TCP request ID: {:#x}",
-                    req_id.into_inner()
-                ),
-            ));
+            return Err(std::io::Error::from(ProxyError::Protocol(format!(
+                "unexpected hysteria2 TCP request ID: {:#x}",
+                req_id.into_inner()
+            ))));
         }
         // Address length + bytes
         let Ok(addr_len) = VarInt::decode(&mut tmp) else {
@@ -99,10 +95,9 @@ impl Decoder for Hy2TcpReqCodec {
         // Bound the peer-controlled length so a bogus varint can't make us
         // buffer unboundedly (memory DoS). A `host:port` string fits easily.
         if addr_len > MAX_ADDR_LEN {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "hysteria2 TCP request: address length too large",
-            ));
+            return Err(std::io::Error::from(ProxyError::Protocol(
+                "hysteria2 TCP request: address length too large".into(),
+            )));
         }
         if tmp.remaining() < addr_len {
             return Ok(None);
@@ -115,10 +110,9 @@ impl Decoder for Hy2TcpReqCodec {
         let padding_len =
             usize::try_from(padding_len.into_inner()).unwrap_or(usize::MAX);
         if padding_len > MAX_PADDING_LEN {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "hysteria2 TCP request: padding length too large",
-            ));
+            return Err(std::io::Error::from(ProxyError::Protocol(
+                "hysteria2 TCP request: padding length too large".into(),
+            )));
         }
         if tmp.remaining() < padding_len {
             return Ok(None);
@@ -191,10 +185,9 @@ impl Decoder for Hy2TcpCodec {
         };
         let msg_len = usize::try_from(msg_len.into_inner()).unwrap_or(usize::MAX);
         if msg_len > MAX_MSG_LEN {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "hysteria2 TCP response: message length too large",
-            ));
+            return Err(std::io::Error::from(ProxyError::Protocol(
+                "hysteria2 TCP response: message length too large".into(),
+            )));
         }
         if tmp.remaining() < msg_len {
             return Ok(None);
@@ -207,10 +200,9 @@ impl Decoder for Hy2TcpCodec {
         let padding_len =
             usize::try_from(padding_len.into_inner()).unwrap_or(usize::MAX);
         if padding_len > MAX_PADDING_LEN {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "hysteria2 TCP response: padding length too large",
-            ));
+            return Err(std::io::Error::from(ProxyError::Protocol(
+                "hysteria2 TCP response: padding length too large".into(),
+            )));
         }
         if tmp.remaining() < padding_len {
             return Ok(None);
@@ -321,22 +313,27 @@ impl std::fmt::Debug for HysUdpPacket {
 
 impl HysUdpPacket {
     /// `decode` method, `encode` has been moved to Fragments
-    pub fn decode(buf: &mut BytesMut) -> anyhow::Result<Self> {
+    pub fn decode(buf: &mut BytesMut) -> std::io::Result<Self> {
+        let malformed = |msg: &str| {
+            std::io::Error::from(ProxyError::Protocol(format!(
+                "hysteria2 udp packet: {msg}"
+            )))
+        };
         if buf.len() < 4 + 2 + 1 + 1 {
-            return Err(anyhow!("packet too short"));
+            return Err(malformed("too short"));
         }
         let session_id = buf.get_u32();
         let pkt_id = buf.get_u16();
         let frag_id = buf.get_u8();
         let frag_count = buf.get_u8();
-        let addr_len = VarInt::decode(buf).map_err(|_| anyhow!(""))?.into_inner();
+        let addr_len = VarInt::decode(buf)
+            .map_err(|_| malformed("bad address length"))?
+            .into_inner();
         let addr_len = usize::try_from(addr_len).unwrap_or(usize::MAX);
         // `addr_len` is attacker-controlled; guard against an oversized value
         // so `split_to` cannot panic on a malformed datagram.
         if buf.remaining() < addr_len {
-            return Err(anyhow!(
-                "hysteria2 udp packet: address length out of bounds"
-            ));
+            return Err(malformed("address length out of bounds"));
         }
         let addr: Vec<u8> = buf.split_to(addr_len).into();
         let data = buf.split().to_vec();
@@ -352,25 +349,19 @@ impl HysUdpPacket {
 }
 
 fn to_socksaddr(bytes: &[u8]) -> std::io::Result<SocksAddr> {
-    let addr_str = std::str::from_utf8(bytes).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Invalid UTF-8 in address",
-        )
-    })?;
+    let invalid = |msg: &str| std::io::Error::from(ProxyError::Protocol(msg.into()));
+    let addr_str = std::str::from_utf8(bytes)
+        .map_err(|_| invalid("Invalid UTF-8 in address"))?;
 
     // Split the string at ':' to get host and port
-    let (host, port_str) = addr_str.rsplit_once(':').ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Address must be in host:port format",
-        )
-    })?;
+    let (host, port_str) = addr_str
+        .rsplit_once(':')
+        .ok_or_else(|| invalid("Address must be in host:port format"))?;
 
     // Parse the port
-    let port = port_str.parse::<u16>().map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid port number")
-    })?;
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| invalid("Invalid port number"))?;
 
     // Try parsing as SocketAddr first
     if let Ok(sock_addr) = std::net::SocketAddr::from_str(addr_str) {
@@ -594,7 +585,14 @@ fn udp_decode_oversized_addr_len_does_not_panic() {
     buf.put_u8(1); // frag_count
     buf.put_u8(63); // varint addr_len = 63, but zero address bytes follow
     let err = HysUdpPacket::decode(&mut buf);
-    assert!(err.is_err(), "oversized addr_len must be a decode error");
+    assert!(
+        matches!(
+            err.as_ref()
+                .map_err(|e| crate::common::errors::FailureReason::of(e)),
+            Err(crate::common::errors::FailureReason::ProtocolError)
+        ),
+        "oversized addr_len must be a protocol error"
+    );
 }
 
 #[test]

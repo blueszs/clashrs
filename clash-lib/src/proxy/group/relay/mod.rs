@@ -5,10 +5,9 @@ use tracing::debug;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::new_io_error,
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, OutboundHandler, OutboundType,
+        DialWithConnector, OutboundHandler, OutboundType, ProxyError,
         group::{Group, GroupProxyAPIResponse},
         utils::{
             ProxyConnector, RemoteConnector, provider_helper::any_provider_empty,
@@ -52,7 +51,7 @@ impl Handler {
         let mut proxies = self.get_proxies(true).await;
         let last = proxies
             .pop()
-            .ok_or_else(|| new_io_error("no proxy available"))?;
+            .ok_or_else(|| ProxyError::NoProxy(self.name().to_owned()))?;
         let mut connector: Option<Box<dyn RemoteConnector>> = None;
         for proxy in proxies {
             debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
@@ -308,7 +307,10 @@ mod chain_tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(error.to_string(), "no proxy available");
+        assert!(matches!(
+            error.get_ref().and_then(|e| e.downcast_ref::<ProxyError>()),
+            Some(ProxyError::NoProxy(_))
+        ));
     }
 }
 

@@ -1,11 +1,16 @@
 //! Clash address/configuration adapters for Wind's TUIC protocol.
-use anyhow::{Result, anyhow};
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+};
 use wind_tuic::quinn::{
     CongestionControl as WindCongestionControl, UdpRelayMode as WindUdpRelayMode,
 };
 
-use crate::app::dns::{ThreadSafeDNSResolver, proxy_server_resolver};
+use crate::{
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+    common::errors::{ProxyError, map_io_error},
+};
 
 /// The configured TUIC server address, resolved to a socket address just
 /// before the Wind outbound is built.
@@ -39,7 +44,7 @@ impl ServerAddr {
     pub async fn resolve(
         &self,
         resolver: &ThreadSafeDNSResolver,
-    ) -> Result<SocketAddr> {
+    ) -> io::Result<SocketAddr> {
         let ip = if let Some(ip) = self.ip {
             ip
         } else if let Ok(ip) = self
@@ -52,10 +57,9 @@ impl ServerAddr {
         } else {
             proxy_server_resolver(resolver)
                 .resolve(&self.domain, false)
-                .await?
-                .ok_or_else(|| {
-                    anyhow!("TUIC server resolution returned no address")
-                })?
+                .await
+                .map_err(map_io_error)?
+                .ok_or_else(|| ProxyError::Resolve(self.domain.clone()))?
         };
         Ok(SocketAddr::new(ip, self.port))
     }

@@ -24,7 +24,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-        Plugins, ProxyInfo,
+        Plugins, ProxyError, ProxyInfo,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
     session::{ProxyName, Session},
@@ -165,10 +165,11 @@ impl Handler {
             (None, None) => GLOBAL_DIRECT_CONNECTOR.clone(),
             // Never dial direct in place of a configured upstream.
             (None, Some(via)) => {
-                return Err(std::io::Error::other(format!(
+                return Err(ProxyError::InvalidConfig(format!(
                     "{}: dialer-proxy `{via}` is not available",
                     self.cfg.name
-                )));
+                ))
+                .into());
             }
         };
         Ok(DialerInner {
@@ -238,11 +239,14 @@ impl OutboundHandler for Handler {
         let chain = dialer.chain.clone();
         let instance = self.instance().await?;
         if !instance.supports_udp() {
-            return Err(std::io::Error::other(format!(
-                "{}: plugin `{}` does not support UDP",
-                self.cfg.name,
-                self.plugin.name()
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "{}: plugin `{}` does not support UDP",
+                    self.cfg.name,
+                    self.plugin.name()
+                ),
+            ));
         }
         let d = instance.connect_datagram(dialer).await?;
         let chain = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();

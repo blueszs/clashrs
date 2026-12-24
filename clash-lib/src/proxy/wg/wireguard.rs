@@ -21,7 +21,6 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::{Instrument, enabled, error, trace, trace_span, warn};
 
 use crate::{
-    Error,
     app::dns::ThreadSafeDNSResolver,
     proxy::{
         AnyDatagram,
@@ -81,7 +80,7 @@ impl WireguardTunnel {
         resolver: ThreadSafeDNSResolver,
         connector: Option<Arc<dyn RemoteConnector>>,
         sess: &Session,
-    ) -> Result<(Self, SplitStream<AnyDatagram>), Error> {
+    ) -> std::io::Result<(Self, SplitStream<AnyDatagram>)> {
         let peer = Tunn::new(
             config.private_key,
             config.endpoint_public_key,
@@ -147,7 +146,7 @@ impl WireguardTunnel {
         &self,
         packet: &[u8],
         send_buf: &mut [u8],
-    ) -> Result<(), Error> {
+    ) -> std::io::Result<()> {
         trace_ip_packet("Sending IP packet", packet);
 
         let encrypted = match self.peer().encapsulate(packet, send_buf) {

@@ -24,6 +24,7 @@ use wasmtime::{
     component::{
         Accessor, Component, HasData, Linker, Resource, ResourceTable, StreamReader,
     },
+    error::Context as _,
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -179,24 +180,19 @@ pub struct LoadedPlugin {
 }
 
 impl LoadedPlugin {
-    pub fn load(name: &str, path: &Path) -> anyhow::Result<Self> {
+    pub fn load(name: &str, path: &Path) -> wasmtime::Result<Self> {
         let component = Component::from_file(&ENGINE, path)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+            .with_context(|| path.display().to_string())?;
         let mut linker = Linker::new(&ENGINE);
         // Rust std targets WASI 0.2, componentize-py 0.3.
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        wasmtime_wasi::p3::add_to_linker(&mut linker)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        host::add_to_linker::<_, PluginHost>(&mut linker, |s| s)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+        host::add_to_linker::<_, PluginHost>(&mut linker, |s| s)?;
         // Checks imports and exports now, without running guest code.
         let pre = linker
             .instantiate_pre(&component)
             .and_then(PluginPre::new)
-            .map_err(|e| {
-                anyhow::anyhow!("not an oxi-proxy:plugin component: {e:#}")
-            })?;
+            .context("not an oxi-proxy:plugin component")?;
         Ok(Self {
             name: name.to_owned(),
             pre,
@@ -457,12 +453,17 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
         let tx = tx.guard(accessor);
         let d = dialer_of(accessor, &self_)?;
         let stream = async {
-            check_host(&addr.host).map_err(std::io::Error::other)?;
+            check_host(&addr.host).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+            })?;
             // rustls requires 1..=255 bytes per protocol and 65535 in all.
             if tls.alpn.iter().any(|p| p.is_empty() || p.len() > 255)
                 || tls.alpn.iter().map(|p| p.len() + 1).sum::<usize>() > 65535
             {
-                return Err(std::io::Error::other("invalid ALPN protocol list"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid ALPN protocol list",
+                ));
             }
             let client = TlsClient::new(TLSOptions {
                 skip_cert_verify: tls.skip_cert_verify,
@@ -737,15 +738,18 @@ impl Instance {
     }
 
     fn send(&self, cmd: Command) -> std::io::Result<()> {
-        self.commands
-            .send(cmd)
-            .map_err(|_| std::io::Error::other("plugin instance stopped"))
+        self.commands.send(cmd).map_err(|_| instance_stopped())
     }
 }
 
+fn instance_stopped() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "plugin instance stopped")
+}
+
+/// The guest reports failures as text, the only form its interface has.
 async fn wait(rx: oneshot::Receiver<Result<(), String>>) -> std::io::Result<()> {
     rx.await
-        .map_err(|_| std::io::Error::other("plugin instance stopped"))?
+        .map_err(|_| instance_stopped())?
         .map_err(std::io::Error::other)
 }
 

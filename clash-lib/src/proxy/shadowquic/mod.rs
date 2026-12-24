@@ -7,9 +7,9 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::new_io_error,
+    common::errors::map_io_error,
     proxy::{
-        Connected, ConnectedDatagram, ConnectedStream,
+        Connected, ConnectedDatagram, ConnectedStream, ProxyError,
         datagram::{ChannelDatagram, UdpPacket},
         utils::{DialCache, must_bind_socket_on_interface},
     },
@@ -76,7 +76,7 @@ struct CachedConnection {
 pub struct Handler {
     name: ProxyName,
     opts: HandlerOptions,
-    conn: DialCache<Arc<CachedConnection>, (io::ErrorKind, String)>,
+    conn: DialCache<Arc<CachedConnection>, Arc<io::Error>>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -100,19 +100,24 @@ impl Handler {
         let addr = &self.opts.addr;
         let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
             .or_else(|_| SocksAddr::from_str(addr))
-            .map_err(new_io_error)?;
+            .map_err(|_| {
+                ProxyError::InvalidConfig(format!(
+                    "invalid shadowquic server address: {addr}"
+                ))
+            })?;
         tracing::info!("resolving host:{:?}", sock_addr);
         match sock_addr {
             SocksAddr::Domain(host, port) => {
-                match proxy_server_resolver(&resolver).resolve(&host, false).await {
+                match proxy_server_resolver(&resolver)
+                    .resolve(&host, false)
+                    .await
+                    .map_err(map_io_error)
+                {
                     Ok(Some(ip)) => Ok(SocketAddr::new(ip, port)),
                     result => last_peer.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            result.err().unwrap_or_else(|| {
-                                anyhow::anyhow!("no address for {host}")
-                            }),
-                        )
+                        result.err().unwrap_or_else(|| {
+                            ProxyError::Resolve(host.clone()).into()
+                        })
                     }),
                 }
             }
@@ -170,14 +175,12 @@ impl Handler {
                     let peer = self
                         .resolve_peer(resolver, last_peer)
                         .await
-                        .map_err(|e| (e.kind(), e.to_string()))?;
+                        .map_err(Arc::new)?;
                     let endpoint = self.prepare_endpoint(sess, peer);
-                    let connection = endpoint.get_conn().await.map_err(|e| {
-                        (
-                            io::ErrorKind::Other,
-                            format!("can't open shadowquic connection due to:{e}"),
-                        )
-                    })?;
+                    let connection = endpoint
+                        .get_conn()
+                        .await
+                        .map_err(|e| Arc::new(sq_error(e)))?;
                     Ok(Arc::new(CachedConnection {
                         _endpoint: endpoint,
                         peer,
@@ -186,8 +189,25 @@ impl Handler {
                 },
             )
             .await
-            .map_err(|(kind, msg)| io::Error::new(kind, msg))?;
+            .map_err(|e| io::Error::new(e.kind(), e))?;
         Ok(cached.connection.clone())
+    }
+}
+
+/// Keeps ShadowQUIC's error, or turns the kinds callers tell apart into
+/// their `ProxyError`.
+fn sq_error(err: shadowquic::error::SError) -> io::Error {
+    use shadowquic::error::SError;
+    match err {
+        SError::Io(err) => err,
+        SError::RustlsError(msg) => ProxyError::Tls(msg).into(),
+        SError::SunnyAuthError(msg) => ProxyError::AuthenticationFailed(msg).into(),
+        SError::DomainResolveFailed(host) => ProxyError::Resolve(host).into(),
+        SError::InvalidConfig(msg) => ProxyError::InvalidConfig(msg).into(),
+        err @ (SError::ProtocolViolation | SError::ProtocolUnimpl) => {
+            ProxyError::Protocol(err.to_string()).into()
+        }
+        err => io::Error::other(err),
     }
 }
 
@@ -227,9 +247,7 @@ impl OutboundHandler for Handler {
             to_sq_socks_addr(sess.destination.clone()),
         )
         .await
-        .map_err(|x| {
-            io::Error::other(format!("can't open shadowquic stream due to:{x}"))
-        })?;
+        .map_err(sq_error)?;
         Ok(Connected::new(Box::new(conn), self))
     }
 
@@ -253,9 +271,7 @@ impl OutboundHandler for Handler {
             self.opts.over_stream,
         )
         .await
-        .map_err(|x| {
-            io::Error::other(format!("can't open shadowquic stream due to:{x}"))
-        })?;
+        .map_err(sq_error)?;
         let local_addr: SocksAddr = sess.source.into();
         let datagram = ChannelDatagram::with_codec(
             socket.0,
@@ -467,8 +483,32 @@ impl<
 #[cfg(test)]
 mod connection_tests {
     use super::*;
-    use crate::app::dns::MockClashResolver;
-    use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
+    use crate::{app::dns::MockClashResolver, common::errors::FailureReason};
+    use shadowquic::{
+        Inbound, error::SError, shadowquic::inbound::ShadowQuicServer,
+    };
+
+    #[test]
+    fn shadowquic_failures_keep_their_reason() {
+        let cases = [
+            (
+                SError::SunnyAuthError("bad password".into()),
+                FailureReason::AuthenticationFailed,
+            ),
+            (
+                SError::RustlsError("bad cert".into()),
+                FailureReason::TlsFailed,
+            ),
+            (SError::ProtocolViolation, FailureReason::ProtocolError),
+            (
+                SError::Io(io::ErrorKind::TimedOut.into()),
+                FailureReason::Timeout,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(FailureReason::of(&sq_error(err)), expected);
+        }
+    }
 
     async fn loopback_server() -> (ShadowQuicServer, HandlerOptions) {
         crate::setup_default_crypto_provider();
@@ -543,15 +583,11 @@ mod connection_tests {
         opts.addr = format!("endpoint.test:{}", addr.port());
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
-        assert_eq!(
-            handler
-                .prepare_conn(&sess, answer(None))
-                .await
-                .err()
-                .expect("missing initial DNS answer")
-                .kind(),
-            io::ErrorKind::AddrNotAvailable
-        );
+        let missing = handler.prepare_conn(&sess, answer(None)).await;
+        assert!(matches!(
+            missing.as_ref().map_err(|e| FailureReason::of(e)),
+            Err(FailureReason::DnsNoAnswer)
+        ));
         let conn = handler
             .prepare_conn(&sess, answer(Some(addr.ip())))
             .await

@@ -5,7 +5,7 @@ use crate::{
     },
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, OutboundHandler, OutboundType,
+        DialWithConnector, OutboundHandler, OutboundType, ProxyError,
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
     session::{ProxyName, Session},
@@ -97,7 +97,7 @@ async fn picked<G: SelectingGroup + ?Sized>(
     let proxy = group
         .pick(sess, udp)
         .await
-        .ok_or_else(|| io::Error::other(format!("no proxy found for {name}")))?;
+        .ok_or_else(|| ProxyError::NoProxy(name.to_owned()))?;
     sess.record_proxy_attempt(proxy.as_ref());
     debug!("{name} use proxy {}", proxy.name());
     Ok(proxy)
@@ -170,10 +170,10 @@ impl<G: SelectingGroup> OutboundHandler for G {
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedDatagram> {
         if !G::RELAYS_UDP {
-            return Err(io::Error::other(format!(
-                "udp relay not supported for {}",
-                self.proto()
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("udp relay not supported for {}", self.proto()),
+            ));
         }
         let proxy = picked(self, sess, true).await?;
         let res = proxy

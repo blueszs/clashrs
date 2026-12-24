@@ -6,13 +6,14 @@ use super::{
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::{
+        errors::map_io_error,
         io::{Guarded, join_prefixed},
         tls::{DefaultTlsVerifier, build_tls_client_config},
     },
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-        ProxyInfo,
+        ProxyError, ProxyInfo,
         converters::hysteria2::PortGenerator,
         datagram::{ChannelDatagram, UdpPacket},
         quic_offload::{
@@ -23,7 +24,6 @@ use crate::{
     },
     session::{ProxyName, Session, SocksAddr},
 };
-use anyhow::anyhow;
 use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use h3::client::SendRequest;
@@ -114,7 +114,7 @@ pub struct Handler {
     // Each connection wraps these in its own deferred-crypto client config.
     quic_config: Arc<QuicClientConfig>,
     transport: Arc<TransportConfig>,
-    conn: DialCache<Arc<HysteriaConnection>>,
+    conn: DialCache<Arc<HysteriaConnection>, Arc<std::io::Error>>,
     next_session_id: AtomicU32,
     // support udp is decided by server
     support_udp: AtomicBool,
@@ -143,8 +143,7 @@ impl Handler {
             opts.tls_cert.as_deref(),
             opts.tls_key.as_deref(),
             None,
-        )
-        .map_err(|e| std::io::Error::new(e.kind(), format!("hysteria2 TLS: {e}")))?;
+        )?;
 
         // should set alpn_protocol `h3` default
         tls_config.alpn_protocols = if opts.alpn.is_empty() {
@@ -190,7 +189,7 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> anyhow::Result<(Connection, H3ClientGuard)> {
+    ) -> std::io::Result<(Connection, H3ClientGuard)> {
         tracing::trace!(
             "hysteria2 new_authed_connection_inner: starting connection to {:?}",
             self.opts.addr
@@ -203,8 +202,9 @@ impl Handler {
                 // Not enhanced: the server must never resolve to a fake IP.
                 let ip = proxy_server_resolver(&resolver)
                     .resolve(d.as_str(), false)
-                    .await?
-                    .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
+                    .await
+                    .map_err(map_io_error)?
+                    .ok_or_else(|| ProxyError::Resolve(d.clone()))?;
                 SocketAddr::new(ip, port)
             }
         };
@@ -273,7 +273,10 @@ impl Handler {
         ep.set_default_client_config(client_config);
 
         tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
-        let session = ep.connect(server_socket_addr, &self.opts.sni)?.await?;
+        let session = ep
+            .connect(server_socket_addr, &self.opts.sni)
+            .map_err(std::io::Error::other)?
+            .await?;
         tracing::trace!("hysteria2 QUIC connection established");
         // Hysteria2 bandwidth negotiation, in bytes/sec like the protocol.
         let (up_bps, down_bps) = (
@@ -343,42 +346,54 @@ impl Handler {
         conn: &quinn::Connection,
         passwd: &str,
         rx_bps: u64,
-    ) -> anyhow::Result<(H3ClientGuard, CcRx, bool)> {
+    ) -> std::io::Result<(H3ClientGuard, CcRx, bool)> {
+        use std::io::Error;
         let h3_conn = H3QuinnConnection::new(conn.clone());
 
-        let (driver, mut sender) =
-            h3::client::builder().build::<_, _, Bytes>(h3_conn).await?;
+        let (driver, mut sender) = h3::client::builder()
+            .build::<_, _, Bytes>(h3_conn)
+            .await
+            .map_err(Error::other)?;
 
         let req = http::Request::post("https://hysteria/auth")
             .header("Hysteria-Auth", passwd)
             .header("Hysteria-CC-RX", rx_bps.to_string())
             .header("Hysteria-Padding", codec::padding(64..=512))
-            .body(())?;
-        let mut r = sender.send_request(req).await?;
-        r.finish().await?;
+            .body(())
+            .map_err(|e| Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut r = sender.send_request(req).await.map_err(Error::other)?;
+        r.finish().await.map_err(Error::other)?;
 
-        let r = r.recv_response().await?;
+        let r = r.recv_response().await.map_err(Error::other)?;
 
         const HYSTERIA_STATUS_OK: u16 = 233;
         if r.status() != HYSTERIA_STATUS_OK {
-            return Err(anyhow!("auth failed: response status code {}", r.status()));
+            return Err(ProxyError::AuthenticationFailed(format!(
+                "hysteria2 server answered {}",
+                r.status()
+            ))
+            .into());
         }
 
         // MUST have Hysteria-CC-RX and Hysteria-UDP headers according to
         // hysteria2 document
-        let cc_rx = r
-            .headers()
-            .get("Hysteria-CC-RX")
-            .ok_or_else(|| anyhow!("auth failed: missing Hysteria-CC-RX header"))?
-            .to_str()?
-            .parse()?;
-
-        let support_udp = r
-            .headers()
-            .get("Hysteria-UDP")
-            .ok_or_else(|| anyhow!("auth failed: missing Hysteria-UDP header"))?
-            .to_str()?
-            .parse()?;
+        let header = |name: &str| {
+            r.headers()
+                .get(name)
+                .ok_or_else(|| {
+                    ProxyError::Protocol(format!(
+                        "hysteria2 auth: missing {name} header"
+                    ))
+                })?
+                .to_str()
+                .map_err(|e| ProxyError::MalformedData(e.into()))
+        };
+        let cc_rx = header("Hysteria-CC-RX")?
+            .parse::<CcRx>()
+            .map_err(|e| ProxyError::MalformedData(e.into()))?;
+        let support_udp = header("Hysteria-UDP")?
+            .parse::<bool>()
+            .map_err(|e| ProxyError::MalformedData(e.into()))?;
 
         Ok(((driver, sender), cc_rx, support_udp))
     }
@@ -406,9 +421,7 @@ impl Handler {
                     let (session, (driver, guard)) = self
                         .new_authed_connection_inner(sess, resolver)
                         .await
-                        .map_err(|e| {
-                            format!("connect to {} failed: {}", self.opts.addr, e)
-                        })?;
+                        .map_err(Arc::new)?;
                     let session = Arc::new(session);
                     Ok(HysteriaConnection::new(
                         session,
@@ -419,7 +432,7 @@ impl Handler {
                 },
             )
             .await
-            .map_err(std::io::Error::other)
+            .map_err(|e| std::io::Error::new(e.kind(), e))
     }
 }
 
@@ -556,10 +569,11 @@ impl HysteriaConnection {
         match framed_rx.next().await {
             Some(Ok(resp)) => {
                 if resp.status != 0x00 {
-                    return Err(std::io::Error::other(format!(
-                        "server response error, msg: {:?}",
+                    return Err(ProxyError::Protocol(format!(
+                        "hysteria2 server refused the stream: {:?}",
                         resp.msg
-                    )));
+                    ))
+                    .into());
                 } else {
                     debug!(
                         "hysteria2 tcp request success: status: {}, msg: {:?}",
@@ -567,16 +581,12 @@ impl HysteriaConnection {
                     );
                 }
             }
-            Some(Err(e)) => {
-                return Err(std::io::Error::new(
-                    e.kind(),
-                    format!("invalid hysteria2 response from server: {e}"),
-                ));
-            }
+            Some(Err(e)) => return Err(e),
             None => {
-                return Err(std::io::Error::other(
-                    "not receive hysteria2 response from server",
-                ));
+                return Err(ProxyError::Protocol(
+                    "no hysteria2 response from server".into(),
+                )
+                .into());
             }
         };
 
@@ -635,10 +645,12 @@ impl HysteriaConnection {
             }
             None => {
                 tracing::error!("hysteria2 udp mtu not set");
-                return Err(std::io::Error::other(
+                return Err(ProxyError::InvalidConfig(
                     "hysteria2 udp mtu not set, please check your \
-                     disable_mtu_discovery and udp_mtu option",
-                ));
+                     disable_mtu_discovery and udp_mtu option"
+                        .into(),
+                )
+                .into());
             }
         };
         let fragments = Fragments::new(session_id, pkt_id, addr, max_frag_size, pkt);
@@ -961,6 +973,8 @@ mod resolve_tests {
 mod lifetime_tests {
     use std::time::Duration;
 
+    use anyhow::anyhow;
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
@@ -969,14 +983,17 @@ mod lifetime_tests {
     use super::*;
     use crate::{
         app::dns::MockClashResolver,
+        common::errors::FailureReason,
         proxy::hysteria2::{
             codec::Hy2TcpReqCodec,
             inbound::{authenticate, build_quic_server_config},
         },
     };
 
-    #[tokio::test]
-    async fn a_password_no_header_can_carry_is_an_error() -> anyhow::Result<()> {
+    /// A server endpoint and an outbound that dials it with `password`.
+    fn server_and_handler(
+        password: &str,
+    ) -> anyhow::Result<(quinn::Endpoint, Handler)> {
         crate::setup_default_crypto_provider();
         let server = quinn::Endpoint::server(
             build_quic_server_config(None, None)?,
@@ -984,11 +1001,79 @@ mod lifetime_tests {
         )?;
         let config: crate::config::internal::proxy::OutboundHysteria2 =
             serde_yaml::from_str(&format!(
-                "{{name: hy2, server: 127.0.0.1, port: {}, password: \"p\\n\", \
+                "{{name: hy2, server: 127.0.0.1, port: {}, password: {password}, \
                  skip-cert-verify: true}}",
                 server.local_addr()?.port()
             ))?;
-        let handler = Handler::try_from(config)?;
+        Ok((server, Handler::try_from(config)?))
+    }
+
+    /// Why connecting fails if the server answers the auth request with
+    /// `answer`, as seen by the caller, behind the dial cache.
+    async fn failure_after(
+        answer: http::Response<()>,
+    ) -> anyhow::Result<FailureReason> {
+        let (server, handler) = server_and_handler("p")?;
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let sess = Session::default();
+
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let reject = async {
+            let incoming = server.accept().await;
+            let conn = incoming.ok_or_else(|| anyhow!("closed"))?.await?;
+            let mut h3 = h3::server::builder()
+                .build::<_, Bytes>(H3QuinnConnection::new(conn))
+                .await?;
+            let (_, mut stream) = h3
+                .accept()
+                .await?
+                .ok_or_else(|| anyhow!("no request"))?
+                .resolve_request()
+                .await?;
+            stream.send_response(answer).await?;
+            stream.finish().await?;
+            // Open until the client has read the answer.
+            let _ = finished.await;
+            anyhow::Ok(())
+        };
+        let connect = async {
+            let res = handler.connect_stream(&sess, resolver).await;
+            drop(done);
+            res
+        };
+        let (served, client_res) = timeout(Duration::from_secs(10), async {
+            tokio::join!(reject, connect)
+        })
+        .await?;
+        served?;
+        let err = client_res
+            .err()
+            .ok_or_else(|| anyhow!("client connected"))?;
+        Ok(FailureReason::of(&err))
+    }
+
+    #[tokio::test]
+    async fn auth_failures_keep_their_reason() -> anyhow::Result<()> {
+        let rejected = http::Response::builder().status(401).body(())?;
+        assert_eq!(
+            failure_after(rejected).await?,
+            FailureReason::AuthenticationFailed
+        );
+        let malformed = http::Response::builder()
+            .status(233)
+            .header("Hysteria-CC-RX", "abc")
+            .header("Hysteria-UDP", "true")
+            .body(())?;
+        assert_eq!(
+            failure_after(malformed).await?,
+            FailureReason::ProtocolError
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_password_no_header_can_carry_is_an_error() -> anyhow::Result<()> {
+        let (server, handler) = server_and_handler(r#""p\n""#)?;
         let accept = tokio::spawn(async move {
             let conn = server.accept().await?.await.ok()?;
             Some(conn.closed().await)

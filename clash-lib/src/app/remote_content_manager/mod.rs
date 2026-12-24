@@ -2,7 +2,7 @@ use super::dns::ThreadSafeDNSResolver;
 use crate::{
     app::net::OutboundInterface,
     common::{
-        errors::{IntoIoResultExt as _, new_io_error},
+        errors::{map_io_error, new_io_error},
         singleflight::SingleFlight,
         socket_mark::SocketMark,
         timed_future::TimedFuture,
@@ -769,7 +769,7 @@ impl ProxyHealth {
             )
             .await
             .context("URL test timeout")
-            .into_io()?;
+            .map_err(map_io_error)?;
 
             let stream = match stream {
                 Ok(s) => s.io,

@@ -18,7 +18,7 @@ use tokio::sync::OnceCell;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
-    proxy::{Connected, ConnectedDatagram, ConnectedStream},
+    proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
     session::{ProxyName, Session, SocksAddr},
 };
 
@@ -181,9 +181,7 @@ impl Handler {
             load_key_file(state_file, BadFormatBehavior::Error)
                 .await
                 .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to initialize tailscale key state: {e}"
-                    ))
+                    ts_error("failed to initialize tailscale key state", e)
                 })?
         } else {
             // ephemeral: false but no state_dir — identity is in-memory only
@@ -214,7 +212,7 @@ impl Handler {
 
         if let Some(control_url) = self.opts.control_url.as_ref() {
             config.control_server_url = control_url.parse().map_err(|e| {
-                io::Error::other(format!("invalid tailscale control-url: {e}"))
+                ProxyError::InvalidUrl(format!("tailscale control-url: {e}"))
             })?;
         }
 
@@ -231,9 +229,7 @@ impl Handler {
             ::tailscale::Device::new(&config, self.opts.auth_key.clone())
                 .await
                 .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to initialize tailscale-rs device: {e}"
-                    ))
+                    ts_error("failed to initialize tailscale-rs device", e)
                 })?,
         ))
     }
@@ -277,18 +273,21 @@ impl OutboundHandler for Handler {
                     .resolve(host, false)
                     .await
                     .map_err(map_io_error)?
-                    .ok_or_else(|| io::Error::other("no dns result"))?,
+                    .ok_or(ProxyError::TargetResolution)?,
             },
         };
         let s = device
             .tcp_connect((remote_ip, sess.destination.port()).into())
             .await
             .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to connect over tailscale-rs to {}:{}: {e}",
-                    remote_ip,
-                    sess.destination.port()
-                ))
+                ts_error(
+                    format!(
+                        "failed to connect over tailscale-rs to {}:{}",
+                        remote_ip,
+                        sess.destination.port()
+                    ),
+                    e,
+                )
             })?;
 
         Ok(Connected::new(Box::new(s), self))
@@ -305,28 +304,30 @@ impl OutboundHandler for Handler {
             // binding wrong family
             SocksAddr::Ip(addr) if addr.is_ipv6() => {
                 device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                    io::Error::other(format!(
+                    ts_error(
                         "failed to fetch tailscale ipv6 address for ipv6 \
-                         destination: {e}"
-                    ))
+                         destination",
+                        e,
+                    )
                 })?
             }
             SocksAddr::Ip(_) => {
                 device.ipv4_addr().await.map(IpAddr::V4).map_err(|e| {
-                    io::Error::other(format!(
+                    ts_error(
                         "failed to fetch tailscale ipv4 address for ipv4 \
-                         destination: {e}"
-                    ))
+                         destination",
+                        e,
+                    )
                 })?
             }
             // Domain destination: v4-first with v6 fallback is appropriate
             SocksAddr::Domain(..) => match device.ipv4_addr().await {
                 Ok(ip) => IpAddr::V4(ip),
-                Err(_) => device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to fetch tailscale address: {e}"
-                    ))
-                })?,
+                Err(_) => {
+                    device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
+                        ts_error("failed to fetch tailscale address", e)
+                    })?
+                }
             },
         };
         let port = rand::random_range(49152u16..=u16::MAX);
@@ -334,9 +335,10 @@ impl OutboundHandler for Handler {
             .udp_bind((local_ip, port).into())
             .await
             .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to bind tailscale udp socket on {local_ip}: {e}"
-                ))
+                ts_error(
+                    format!("failed to bind tailscale udp socket on {local_ip}"),
+                    e,
+                )
             })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
@@ -569,10 +571,56 @@ fn node_status(
 
 impl crate::proxy::ProxyStream for ::tailscale::netstack::TcpStream {}
 
+/// A tailscale-rs error with what was being done.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}: {source}")]
+struct TailscaleError {
+    what: String,
+    source: ::tailscale::Error,
+}
+
+fn ts_error(what: impl Into<String>, source: ::tailscale::Error) -> io::Error {
+    use ::tailscale::Error as E;
+    let kind = match source {
+        E::AuthKeyRejected => {
+            return ProxyError::AuthenticationFailed(
+                "tailscale auth key rejected".into(),
+            )
+            .into();
+        }
+        E::Timeout => io::ErrorKind::TimedOut,
+        E::ConnectionReset => io::ErrorKind::ConnectionReset,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        TailscaleError {
+            what: what.into(),
+            source,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Handler, HandlerOptions};
-    use crate::proxy::{OutboundHandler, PlainProxyAPIResponse};
+    use super::{Handler, HandlerOptions, ts_error};
+    use crate::{
+        common::errors::FailureReason,
+        proxy::{OutboundHandler, PlainProxyAPIResponse},
+    };
+
+    #[test]
+    fn tailscale_failures_keep_their_reason() {
+        use ::tailscale::Error as E;
+        let cases = [
+            (E::AuthKeyRejected, FailureReason::AuthenticationFailed),
+            (E::Timeout, FailureReason::Timeout),
+            (E::KeyFileRead, FailureReason::Other),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(FailureReason::of(&ts_error("dial", err)), expected);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     use std::net::SocketAddr;

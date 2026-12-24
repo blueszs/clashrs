@@ -25,10 +25,15 @@ impl FailureReason {
             if let Some(reason) = reason_of(err) {
                 return reason;
             }
-            next = match err.downcast_ref::<io::Error>() {
+            next = if let Some(err) = err.downcast_ref::<io::Error>() {
                 // `io::Error::source` skips the wrapped error itself.
-                Some(err) => err.get_ref().map(|inner| inner as _),
-                None => err.source(),
+                err.get_ref().map(|inner| inner as _)
+            } else if let Some(err) = err.downcast_ref::<std::sync::Arc<io::Error>>()
+            {
+                // A dial error shared by every waiter of one dial.
+                Some(err.as_ref())
+            } else {
+                err.source()
             };
         }
         Self::Other
@@ -46,6 +51,29 @@ impl FailureReason {
             Self::Other => io::ErrorKind::Other,
         }
     }
+}
+
+/// TUIC's forked quinn has the same error types under another crate.
+macro_rules! quic_reason {
+    ($quinn:ident, $err:expr) => {{
+        use $quinn::ConnectionError;
+        // TLS alerts travel as QUIC CRYPTO_ERROR codes 0x100..=0x1ff.
+        let is_crypto = |code: $quinn::TransportErrorCode| {
+            (0x100..=0x1ff).contains(&u64::from(code))
+        };
+        match $err {
+            ConnectionError::TimedOut => Some(FailureReason::Timeout),
+            ConnectionError::TransportError(err) if is_crypto(err.code) => {
+                Some(FailureReason::TlsFailed)
+            }
+            ConnectionError::ConnectionClosed(close)
+                if is_crypto(close.error_code) =>
+            {
+                Some(FailureReason::TlsFailed)
+            }
+            _ => None,
+        }
+    }};
 }
 
 fn reason_of(err: &(dyn Error + 'static)) -> Option<FailureReason> {
@@ -71,7 +99,11 @@ fn reason_of(err: &(dyn Error + 'static)) -> Option<FailureReason> {
         return Some(FailureReason::TlsFailed);
     }
     if let Some(err) = err.downcast_ref::<quinn::ConnectionError>() {
-        return quic_reason(err);
+        return quic_reason!(quinn, err);
+    }
+    #[cfg(feature = "tuic")]
+    if let Some(err) = err.downcast_ref::<wind_quinn::ConnectionError>() {
+        return quic_reason!(wind_quinn, err);
     }
     if let Some(err) = err.downcast_ref::<hickory_net::NetError>() {
         return dns_reason(err);
@@ -81,24 +113,6 @@ fn reason_of(err: &(dyn Error + 'static)) -> Option<FailureReason> {
         return ssh_reason(err);
     }
     None
-}
-
-fn quic_reason(err: &quinn::ConnectionError) -> Option<FailureReason> {
-    // TLS alerts travel as QUIC CRYPTO_ERROR codes 0x100..=0x1ff.
-    let is_crypto =
-        |code: quinn::TransportErrorCode| (0x100..=0x1ff).contains(&u64::from(code));
-    match err {
-        quinn::ConnectionError::TimedOut => Some(FailureReason::Timeout),
-        quinn::ConnectionError::TransportError(err) if is_crypto(err.code) => {
-            Some(FailureReason::TlsFailed)
-        }
-        quinn::ConnectionError::ConnectionClosed(close)
-            if is_crypto(close.error_code) =>
-        {
-            Some(FailureReason::TlsFailed)
-        }
-        _ => None,
-    }
 }
 
 fn dns_reason(err: &hickory_net::NetError) -> Option<FailureReason> {
@@ -162,12 +176,16 @@ pub enum ProxyError {
     Resolve(String),
     #[error("{0} is not supported")]
     Unsupported(String),
+    /// Options that cannot work, found when a proxy is set up or dialed.
     #[error("invalid config: {0}")]
     InvalidConfig(String),
     #[error("{0} cancelled")]
     Cancelled(&'static str),
     #[error("no outbound selected")]
     NoOutbound,
+    /// A group with no member to use.
+    #[error("no proxy available in {0}")]
+    NoProxy(String),
     #[error("REJECT")]
     Rejected,
 }
@@ -180,6 +198,7 @@ impl ProxyError {
             Self::General(_)
             | Self::InvalidUrl(_)
             | Self::NoOutbound
+            | Self::NoProxy(_)
             | Self::Unsupported(_)
             | Self::InvalidConfig(_)
             | Self::Rejected => None,
@@ -257,15 +276,6 @@ macro_rules! print_and_exit {
         eprintln!($($arg)*);
         std::process::exit(1);
     }};
-}
-
-pub trait IntoIoResultExt<T> {
-    fn into_io(self) -> std::io::Result<T>;
-}
-impl<T: Send + Sync> IntoIoResultExt<T> for anyhow::Result<T> {
-    fn into_io(self) -> std::io::Result<T> {
-        self.map_err(map_io_error)
-    }
 }
 
 #[cfg(test)]

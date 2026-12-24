@@ -1,6 +1,5 @@
 use std::{collections::VecDeque, ops::Range};
 
-use anyhow::Context;
 use rand::seq::SliceRandom;
 
 const MIN_PORT: u16 = 1025;
@@ -20,8 +19,13 @@ impl PortPool {
 
     /// Requests a free port from the pool. An error is returned if none is
     /// available (exhausted max capacity).
-    pub fn next(&mut self) -> anyhow::Result<u16> {
-        self.0.pop_front().context("virtual port pool is exhausted")
+    pub fn next(&mut self) -> std::io::Result<u16> {
+        self.0.pop_front().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "virtual port pool is exhausted",
+            )
+        })
     }
 
     /// Releases a port back into the pool.

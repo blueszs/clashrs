@@ -1,4 +1,4 @@
-use crate::common::socket_mark::SocketMark;
+use crate::{common::socket_mark::SocketMark, proxy::ProxyError};
 use std::{
     fmt::Debug,
     io,
@@ -229,10 +229,8 @@ impl UdpHop {
 /// to an Instant.
 fn first_hop_at(interval: Duration) -> io::Result<Instant> {
     Instant::now().checked_add(interval).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("hop interval too large: {interval:?}"),
-        )
+        ProxyError::InvalidConfig(format!("hop interval too large: {interval:?}"))
+            .into()
     })
 }
 

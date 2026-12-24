@@ -5,21 +5,16 @@ use super::{
     OutboundType, PlainProxyAPIResponse, ProxyInfo, utils::RemoteConnector,
 };
 use crate::{
-    Error,
     app::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, same_binding},
     },
-    common::{
-        errors::{map_io_error, new_io_error},
-        io::Guarded,
-    },
+    common::{errors::map_io_error, io::Guarded},
     impl_default_connector,
-    proxy::{Connected, ConnectedDatagram, ConnectedStream},
+    proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
     session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use futures::TryFutureExt;
 use ipnet::IpNet;
 use rand::seq::IndexedRandom;
 use std::{
@@ -114,7 +109,7 @@ impl Handler {
         &self,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<Arc<Inner>, Error> {
+    ) -> io::Result<Arc<Inner>> {
         let mut current = self.inner.lock().await;
         if let Some((inner, iface)) = current.as_ref()
             && same_binding(iface.as_ref(), sess.iface.as_ref())
@@ -128,7 +123,7 @@ impl Handler {
             self.build_inner(resolver, sess),
         )
         .await
-        .map_err(|_| new_io_error("timed out setting up the wireguard tunnel"))?;
+        .map_err(|_| ProxyError::Timeout("setting up the wireguard tunnel"))?;
         let inner = Arc::new(inner?);
         if let Some((old, _)) = current.replace((inner.clone(), sess.iface.clone()))
         {
@@ -145,16 +140,14 @@ impl Handler {
         &self,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<Inner, Error> {
+    ) -> io::Result<Inner> {
         let recv_pair = tokio::sync::mpsc::channel(1024);
         let send_pair = tokio::sync::mpsc::channel(1024);
         let server_ip = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
             .await
             .map_err(map_io_error)?
-            .ok_or(new_io_error(
-                format!("invalid remote server: {}", self.opts.server).as_str(),
-            ))?;
+            .ok_or_else(|| ProxyError::Resolve(self.opts.server.clone()))?;
         let allowed_ips = self
             .opts
             .allowed_ips
@@ -163,7 +156,9 @@ impl Handler {
                 ips.iter()
                     .map(|ip| {
                         ip.parse::<IpNet>().map_err(|e| {
-                            new_io_error(format!("invalid allowed ip: {e}").as_str())
+                            ProxyError::InvalidConfig(format!(
+                                "invalid allowed ip {ip}: {e}"
+                            ))
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -192,8 +187,7 @@ impl Handler {
             connector,
             sess,
         )
-        .await
-        .map_err(map_io_error)?;
+        .await?;
 
         let dialer_chain = std::mem::take(&mut wg.dialer_chain);
         let wg_handle = tokio::spawn(async move {
@@ -272,10 +266,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        let inner = self
-            .initialize_inner(resolver.clone(), sess)
-            .await
-            .map_err(map_io_error)?;
+        let inner = self.initialize_inner(resolver.clone(), sess).await?;
 
         let ip = if self.opts.remote_dns_resolve
             && sess.destination.is_domain()
@@ -295,7 +286,7 @@ impl OutboundHandler for Handler {
                     &sess.destination.host(),
                     (
                         server.parse::<IpAddr>().map_err(|_| {
-                            new_io_error(format!(
+                            ProxyError::InvalidConfig(format!(
                                 "invalid wireguard dns server: {server}"
                             ))
                         })?,
@@ -304,13 +295,13 @@ impl OutboundHandler for Handler {
                         .into(),
                 )
                 .await
-                .ok_or(new_io_error("invalid remote address"))?
+                .ok_or(ProxyError::TargetResolution)?
         } else {
             resolver
                 .resolve(&sess.destination.host(), false)
-                .map_err(map_io_error)
-                .await?
-                .ok_or(new_io_error("invalid remote address"))?
+                .await
+                .map_err(map_io_error)?
+                .ok_or(ProxyError::TargetResolution)?
         };
 
         let remote = (ip, sess.destination.port()).into();
@@ -327,10 +318,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        let inner = self
-            .initialize_inner(resolver.clone(), sess)
-            .await
-            .map_err(map_io_error)?;
+        let inner = self.initialize_inner(resolver.clone(), sess).await?;
 
         let chain = inner.dialer_chain.clone();
         let socket = inner

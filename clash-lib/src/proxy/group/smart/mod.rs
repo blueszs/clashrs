@@ -571,13 +571,11 @@ impl Handler {
         if tried.is_empty() {
             let error = SmartError::NoProxy;
             error.log_error();
-            Err(io::Error::other("no available proxy in smart group"))
+            Err(io::Error::other(error))
         } else {
             let error = SmartError::AllProxiesFailed(tried.into_iter().collect());
             error.log_error();
-            Err(io::Error::other(format!(
-                "smart proxy selection failed after {retries} retries"
-            )))
+            Err(io::Error::other(error))
         }
     }
 

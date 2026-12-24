@@ -4,7 +4,6 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::map_io_error,
     proxy::datagram::{ChannelDatagram, UdpPacket},
     session::SocksAddr,
 };
@@ -43,34 +42,31 @@ pub fn new_datagram(
                         let peer_ip = super::resolve_peer(&device, &domain).await;
                         let ip = match peer_ip {
                             Some(ip) => ip,
-                            None => match resolver
-                                .resolve_v4(&domain, false)
-                                .await
-                                .map_err(map_io_error)
-                            {
-                                Ok(Some(ip)) => IpAddr::V4(ip),
-                                _ => match resolver
-                                    .resolve_v6(&domain, false)
-                                    .await
-                                    .map_err(map_io_error)
-                                {
-                                    Ok(Some(ip)) => IpAddr::V6(ip),
-                                    Ok(None) => {
-                                        tracing::warn!(
-                                            "tailscale udp resolve returned no \
-                                             result for {domain}"
-                                        );
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "tailscale udp resolve failed for \
-                                             {domain}: {err}"
-                                        );
-                                        continue;
-                                    }
-                                },
-                            },
+                            None => {
+                                match resolver.resolve_v4(&domain, false).await {
+                                    Ok(Some(ip)) => IpAddr::V4(ip),
+                                    _ => match resolver
+                                        .resolve_v6(&domain, false)
+                                        .await
+                                    {
+                                        Ok(Some(ip)) => IpAddr::V6(ip),
+                                        Ok(None) => {
+                                            tracing::warn!(
+                                                "tailscale udp resolve returned no \
+                                                 result for {domain}"
+                                            );
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "tailscale udp resolve failed for \
+                                                 {domain}: {err}"
+                                            );
+                                            continue;
+                                        }
+                                    },
+                                }
+                            }
                         };
                         (ip, port).into()
                     }

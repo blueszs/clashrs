@@ -3,12 +3,11 @@ pub(crate) mod types;
 
 use crate::{
     common::tls::{DefaultTlsVerifier, build_tls_client_config},
-    proxy::{self, ConnectedDatagram, ConnectedStream},
+    proxy::{self, ConnectedDatagram, ConnectedStream, ProxyError},
 };
-use anyhow::Result;
 use async_trait::async_trait;
 
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use wind_core::AppContext;
 use wind_quinn::VarInt;
 use wind_tuic::quinn::outbound::{
@@ -80,7 +79,7 @@ pub struct Handler {
     /// Shared with the Wind outbound; cancelling it on drop stops the
     /// reconnect supervisor and closes the connection.
     ctx: Arc<AppContext>,
-    outbound: DialCache<Connected>,
+    outbound: DialCache<Connected, Arc<io::Error>>,
 }
 
 /// An outbound and its context.
@@ -130,10 +129,9 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
-        self.do_connect_stream(sess, resolver).await.map_err(|e| {
-            tracing::error!("{:?}", e);
-            std::io::Error::other(e.to_string())
-        })
+        self.do_connect_stream(sess, resolver)
+            .await
+            .inspect_err(|e| tracing::error!("{:?}", e))
     }
 
     async fn connect_datagram(
@@ -141,10 +139,9 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        self.do_connect_datagram(sess, resolver).await.map_err(|e| {
-            tracing::error!("{:?}", e);
-            std::io::Error::other(e.to_string())
-        })
+        self.do_connect_datagram(sess, resolver)
+            .await
+            .inspect_err(|e| tracing::error!("{:?}", e))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -192,15 +189,19 @@ impl Handler {
         ctx: Arc<AppContext>,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<Arc<TuicOutbound>> {
-        anyhow::ensure!(
-            !opts.heartbeat_interval.is_zero(),
-            "TUIC heartbeat interval must be positive"
-        );
-        anyhow::ensure!(
-            !opts.gc_interval.is_zero(),
-            "TUIC GC interval must be positive"
-        );
+    ) -> io::Result<Arc<TuicOutbound>> {
+        if opts.heartbeat_interval.is_zero() {
+            return Err(ProxyError::InvalidConfig(
+                "TUIC heartbeat interval must be positive".into(),
+            )
+            .into());
+        }
+        if opts.gc_interval.is_zero() {
+            return Err(ProxyError::InvalidConfig(
+                "TUIC GC interval must be positive".into(),
+            )
+            .into());
+        }
         let verifier =
             Arc::new(DefaultTlsVerifier::new(None, opts.skip_cert_verify));
         let mut crypto = build_tls_client_config(
@@ -208,8 +209,7 @@ impl Handler {
             opts.tls_cert.as_deref(),
             opts.tls_key.as_deref(),
             None,
-        )
-        .map_err(|e| anyhow::anyhow!("tuic TLS: {e}"))?;
+        )?;
         // TODO(error-handling) if alpn not match the following error will be
         // throw: aborted by peer: the cryptographic handshake failed: error
         // 120: peer doesn't support any known protocol
@@ -311,12 +311,12 @@ impl Handler {
             TuicOutbound::new(ctx, wind_opts),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("TUIC connect timed out"))?
-        .map_err(|e| anyhow::anyhow!("TUIC connect: {e}"))?;
+        .map_err(|_| ProxyError::Timeout("TUIC connect"))?
+        .map_err(|e| WindError("TUIC connect", e))?;
         outbound
             .start_poll()
             .await
-            .map_err(|e| anyhow::anyhow!("TUIC poll: {e}"))?;
+            .map_err(|e| WindError("TUIC poll", e))?;
         Ok(Arc::new(outbound))
     }
 
@@ -325,7 +325,7 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
-    ) -> Result<Connected> {
+    ) -> io::Result<Connected> {
         self.outbound
             .get_or_dial(
                 sess.iface.as_ref(),
@@ -344,19 +344,19 @@ impl Handler {
                         sess,
                     )
                     .await
-                    .map_err(|e| format!("{e:#}"))?;
+                    .map_err(Arc::new)?;
                     Ok(Connected { outbound, ctx })
                 },
             )
             .await
-            .map_err(anyhow::Error::msg)
+            .map_err(|e| io::Error::new(e.kind(), e))
     }
 
     async fn do_connect_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> Result<ConnectedStream> {
+    ) -> io::Result<ConnectedStream> {
         let Connected { outbound, .. } = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
@@ -364,8 +364,8 @@ impl Handler {
             outbound.connect_tcp(&dest),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("TUIC stream connect timed out"))?
-        .map_err(|e| anyhow::anyhow!("TUIC stream connect: {e}"))?;
+        .map_err(|_| ProxyError::Timeout("TUIC stream connect"))?
+        .map_err(|e| WindError("TUIC stream connect", e))?;
         Ok(proxy::Connected::new(Box::new(io), self))
     }
 
@@ -373,10 +373,33 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> Result<ConnectedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
         let quic_udp = datagram::new_datagram(outbound, ctx, sess);
         Ok(proxy::Connected::new(Box::new(quic_udp), self))
+    }
+}
+
+/// Wind's `eyre::Report` with what failed, keeping its cause chain reachable.
+#[derive(Debug)]
+struct WindError(&'static str, wind_tuic::Error);
+
+impl std::fmt::Display for WindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {:#}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for WindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let err: &(dyn std::error::Error + Send + Sync + 'static) = &*self.1;
+        Some(err)
+    }
+}
+
+impl From<WindError> for io::Error {
+    fn from(err: WindError) -> Self {
+        io::Error::other(err)
     }
 }
 
@@ -401,6 +424,17 @@ mod tests {
         },
         session::{Session, SocksAddr as ClashSocksAddr},
     };
+
+    #[test]
+    fn wind_errors_keep_their_reason() {
+        use crate::common::errors::FailureReason;
+        let err: io::Error = WindError(
+            "TUIC connect",
+            eyre::Report::new(wind_quinn::ConnectionError::TimedOut),
+        )
+        .into();
+        assert_eq!(FailureReason::of(&err), FailureReason::Timeout);
+    }
 
     fn gen_options(port: u16) -> anyhow::Result<HandlerOptions> {
         gen_options_with(port, "127.0.0.1", "127.0.0.1")
