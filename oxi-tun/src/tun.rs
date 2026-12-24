@@ -3,6 +3,7 @@
 use std::{io, sync::Arc};
 
 use futures::FutureExt;
+use network_interface::NetworkInterface;
 use tokio::{
     sync::{Mutex, oneshot},
     task::{JoinHandle, spawn_blocking},
@@ -12,10 +13,13 @@ use tracing::{error, info};
 
 #[cfg(unix)]
 use crate::device::ExternalDevice;
+#[cfg(windows)]
+use crate::routes::windows::{SystemDns, configure_dns, set_dns};
 use crate::{
     Error, HandlerFactory, NetworkBindings, TunOptions,
     device::{self, Opened},
     forward::run,
+    routes::AutoRoute,
 };
 
 /// Registration stays active through route cleanup. Each forwarding task
@@ -115,13 +119,18 @@ impl<H: TunHost> Tun<H> {
         }
 
         let (ready, started) = oneshot::channel();
-        let cancel = CancellationToken::new();
-        let rollback = cancel.clone().drop_guard();
+        // Only dropping the start waiter cancels the parent. A normal stop
+        // must not roll back a reused adapter's committed DNS settings.
+        let starting = CancellationToken::new();
+        let cancel = starting.child_token();
+        let rollback = starting.clone().drop_guard();
         let owner = state.insert(LifecycleTask {
             task: tokio::spawn(lifecycle(
                 driver,
                 self.cfg.clone(),
                 cancel.clone(),
+                #[cfg(windows)]
+                starting,
                 ready,
             )),
             cancel,
@@ -150,29 +159,58 @@ impl<H: TunHost> Tun<H> {
 }
 
 // The system driver and in-memory tests share the same ownership and ordering.
-trait Driver: Send + 'static {
+trait PolicyDriver {
+    type Routes: Send;
+    #[cfg(windows)]
+    type StrictRoute: Send;
+
+    fn interface(&self, name: &str) -> io::Result<NetworkInterface> {
+        crate::routes::tun_interface(name)
+    }
+    fn routes(
+        &mut self,
+        cfg: &Arc<TunOptions>,
+        iface: Option<&NetworkInterface>,
+    ) -> io::Result<Option<Self::Routes>>;
+    #[cfg(windows)]
+    fn set_dns(
+        &self,
+        cfg: &TunOptions,
+        iface: &NetworkInterface,
+        created: bool,
+    ) -> io::Result<Option<SystemDns>> {
+        configure_dns(cfg, iface, created)
+    }
+    #[cfg(windows)]
+    fn restore_dns(&self, previous: SystemDns) {
+        previous.restore(set_dns);
+    }
+    #[cfg(windows)]
+    fn install_strict_route(
+        &mut self,
+        cfg: &TunOptions,
+        index: u32,
+    ) -> io::Result<Self::StrictRoute>;
+}
+
+trait Driver: PolicyDriver + Send + 'static {
     type Device: Send + Sync + 'static;
     type Registration: Send + 'static;
 
-    fn open(
-        &mut self,
-        cfg: &TunOptions,
-    ) -> Result<Opened<Self::Registration, Self::Device>, Error>;
+    fn open(&mut self, cfg: &TunOptions) -> Result<Opened<Self::Device>, Error>;
+    fn register(&self, index: u32) -> Self::Registration;
     fn forward(
         &mut self,
         device: &Self::Device,
         cancel: CancellationToken,
     ) -> impl Future<Output = Result<(), Error>> + Send + 'static;
-    fn clean_routes(&mut self, cfg: &TunOptions) -> io::Result<()>;
 
     #[cfg(windows)]
-    type Policy: Send + 'static;
+    fn close(&self, device: &Self::Device) -> io::Result<()>;
     #[cfg(windows)]
-    fn install(&mut self, cfg: &TunOptions, index: u32) -> io::Result<Self::Policy>;
-    #[cfg(windows)]
-    fn close(&mut self, device: &Self::Device) -> io::Result<()>;
-    #[cfg(windows)]
-    fn wait_until_removed(&mut self, cfg: &TunOptions) -> bool;
+    fn wait_until_removed(&self, cfg: &TunOptions) -> bool {
+        device::wait_until_removed(cfg)
+    }
 }
 
 struct System<H> {
@@ -183,21 +221,45 @@ struct System<H> {
     previous_fd: Option<ExternalDevice>,
 }
 
+impl<H: TunHost> PolicyDriver for System<H> {
+    type Routes = AutoRoute;
+    #[cfg(windows)]
+    type StrictRoute = crate::strict_route::StrictRoute;
+
+    fn routes(
+        &mut self,
+        cfg: &Arc<TunOptions>,
+        iface: Option<&NetworkInterface>,
+    ) -> io::Result<Option<AutoRoute>> {
+        AutoRoute::install(cfg, iface)
+    }
+
+    #[cfg(windows)]
+    fn install_strict_route(
+        &mut self,
+        cfg: &TunOptions,
+        index: u32,
+    ) -> io::Result<Self::StrictRoute> {
+        Self::StrictRoute::install(index, cfg)
+    }
+}
+
 impl<H: TunHost> Driver for System<H> {
     type Device = Arc<tun_rs::AsyncDevice>;
-    #[cfg(windows)]
-    type Policy = crate::strict_route::Policy;
     type Registration = H::Registration;
 
-    fn open(&mut self, cfg: &TunOptions) -> Result<Opened<H::Registration>, Error> {
+    fn open(&mut self, cfg: &TunOptions) -> Result<Opened, Error> {
         device::open_device(
-            |index| self.host.register(index),
             cfg,
             #[cfg(unix)]
             &self.retained_fd,
             #[cfg(unix)]
             self.previous_fd.take().as_ref(),
         )
+    }
+
+    fn register(&self, index: u32) -> Self::Registration {
+        self.host.register(index)
     }
 
     fn forward(
@@ -213,23 +275,130 @@ impl<H: TunHost> Driver for System<H> {
         )
     }
 
-    fn clean_routes(&mut self, cfg: &TunOptions) -> io::Result<()> {
-        crate::routes::maybe_routes_clean_up(cfg)
-    }
-
     #[cfg(windows)]
-    fn install(&mut self, cfg: &TunOptions, index: u32) -> io::Result<Self::Policy> {
-        Self::Policy::install(index, cfg)
-    }
-
-    #[cfg(windows)]
-    fn close(&mut self, device: &Self::Device) -> io::Result<()> {
+    fn close(&self, device: &Self::Device) -> io::Result<()> {
         tokio::runtime::Handle::current().block_on(device::close_device(device))
     }
+}
 
+struct Policies<D: Driver> {
+    receiving: Option<D::Registration>,
+    auto_route: Option<D::Routes>,
     #[cfg(windows)]
-    fn wait_until_removed(&mut self, cfg: &TunOptions) -> bool {
-        device::wait_until_removed(cfg)
+    system_dns: Option<SystemDns>,
+    #[cfg(windows)]
+    strict_route: Option<D::StrictRoute>,
+}
+
+impl<D: Driver> Policies<D> {
+    fn new() -> Self {
+        Self {
+            receiving: None,
+            auto_route: None,
+            #[cfg(windows)]
+            system_dns: None,
+            #[cfg(windows)]
+            strict_route: None,
+        }
+    }
+
+    fn install(
+        &mut self,
+        driver: &mut D,
+        cfg: &Arc<TunOptions>,
+        opened: &Opened<D::Device>,
+        stopping: &CancellationToken,
+    ) -> io::Result<()> {
+        let check = || {
+            if stopping.is_cancelled() {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let routes = opened.created && AutoRoute::enabled(cfg);
+        #[cfg(windows)]
+        let dns = routes || cfg.dns_mode.is_some();
+        #[cfg(not(windows))]
+        let dns = false;
+        let mut index = opened.index;
+        if let Some(name) = &opened.name {
+            let iface = (routes || dns || index.is_none())
+                .then(|| driver.interface(name))
+                .transpose()?;
+            if let Some(iface) = &iface {
+                if iface.index == 0 || index.is_some_and(|i| i != iface.index) {
+                    return Err(
+                        crate::HostError::InterfaceNotFound(name.clone()).into()
+                    );
+                }
+                index = Some(iface.index);
+            }
+            if opened.created {
+                check()?;
+                self.receiving = index.map(|i| driver.register(i));
+                check()?;
+                self.auto_route =
+                    driver.routes(cfg, iface.as_ref().filter(|_| routes))?;
+            }
+            #[cfg(windows)]
+            if let Some(iface) = iface.as_ref().filter(|_| dns) {
+                check()?;
+                self.system_dns = driver.set_dns(cfg, iface, opened.created)?;
+            }
+        }
+        if !opened.created {
+            check()?;
+            self.receiving = index.map(|i| driver.register(i));
+        }
+        #[cfg(windows)]
+        if cfg.strict_route {
+            check()?;
+            let index = index.ok_or(io::ErrorKind::NotFound)?;
+            self.strict_route = Some(driver.install_strict_route(cfg, index)?);
+        }
+        Ok(())
+    }
+
+    fn release(
+        self,
+        driver: D,
+        opened: Opened<D::Device>,
+        #[cfg(windows)] cfg: &TunOptions,
+        #[cfg(windows)] pending: Option<Arc<str>>,
+        #[cfg(windows)] abandoned: bool,
+        _forwarding: bool,
+    ) {
+        #[cfg(windows)]
+        {
+            drop(self.strict_route);
+            if (!_forwarding || abandoned)
+                && let Some(previous) = self.system_dns
+            {
+                driver.restore_dns(previous);
+            }
+            if _forwarding && let Err(e) = driver.close(&opened.device) {
+                error!("failed to close TUN device: {e}");
+            }
+        }
+        drop(opened.device);
+        #[cfg(target_os = "freebsd")]
+        if let Some(guard) = opened.creation
+            && _forwarding
+        {
+            guard.keep();
+        }
+        drop(self.auto_route);
+        #[cfg(windows)]
+        if opened.created
+            && driver.wait_until_removed(cfg)
+            && let Some(pending) = pending
+        {
+            device::clear_pending_removal(&pending);
+        }
+        drop(driver);
+        drop(self.receiving);
     }
 }
 
@@ -237,39 +406,33 @@ async fn lifecycle<D: Driver>(
     mut driver: D,
     cfg: TunOptions,
     cancel: CancellationToken,
+    #[cfg(windows)] starting: CancellationToken,
     ready: oneshot::Sender<()>,
 ) -> Result<(), Error> {
     // Never race a blocking operation against cancellation. An installed
     // policy and its device must be recovered together, even after
     // cancellation.
+    let cfg = Arc::new(cfg);
     let stopping = cancel.clone();
-    let (mut driver, cfg, opened, policy) = spawn_blocking(move || {
+    let (mut driver, cfg, opened, policies, installed) = spawn_blocking(move || {
         if stopping.is_cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
         let opened = driver.open(&cfg).inspect_err(log_init_error)?;
-        #[cfg(windows)]
-        let policy = if cfg.strict_route && !stopping.is_cancelled() {
-            opened
-                .index
-                .as_ref()
-                .map_err(|e| io::Error::new(e.kind(), Arc::clone(e)))
-                .and_then(|&index| driver.install(&cfg, index))
-                .map(Some)
-        } else {
-            Ok(None)
-        };
-        #[cfg(not(windows))]
-        let policy = Ok::<_, io::Error>(None::<()>);
-        Ok::<_, Error>((driver, cfg, opened, policy))
+        let mut policies = Policies::<D>::new();
+        let installed = policies
+            .install(&mut driver, &cfg, &opened, &stopping)
+            .map_err(Error::from)
+            .inspect_err(log_init_error);
+        Ok::<_, Error>((driver, cfg, opened, policies, installed))
     })
     .await
     .map_err(io::Error::other)??;
 
     let mut forwarding = false;
-    let (policy, result) = match policy {
-        Err(e) => (None, Err(e.into())),
-        Ok(policy) => {
+    let result = match installed {
+        Err(e) => Err(e),
+        Ok(()) => {
             let result = std::panic::AssertUnwindSafe(async {
                 if cancel.is_cancelled() {
                     return Ok(());
@@ -288,11 +451,10 @@ async fn lifecycle<D: Driver>(
             })
             .catch_unwind()
             .await;
-            let result = match result {
+            match result {
                 Ok(result) => result,
                 Err(_) => Err(Error::ForwardingPanicked),
-            };
-            (policy, result)
+            }
         }
     };
     // Publish exit before any await: start must join us throughout cleanup.
@@ -310,31 +472,17 @@ async fn lifecycle<D: Driver>(
         }
     }
     let cleanup = spawn_blocking(move || {
-        #[cfg(windows)]
-        {
-            drop(policy);
-            if forwarding && let Err(e) = driver.close(&opened.device) {
-                error!("failed to close TUN device: {e}");
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = policy;
-        drop(opened.device);
-        // Neither a reused adapter nor an external fd installed routes.
-        if opened.created {
-            if let Err(e) = driver.clean_routes(&cfg) {
-                error!("failed to clean up routes: {e}");
-            }
+        policies.release(
+            driver,
+            opened,
             #[cfg(windows)]
-            if driver.wait_until_removed(&cfg)
-                && let Some(pending) = pending
-            {
-                device::clear_pending_removal(&pending);
-            }
-        }
-        // After Tun is dropped the driver may own the last retained fd.
-        drop(driver);
-        drop(opened.receiving);
+            &cfg,
+            #[cfg(windows)]
+            pending,
+            #[cfg(windows)]
+            starting.is_cancelled(),
+            forwarding,
+        );
     })
     .await;
     if let Err(e) = cleanup {

@@ -12,13 +12,13 @@ use windows::{
     core::{GUID, PCWSTR, PWSTR, w},
 };
 
-pub struct Policy(HANDLE);
+pub struct StrictRoute(HANDLE);
 
 // The dynamic engine is an OS handle without thread affinity. Only the owning
 // task closes it.
-unsafe impl Send for Policy {}
+unsafe impl Send for StrictRoute {}
 
-impl Drop for Policy {
+impl Drop for StrictRoute {
     fn drop(&mut self) {
         // Closing the session removes all its filters, including after a
         // partial install.
@@ -96,7 +96,7 @@ fn ipv6_destination(mask: &mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     )
 }
 
-impl Policy {
+impl StrictRoute {
     pub fn install(index: u32, cfg: &TunOptions) -> io::Result<Self> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
@@ -318,6 +318,36 @@ fn add_policy_filters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_filter_failure_stops_the_installation() -> io::Result<()> {
+        let cfg = TunOptions {
+            intercept_dns: true,
+            ..Default::default()
+        };
+        let app = FWPM_FILTER_CONDITION0::default();
+        let mut total = 0;
+        add_policy_filters(42, &cfg, app, |_, _, _, _| {
+            total += 1;
+            Ok(())
+        })?;
+        assert!(total > 0);
+        for failure in 1..=total {
+            let mut attempts = 0;
+            let result = add_policy_filters(42, &cfg, app, |_, _, _, _| {
+                attempts += 1;
+                if attempts == failure {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            });
+            assert!(
+                result.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            );
+            assert_eq!(attempts, failure);
+        }
+        Ok(())
+    }
 
     #[test]
     fn ipv6_exceptions_yield_to_dns_protection() -> anyhow::Result<()> {

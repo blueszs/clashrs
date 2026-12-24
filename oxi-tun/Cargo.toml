@@ -38,6 +38,7 @@ tun-rs = { version = "2.8.19", features = ["wintun-embed"] }
 
 [target.'cfg(windows)'.dependencies]
 scopeguard = "1"
+winreg = "0.56"
 uuid = { version = "1", features = ["v4", "v5"] }
 windows = { version = "0.62", features = [
     "Win32_Networking_WinSock",

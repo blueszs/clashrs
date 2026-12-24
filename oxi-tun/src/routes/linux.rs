@@ -243,17 +243,7 @@ fn change_policy(
 
     if device.is_some() {
         remove_stale_rules();
-        for (i, entry) in entries.iter().enumerate() {
-            if let Err(error) = entry.add() {
-                for applied in entries[..i].iter().rev() {
-                    if let Err(e) = applied.del() {
-                        warn!("failed to roll back TUN policy: {e}");
-                    }
-                }
-                return Err(error);
-            }
-        }
-        Ok(())
+        install_entries(&entries, PolicyEntry::add, PolicyEntry::del)
     } else {
         let mut first_error = None;
         for entry in entries.iter().rev() {
@@ -263,6 +253,24 @@ fn change_policy(
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+fn install_entries(
+    entries: &[PolicyEntry],
+    mut add: impl FnMut(&PolicyEntry) -> io::Result<()>,
+    mut remove: impl FnMut(&PolicyEntry) -> io::Result<()>,
+) -> io::Result<()> {
+    for (i, entry) in entries.iter().enumerate() {
+        if let Err(error) = add(entry) {
+            for applied in entries[..i].iter().rev() {
+                if let Err(e) = remove(applied) {
+                    warn!("failed to roll back TUN policy: {e}");
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Whether `rule` is a unicast rule tagged as ours. (Multicast routing has
@@ -336,6 +344,39 @@ pub fn maybe_routes_clean_up(cfg: &TunOptions) -> io::Result<()> {
         change_policy(cfg, None)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_install_rolls_back_each_prior_entry_once_in_reverse() {
+    let entries = [
+        PolicyEntry::route_of(false, None, 7, 23456),
+        PolicyEntry::route_of(true, None, 7, 23456),
+        PolicyEntry::rule(false, 23456, "dport 53", dport_53),
+        PolicyEntry::rule(true, 23456, "dport 53", dport_53),
+    ];
+    for fail_at in 0..entries.len() {
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let result = install_entries(
+            &entries,
+            |entry| {
+                if added.len() == fail_at {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                added.push(entry.shown.clone());
+                Ok(())
+            },
+            |entry| {
+                removed.push(entry.shown.clone());
+                Err(io::ErrorKind::NotFound.into())
+            },
+        );
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(added.len(), fail_at);
+        added.reverse();
+        assert_eq!(removed, added);
+    }
 }
 
 #[cfg(test)]

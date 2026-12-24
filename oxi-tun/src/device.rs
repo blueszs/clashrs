@@ -24,32 +24,33 @@ impl PartialEq for ExternalDevice {
 }
 
 /// An open TUN device.
-pub struct Opened<G, D = Arc<tun_rs::AsyncDevice>> {
+pub struct Opened<D = Arc<tun_rs::AsyncDevice>> {
     pub device: D,
-    #[cfg(windows)]
-    pub index: Result<u32, Arc<std::io::Error>>,
+    pub index: Option<u32>,
+    /// External descriptors have no managed interface name.
+    pub name: Option<String>,
     /// Created by this process, so closing it removes it.
     pub created: bool,
-    /// Registered before any route leads into it.
-    pub receiving: Option<G>,
+    #[cfg(target_os = "freebsd")]
+    pub creation: Option<desktop::CreatedInterface>,
 }
 
-impl<G> Opened<G> {
+impl Opened {
     fn new(
         device: Arc<tun_rs::AsyncDevice>,
+        name: Option<String>,
         created: bool,
-        register: impl FnOnce(u32) -> G,
     ) -> Self {
         let index = interface_index(&device).inspect_err(|e| {
             tracing::warn!("cannot tell the TUN's interface index: {e}");
         });
-        let receiving = index.as_ref().ok().copied().map(register);
         Self {
             device,
-            #[cfg(windows)]
-            index: index.map_err(Arc::new),
+            index: index.ok().filter(|&i| i != 0),
+            name,
             created,
-            receiving,
+            #[cfg(target_os = "freebsd")]
+            creation: None,
         }
     }
 }
@@ -158,18 +159,17 @@ pub fn validate_device_id(device_id: &str) -> Result<(), Error> {
 
 /// Open (or create and set up) the TUN device configured in `cfg`.
 /// Run on the blocking pool, including any waits for interface changes.
-pub fn open_device<G>(
-    register: impl FnOnce(u32) -> G,
+pub fn open_device(
     cfg: &TunOptions,
     #[cfg(unix)] retained_fd: &std::sync::OnceLock<ExternalDevice>,
     #[cfg(unix)] previous_fd: Option<&ExternalDevice>,
-) -> Result<Opened<G>, Error> {
+) -> Result<Opened, Error> {
     match DeviceSource::parse(&cfg.device_id)? {
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
             if let Some(device) = retained_fd.get() {
-                return Ok(Opened::new(device.0.clone(), false, register));
+                return Ok(Opened::new(device.0.clone(), None, false));
             }
             let device =
                 match previous_fd.filter(|dev| dev.0.as_raw_fd() as u32 == fd) {
@@ -178,15 +178,15 @@ pub fn open_device<G>(
                 };
             Ok(Opened::new(
                 retained_fd.get_or_init(|| device).0.clone(),
+                None,
                 false,
-                register,
             ))
         }
         #[cfg(not(unix))]
         DeviceSource::Fd(fd) => {
-            open_fd(fd).map(|d| Opened::new(Arc::new(d), false, register))
+            open_fd(fd).map(|d| Opened::new(Arc::new(d), None, false))
         }
-        DeviceSource::Named(dev) => open_named(register, cfg, &dev),
+        DeviceSource::Named(dev) => open_named(cfg, &dev),
     }
 }
 
@@ -301,11 +301,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     target_os = "android",
     target_env = "ohos"
 ))]
-fn open_named<G>(
-    _register: impl FnOnce(u32) -> G,
-    _cfg: &TunOptions,
-    _dev: &NamedDevice,
-) -> Result<Opened<G>, Error> {
+fn open_named(_cfg: &TunOptions, _dev: &NamedDevice) -> Result<Opened, Error> {
     Err(Error::FdRequired)
 }
 
@@ -331,15 +327,14 @@ mod desktop {
     use tun_rs::DeviceBuilder;
 
     use super::{NamedDevice, Opened};
-    use crate::{Error, TunOptions, routes::maybe_add_routes};
+    use crate::{Error, TunOptions};
 
     /// Reuse the interface if it exists; otherwise create it, wait for the OS
-    /// to list it, and add the configured routes.
-    pub(super) fn open_named<G>(
-        register: impl FnOnce(u32) -> G,
+    /// to list it.
+    pub(super) fn open_named(
         cfg: &TunOptions,
         dev: &NamedDevice,
-    ) -> Result<Opened<G>, Error> {
+    ) -> Result<Opened, Error> {
         let name = dev.name.as_str();
         #[cfg(windows)]
         super::wait_for_pending_removal(name, super::wait_until_name_removed)?;
@@ -348,12 +343,12 @@ mod desktop {
             info!("tun device {} already exists, using it.", name);
             match builder(cfg, dev, false).build_async() {
                 Ok(device) => {
-                    // Adapters left by a previous process keep their own DNS
-                    // settings, so a profile that manages them updates them.
-                    #[cfg(windows)]
-                    crate::routes::configure_existing_dns(cfg, name)?;
                     info!("skipping route setup for existing tun {}", name);
-                    return Ok(Opened::new(Arc::new(device), false, register));
+                    return Ok(Opened::new(
+                        Arc::new(device),
+                        Some(name.to_owned()),
+                        false,
+                    ));
                 }
                 // It may be the adapter of a previous process, which Wintun
                 // is still removing: create a new one once it is gone.
@@ -376,31 +371,24 @@ mod desktop {
         info!("tun device {} does not exist, creating.", name);
         // Declared before the device so that, on an error below, the device
         // is closed first and the interface destroyed after it.
+        #[cfg(target_os = "freebsd")]
         let created = CreatedInterface::create(name)?;
         let device = Arc::new(build_new(cfg, dev)?);
         if let Err(e) = wait_until_visible(name) {
-            discard_created(cfg, device, ());
+            discard_created(cfg, device);
             return Err(e);
         }
-        let opened = Opened::new(device, true, register);
-        info!("setting up routes for tun {}", name);
-        if let Err(e) = maybe_add_routes(cfg, name) {
-            // Linux and FreeBSD undo a partial setup themselves; elsewhere
-            // the routes go away with the interface.
-            discard_created(cfg, opened.device, opened.receiving);
-            return Err(e.into());
-        }
-        created.keep();
+        let opened = Opened::new(device, Some(name.to_owned()), true);
+        #[cfg(target_os = "freebsd")]
+        let opened = Opened {
+            creation: Some(created),
+            ..opened
+        };
         Ok(opened)
     }
 
-    // Route installers roll back their own partial changes. Windows can
-    // still list the adapter after it has been closed.
-    fn discard_created<G>(
-        _cfg: &TunOptions,
-        device: Arc<tun_rs::AsyncDevice>,
-        receiving: G,
-    ) {
+    // Windows can still list the adapter after it has been closed.
+    fn discard_created(_cfg: &TunOptions, device: Arc<tun_rs::AsyncDevice>) {
         #[cfg(windows)]
         let pending = super::mark_pending_removal(_cfg);
         drop(device);
@@ -410,7 +398,6 @@ mod desktop {
         {
             super::clear_pending_removal(&pending);
         }
-        drop(receiving);
     }
 
     /// Linux: create the interface with TUN offload (IFF_VNET_HDR,
@@ -528,42 +515,29 @@ mod desktop {
     /// created up front. If setup fails before [`CreatedInterface::keep`],
     /// the guard destroys it again so no dangling interface is left behind.
     #[cfg(target_os = "freebsd")]
-    struct CreatedInterface<'a>(Option<&'a str>);
+    pub(crate) struct CreatedInterface(Option<String>);
 
     #[cfg(target_os = "freebsd")]
-    impl<'a> CreatedInterface<'a> {
-        fn create(name: &'a str) -> Result<Self, Error> {
+    impl CreatedInterface {
+        fn create(name: &str) -> Result<Self, Error> {
             crate::routes::ensure_tun_device(name)?;
-            Ok(Self(Some(name)))
+            Ok(Self(Some(name.to_owned())))
         }
 
-        fn keep(mut self) {
+        pub(crate) fn keep(mut self) {
             self.0 = None;
         }
     }
 
     #[cfg(target_os = "freebsd")]
-    impl Drop for CreatedInterface<'_> {
+    impl Drop for CreatedInterface {
         fn drop(&mut self) {
-            if let Some(name) = self.0
+            if let Some(name) = self.0.as_deref()
                 && let Err(e) = crate::routes::destroy_tun_device(name)
             {
                 tracing::warn!("{e}");
             }
         }
-    }
-
-    /// Other platforms create the interface as part of opening the device.
-    #[cfg(not(target_os = "freebsd"))]
-    struct CreatedInterface;
-
-    #[cfg(not(target_os = "freebsd"))]
-    impl CreatedInterface {
-        fn create(_name: &str) -> Result<Self, Error> {
-            Ok(Self)
-        }
-
-        fn keep(self) {}
     }
 }
 

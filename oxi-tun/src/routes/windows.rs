@@ -82,10 +82,58 @@ fn get_guid(iface: &NetworkInterface) -> io::Result<GUID> {
     }
 }
 
-pub(super) fn configure_dns(
+/// Only a reused adapter survives a failed start.
+pub(crate) struct SystemDns {
+    pub(crate) guid: GUID,
+    pub(crate) v4: String,
+    pub(crate) v6: Option<String>,
+}
+
+impl SystemDns {
+    pub(crate) fn restore(
+        self,
+        mut set: impl FnMut(GUID, u32, &str) -> io::Result<()>,
+    ) {
+        for (flags, names) in [(DNS_SETTING_IPV6, self.v6), (0, Some(self.v4))] {
+            if let Some(names) = names
+                && let Err(e) =
+                    set(self.guid, DNS_SETTING_NAMESERVER | flags, &names)
+            {
+                error!("failed to restore adapter DNS (flags {flags}): {e}");
+            }
+        }
+    }
+}
+
+// GetInterfaceDnsSettings requires zero input flags. Read the static IPv6
+// list separately so automatic DNS stays automatic after rollback.
+fn ipv6_dns_servers(guid: GUID) -> io::Result<String> {
+    use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+    let path = format!(
+        r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{{{guid:?}}}"
+    );
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(path)?;
+    match key.get_value("NameServer") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        value => value,
+    }
+}
+
+pub(crate) fn configure_dns(
     cfg: &TunOptions,
     iface: &NetworkInterface,
-) -> io::Result<()> {
+    created: bool,
+) -> io::Result<Option<SystemDns>> {
+    if !created
+        && !existing_dns_is_reachable(cfg, |ip| routes_to_interface(ip, iface.index))
+    {
+        warn!(
+            "keeping DNS on existing TUN {}: configured servers are not routed \
+             through the adapter",
+            iface.name
+        );
+        return Ok(None);
+    }
     let Some(mode) = &cfg.dns_mode else {
         // Legacy dns-hijack: point the adapter at an address that routes into
         // the TUN so the Windows resolver's queries are intercepted.
@@ -96,7 +144,7 @@ pub(super) fn configure_dns(
         {
             warn!("could not configure TUN DNS: {e}");
         }
-        return Ok(());
+        return Ok(None);
     };
     let mut v4 = String::new();
     let mut v6 = String::new();
@@ -112,14 +160,26 @@ pub(super) fn configure_dns(
         }
     }
     let guid = get_guid(iface)?;
-    if cfg.gateway_v6.is_none() {
-        return set_dns(guid, DNS_SETTING_NAMESERVER, &v4);
+    let dual = cfg.gateway_v6.is_some();
+    if created && !dual {
+        set_dns(guid, DNS_SETTING_NAMESERVER, &v4)?;
+        return Ok(None);
     }
-
-    let previous_v4 = ipv4_dns_servers(guid)?;
-    set_dual_stack_dns(&v4, &v6, &previous_v4, |flags, names| {
-        set_dns(guid, flags, names)
-    })
+    let previous = SystemDns {
+        guid,
+        v4: ipv4_dns_servers(guid)?,
+        v6: (dual && !created)
+            .then(|| ipv6_dns_servers(guid))
+            .transpose()?,
+    };
+    if dual {
+        set_dual_stack_dns(&v4, &v6, &previous.v4, |flags, names| {
+            set_dns(guid, flags, names)
+        })?;
+    } else {
+        set_dns(guid, DNS_SETTING_NAMESERVER, &v4)?;
+    }
+    Ok((!created).then_some(previous))
 }
 
 fn ipv4_dns_servers(guid: GUID) -> io::Result<String> {
@@ -160,7 +220,7 @@ fn set_dual_stack_dns(
     })
 }
 
-fn set_dns(guid: GUID, flags: u32, servers: &str) -> io::Result<()> {
+pub(crate) fn set_dns(guid: GUID, flags: u32, servers: &str) -> io::Result<()> {
     let mut names: Vec<u16> = servers.encode_utf16().chain(Some(0)).collect();
     let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,
@@ -294,6 +354,18 @@ mod tests {
     }
 
     #[test]
+    fn failed_ipv4_dns_update_does_not_touch_ipv6_or_attempt_restoration() {
+        let mut writes = Vec::new();
+        let result =
+            set_dual_stack_dns("198.18.0.2", "fd00::2", "", |flags, servers| {
+                writes.push((flags, servers.to_owned()));
+                Err(io::ErrorKind::PermissionDenied.into())
+            });
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(writes, [(DNS_SETTING_NAMESERVER, "198.18.0.2".to_owned())]);
+    }
+
+    #[test]
     fn failed_ipv6_dns_update_restores_static_or_automatic_ipv4_dns() {
         for previous in ["192.0.2.53,192.0.2.54", ""] {
             let mut ipv4 = previous.to_owned();
@@ -337,10 +409,6 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn native_dns_is_best_effort() -> anyhow::Result<()> {
-    assert!(
-        super::maybe_add_routes(&TunOptions::default(), "missing-test-interface")
-            .is_ok()
-    );
     let iface = NetworkInterface {
         index: u32::MAX,
         name: "missing-test-interface".into(),
@@ -353,11 +421,11 @@ fn native_dns_is_best_effort() -> anyhow::Result<()> {
         dns_routes: DnsRoutes::Udp53,
         ..Default::default()
     };
-    assert!(configure_dns(&cfg, &iface).is_ok());
+    assert!(configure_dns(&cfg, &iface, true).is_ok());
     cfg.dns_mode = Some(AdapterDns::Servers(vec![IpAddr::V4(Ipv4Addr::new(
         198, 18, 0, 2,
     ))]));
     cfg.gateway = "198.18.0.1/30".parse()?;
-    assert!(configure_dns(&cfg, &iface).is_err());
+    assert!(configure_dns(&cfg, &iface, true).is_err());
     Ok(())
 }
