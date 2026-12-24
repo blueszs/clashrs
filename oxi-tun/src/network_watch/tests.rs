@@ -17,16 +17,20 @@ impl LinkEvents for Channel {
 #[derive(Default)]
 struct Script {
     sources: VecDeque<io::Result<Channel>>,
+    open_delay: Duration,
     outcomes: VecDeque<BindingChange>,
     inspections: Vec<bool>,
-    opens: usize,
+    opens: Vec<Instant>,
 }
 
 impl NetworkBindings for Script {
     type Source = Channel;
 
-    fn open(&mut self) -> io::Result<Channel> {
-        self.opens += 1;
+    async fn open(&mut self) -> io::Result<Channel> {
+        self.opens.push(Instant::now());
+        if !self.open_delay.is_zero() {
+            sleep(self.open_delay).await;
+        }
         self.sources.pop_front().ok_or(io::ErrorKind::Unsupported)?
     }
 
@@ -37,6 +41,23 @@ impl NetworkBindings for Script {
     async fn refresh(&mut self, affected: bool) -> BindingChange {
         self.inspections.push(affected);
         self.outcomes.pop_front().unwrap_or(BindingChange::Rebound)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsupported_after_event_loss_disables_retries() {
+    let mut watch = NetworkWatch::new(Script {
+        sources: [
+            Ok(Channel(mpsc::unbounded_channel().1)),
+            Err(io::ErrorKind::Unsupported.into()),
+        ]
+        .into(),
+        outcomes: [BindingChange::Unchanged].into(),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        assert!(timeout(REOPEN_MAX * 3, watch.rebound()).await.is_err());
+        assert_eq!(watch.bindings.opens.len(), 2);
     }
 }
 
@@ -63,6 +84,20 @@ async fn bursts_keep_affected_events_and_the_same_source_across_rebinds()
     timeout(QUIET * 2, watch.rebound()).await?;
     assert_eq!(watch.bindings.inspections, [false, false, true, false]);
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_first_open_forces_one_reset_without_an_event() {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut watch = NetworkWatch::new(Script {
+        sources: [Ok(Channel(rx))].into(),
+        open_delay: QUIET,
+        outcomes: [BindingChange::Reset].into(),
+        ..Default::default()
+    });
+    assert!(timeout(QUIET * 3, watch.rebound()).await.is_err());
+    assert_eq!(watch.bindings.opens.len(), 1);
+    assert_eq!(watch.bindings.inspections, [true]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -102,8 +137,47 @@ async fn unsupported_initial_open_stays_disabled() -> anyhow::Result<()> {
         ..Default::default()
     });
     assert!(timeout(REOPEN_FIRST * 2, watch.rebound()).await.is_err());
-    assert_eq!(watch.bindings.opens, 1);
+    assert_eq!(watch.bindings.opens.len(), 1);
     assert!(watch.bindings.sources.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_retry_delay_is_capped() -> anyhow::Result<()> {
+    let mut watch = NetworkWatch::new(Script {
+        sources: (0..7)
+            .map(|_| Err(io::Error::other("transient")))
+            .chain([Ok(Channel(mpsc::unbounded_channel().1))])
+            .collect(),
+        ..Default::default()
+    });
+    timeout(REOPEN_MAX * 3, watch.rebound()).await?;
+    let delays = watch
+        .bindings
+        .opens
+        .windows(2)
+        .map(|pair| pair[1] - pair[0]);
+    assert!(delays.eq([1, 2, 4, 8, 16, 32, 60].map(Duration::from_secs)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsupported_after_transient_initial_failure_disables_retries()
+-> anyhow::Result<()> {
+    let mut watch = NetworkWatch::new(Script {
+        sources: [
+            Err(io::Error::other("transient")),
+            Err(io::ErrorKind::Unsupported.into()),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let started = Instant::now();
+    let result = timeout(REOPEN_FIRST * 5, watch.rebound()).await;
+    assert!(result.is_err());
+    assert_eq!(watch.bindings.opens.len(), 2);
+    assert_eq!(watch.bindings.opens[1] - started, REOPEN_FIRST);
+    assert!(started.elapsed() >= REOPEN_FIRST * 5);
     Ok(())
 }
 

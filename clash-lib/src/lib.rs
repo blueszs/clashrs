@@ -567,9 +567,8 @@ pub async fn start(
                 let _ = done.send(Err(Error::ShuttingDown));
                 break;
             }
-            old_components.stop_listeners().await;
-            new_components.apply_runtime_settings().await;
-            let mut failures = new_components.start_listeners().await;
+            let mut failures =
+                new_components.replace_listeners(&old_components).await;
             new_components.events.clear_history();
             let restart_controller = controller_incomplete
                 || new_controller_cfg != current_controller_cfg;

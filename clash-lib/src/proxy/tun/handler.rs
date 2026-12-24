@@ -1,15 +1,15 @@
 use super::{
-    bindings::Bindings, datagram::handle_inbound_datagram, dns, runner::TunRunner,
+    bindings::{BindingSnapshot, Bindings},
+    datagram::handle_inbound_datagram,
+    dns,
+    runner::TunRunner,
     stream::handle_inbound_stream,
 };
 use crate::{
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
-        net::{
-            InterfaceSelection, OutboundInterface, ReceivingTun,
-            SharedOutboundInterface,
-        },
+        net::{InterfaceSelection, ReceivingTun, SharedOutboundInterface},
     },
     common::socket_mark::SocketMark,
     config::config::{TunConfig, TunDnsHijack},
@@ -37,6 +37,7 @@ impl TunRunner {
         selection: InterfaceSelection,
         dispatcher: Arc<Dispatcher>,
         resolver: ThreadSafeDNSResolver,
+        dispatch_active: bool,
     ) -> Self {
         let host = ClashHost {
             bindings: Bindings::new(
@@ -44,12 +45,19 @@ impl TunRunner {
                 dispatcher.default_interface().clone(),
                 selection,
                 resolver,
+                dispatch_active,
             ),
             dispatcher,
             hijack: cfg.dns_interception.clone(),
             mark: cfg.so_mark,
         };
         Self::with_host(cfg.into(), host)
+    }
+}
+
+impl ClashHost {
+    pub(super) async fn activate_bindings(&self) {
+        self.bindings.activate_dispatch().await;
     }
 }
 
@@ -73,7 +81,7 @@ impl HandlerFactory for ClashHost {
         Generation {
             state: Arc::new(GenerationState {
                 dispatcher: self.dispatcher.clone(),
-                interface: self.bindings.iface.read().await.clone(),
+                binding: self.bindings.snapshot().await,
                 resolver: self.bindings.resolver.clone(),
                 mark: self.mark,
                 hijack: self.hijack.clone(),
@@ -90,7 +98,7 @@ pub(crate) struct Generation {
 
 struct GenerationState {
     dispatcher: Arc<Dispatcher>,
-    interface: Option<OutboundInterface>,
+    binding: BindingSnapshot,
     resolver: ThreadSafeDNSResolver,
     mark: Option<SocketMark>,
     hijack: TunDnsHijack,
@@ -98,6 +106,10 @@ struct GenerationState {
 }
 
 impl TunHandler for Generation {
+    fn binding_changed(&self) -> bool {
+        self.state.binding.changed()
+    }
+
     fn on_tcp(
         self,
         stream: TcpStream,
@@ -123,7 +135,7 @@ impl TunHandler for Generation {
         TcpAction::Forward(handle_inbound_stream(
             stream,
             self.state.dispatcher.clone(),
-            self.state.interface.clone(),
+            self.state.binding.interface.clone(),
             self.state.mark,
         ))
     }
@@ -133,9 +145,10 @@ impl TunHandler for Generation {
             socket,
             self.state.dispatcher.clone(),
             self.state.resolver.clone(),
-            self.state.interface.clone(),
+            self.state.binding.interface.clone(),
             self.state.mark,
             self.state.hijack.clone(),
+            || self.binding_changed(),
         )
         .await;
     }

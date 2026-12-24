@@ -631,9 +631,10 @@ pub(crate) async fn route_session<'a>(
             ),
         }
     }
-    // Sessions from the proxy listeners carry no interface: in TUN mode
-    // their outbound traffic would otherwise enter the TUN again.
-    if sess.iface.is_none() {
+    // A TUN generation owns its binding, including an unbound snapshot.
+    // The shared default can still belong to the previous runtime during
+    // reload.
+    if sess.iface.is_none() && sess.typ != crate::session::Type::Tun {
         sess.iface = default_interface.read().await.clone();
     }
     let outbound_name = outbound_name.to_string();

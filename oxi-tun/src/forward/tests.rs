@@ -1,7 +1,11 @@
 use super::*;
 use anyhow::Context as _;
-use futures::stream;
-use std::{pin::Pin, time::Duration};
+use futures::{TryFutureExt, stream};
+use std::{
+    pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use tokio::sync::{Notify, mpsc};
 
 struct MemoryTun {
@@ -122,7 +126,7 @@ async fn only_consecutive_read_errors_stop_the_device() {
 #[derive(Clone, Default)]
 struct Rebind {
     change: Arc<Notify>,
-    published: Arc<std::sync::atomic::AtomicUsize>,
+    published: Arc<AtomicUsize>,
 }
 
 impl crate::LinkEvents for Rebind {
@@ -135,7 +139,7 @@ impl crate::LinkEvents for Rebind {
 impl NetworkBindings for Rebind {
     type Source = Self;
 
-    fn open(&mut self) -> io::Result<Self> {
+    async fn open(&mut self) -> io::Result<Self> {
         Ok(self.clone())
     }
 
@@ -147,9 +151,27 @@ impl NetworkBindings for Rebind {
         if !affected {
             return crate::BindingChange::Unchanged;
         }
-        self.published
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.published.fetch_add(1, Ordering::SeqCst);
         crate::BindingChange::Rebound
+    }
+}
+
+struct DelayedOpen(Arc<Notify>);
+
+impl NetworkBindings for DelayedOpen {
+    type Source = Rebind;
+
+    async fn open(&mut self) -> io::Result<Self::Source> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+
+    async fn affects_outbound(&self, _: u32) -> bool {
+        false
+    }
+
+    async fn refresh(&mut self, _: bool) -> crate::BindingChange {
+        crate::BindingChange::Unchanged
     }
 }
 
@@ -170,6 +192,7 @@ impl Session {
 #[derive(Clone, Default)]
 struct Probe {
     binding: usize,
+    published: Arc<AtomicUsize>,
     local: Session,
     forwarded: Session,
     rejected: CancellationToken,
@@ -177,6 +200,10 @@ struct Probe {
 }
 
 impl TunHandler for Probe {
+    fn binding_changed(&self) -> bool {
+        self.published.load(Ordering::SeqCst) != self.binding
+    }
+
     fn on_tcp(
         self,
         stream: TcpStream,
@@ -200,7 +227,12 @@ impl TunHandler for Probe {
         let (mut reader, _writer) = socket.split();
         assert!(matches!(reader.recv().await, Some(p) if p.data() == b"start"));
         self.udp.started.cancel();
-        assert!(matches!(reader.recv().await, Some(p) if p.data() == b"exit"));
+        let packet = reader.recv().await;
+        if matches!(&packet, Some(p) if p.data() == b"rebind") {
+            self.published.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        assert!(matches!(packet, Some(p) if p.data() == b"exit"));
     }
 }
 
@@ -211,7 +243,8 @@ impl HandlerFactory for Host {
 
     async fn handler(&self) -> Probe {
         let probe = Probe {
-            binding: self.1.published.load(std::sync::atomic::Ordering::SeqCst),
+            binding: self.1.published.load(Ordering::SeqCst),
+            published: self.1.published.clone(),
             ..Probe::default()
         };
         let _ = self.0.send(probe.clone());
@@ -254,7 +287,7 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
             MemoryTun::new(rx)
         },
         Host(handlers, rebind.clone()),
-        NetworkWatch::new(rebind.clone()),
+        rebind.clone(),
         stop.clone(),
     ));
 
@@ -274,8 +307,11 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
         probe.forwarded.started.cancelled().await;
         assert!(!probe.local.dropped.is_cancelled());
         assert!(!probe.forwarded.dropped.is_cancelled());
-        if generation < 2 {
+        if generation == 0 {
             rebind.change.notify_one();
+        } else if generation == 1 {
+            // The UDP loop sees publication before the watcher can notify us.
+            input.send(Ok(datagram(b"rebind")?))?;
         } else {
             match exit {
                 Exit::Stop => stop.cancel(),
@@ -315,6 +351,135 @@ async fn rebind_and_exit_cancel_tcp_and_udp_sessions() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn admission_and_delayed_notifications_use_the_adopted_binding()
+-> anyhow::Result<()> {
+    let (handlers, mut generations) = mpsc::unbounded_channel();
+    let (devices, mut inputs) = mpsc::unbounded_channel();
+    let (updates, changes) = mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let runner = forward_generations(
+        || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = devices.send(tx);
+            MemoryTun::new(rx)
+        },
+        Host(handlers, Rebind::default()),
+        changes,
+        stop.clone(),
+    );
+    let exercise = async {
+        let old = generations.recv().await.context("missing first handler")?;
+        let input = inputs.recv().await.context("missing first device")?;
+        // Publish before the watcher can send its wakeup.
+        old.published.store(1, Ordering::SeqCst);
+        input.send(Ok(syn(80)?))?;
+        tokio::select! {
+            () = old.rejected.cancelled() => anyhow::bail!("stale TCP admission"),
+            () = input.closed() => {}
+        }
+        let current = generations.recv().await.context("missing successor")?;
+        assert_eq!(current.binding, 1);
+        let input = inputs.recv().await.context("missing successor device")?;
+        input.send(Ok(syn(443)?))?;
+        current.forwarded.started.cancelled().await;
+
+        updates.send(()).await?;
+        // Once consumed, the delayed wakeup must leave this same stack live.
+        let _slot = updates.reserve().await?;
+        input.send(Ok(syn(53)?))?;
+        current.local.started.cancelled().await;
+        assert!(!current.forwarded.dropped.is_cancelled());
+        stop.cancel();
+        input.closed().await;
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(runner.map_err(anyhow::Error::from), exercise)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_network_open_does_not_block_forwarding_or_stop()
+-> anyhow::Result<()> {
+    let (handlers, mut generations) = mpsc::unbounded_channel();
+    let (devices, mut inputs) = mpsc::unbounded_channel();
+    let open_started = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(forward(
+        move || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = devices.send(tx);
+            MemoryTun::new(rx)
+        },
+        Host(handlers, Rebind::default()),
+        DelayedOpen(open_started.clone()),
+        stop.clone(),
+    ));
+
+    open_started.notified().await;
+    let probe = generations.recv().await.context("missing handler")?;
+    let input = inputs.recv().await.context("missing device")?;
+    input.send(Ok(datagram(b"start")?))?;
+    probe.udp.started.cancelled().await;
+
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unexpected_watcher_exit_still_fails_forwarding() -> anyhow::Result<()> {
+    let mut input = None;
+    let (handlers, _generations) = mpsc::unbounded_channel();
+    let (updates, changes) = mpsc::channel(1);
+    drop(updates);
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        forward_generations(
+            || {
+                let (tx, rx) = mpsc::unbounded_channel();
+                input = Some(tx);
+                MemoryTun::new(rx)
+            },
+            Host(handlers, Rebind::default()),
+            changes,
+            CancellationToken::new(),
+        ),
+    )
+    .await?;
+    drop(input);
+    assert!(matches!(result, Err(Error::Stopped("network watcher"))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarding_panic_joins_pending_watcher() -> anyhow::Result<()> {
+    struct Panicking(Arc<Notify>);
+    impl HandlerFactory for Panicking {
+        type Handler = Probe;
+
+        async fn handler(&self) -> Probe {
+            self.0.notified().await;
+            std::panic::resume_unwind(Box::new("handler failed"))
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let task = tokio::spawn(forward(
+        || MemoryTun::new(mpsc::unbounded_channel().1),
+        Panicking(started.clone()),
+        DelayedOpen(started.clone()),
+        CancellationToken::new(),
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(2), task).await?;
+    assert!(matches!(result, Err(e) if e.is_panic()));
+    assert_eq!(Arc::strong_count(&started), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stop_interrupts_pending_handler_creation() -> anyhow::Result<()> {
     struct Waiting(CancellationToken);
     impl HandlerFactory for Waiting {
@@ -330,7 +495,7 @@ async fn stop_interrupts_pending_handler_creation() -> anyhow::Result<()> {
     let mut runner = std::pin::pin!(forward(
         || MemoryTun::new(mpsc::unbounded_channel().1),
         Waiting(dropped.clone()),
-        NetworkWatch::new(Rebind::default()),
+        Rebind::default(),
         stop.clone(),
     ));
     assert!(futures::poll!(&mut runner).is_pending());

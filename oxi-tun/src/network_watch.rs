@@ -1,9 +1,13 @@
 //! One event source follows the open device across stack generations.
 //! Lost events force an inspection even if no more events arrive.
 
-use std::{io, time::Duration};
+use std::{io, task::Poll, time::Duration};
 
-use tokio::time::{Instant, sleep, sleep_until};
+use futures::FutureExt;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep, sleep_until},
+};
 use tracing::warn;
 
 /// How long the network must stay quiet before it is inspected.
@@ -40,98 +44,111 @@ pub trait NetworkBindings: Send + Sync + 'static {
     type Source: LinkEvents;
 
     /// Return Unsupported when monitoring is disabled or unavailable.
-    fn open(&mut self) -> io::Result<Self::Source>;
+    fn open(&mut self) -> impl Future<Output = io::Result<Self::Source>> + Send;
     fn affects_outbound(&self, index: u32) -> impl Future<Output = bool> + Send;
     fn refresh(
         &mut self,
         affected: bool,
     ) -> impl Future<Output = BindingChange> + Send;
+
+    /// Drain any platform calls that outlive a cancelled open or refresh.
+    fn shutdown(&mut self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 pub(crate) struct NetworkWatch<B: NetworkBindings> {
     bindings: B,
     source: Option<B::Source>,
     disabled: bool,
-    /// Inspect once after the initial `open()` so changes between startup
-    /// interface resolution and opening the event source are not missed.
-    initial_inspect: bool,
 }
 
 impl<B: NetworkBindings> NetworkWatch<B> {
-    pub(crate) fn new(mut bindings: B) -> Self {
-        let (source, disabled, initial_inspect) = match bindings.open() {
-            Ok(source) => (Some(source), false, true),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => (None, true, false),
-            Err(e) => {
-                warn!("not following network changes yet: {e}");
-                (None, false, false)
-            }
-        };
+    pub(crate) fn new(bindings: B) -> Self {
         Self {
             bindings,
-            source,
-            disabled,
-            initial_inspect,
+            source: None,
+            disabled: false,
         }
     }
 
-    pub(crate) async fn rebound(&mut self) {
-        let mut initial = if std::mem::take(&mut self.initial_inspect) {
-            InitialInspect::Verify
-        } else {
-            InitialInspect::None
-        };
-        loop {
-            if self.source.is_none() {
-                if self.disabled {
-                    return std::future::pending().await;
+    pub(crate) async fn run<F: Future<Output = Result<(), crate::Error>>>(
+        mut self,
+        forward: impl FnOnce(mpsc::Receiver<()>) -> F,
+    ) -> Result<(), crate::Error> {
+        let (tx, rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tx.closed() => break,
+                    () = self.rebound() => {},
                 }
+                if tx.send(()).await.is_err() {
+                    break;
+                }
+            }
+            self.bindings.shutdown().await;
+        });
 
-                let mut delay = REOPEN_FIRST;
-                loop {
-                    sleep(delay).await;
-                    match self.bindings.open() {
+        // Dropping the receiver stops the watcher, including during unwinding.
+        let result = std::panic::AssertUnwindSafe(async move { forward(rx).await })
+            .catch_unwind()
+            .await;
+        if let Err(e) = task.await {
+            warn!("network watcher failed: {e}");
+        }
+        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    async fn rebound(&mut self) {
+        if self.disabled {
+            return std::future::pending().await;
+        }
+        let mut delay = Duration::ZERO;
+        loop {
+            let mut initial = InitialInspect::None;
+            let source = match &mut self.source {
+                Some(source) => source,
+                None => loop {
+                    if !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    // Forwarding can use DNS while subscription is pending.
+                    // A reconnect on the same interface may leave no event.
+                    let mut open = std::pin::pin!(self.bindings.open());
+                    let (result, immediate) = match futures::poll!(&mut open) {
+                        Poll::Ready(result) => (result, true),
+                        Poll::Pending => (open.await, false),
+                    };
+                    match result {
                         Ok(source) => {
-                            self.source = Some(source);
-                            initial = InitialInspect::Force;
-                            break;
+                            initial = if delay.is_zero() && immediate {
+                                InitialInspect::Verify
+                            } else {
+                                InitialInspect::Force
+                            };
+                            break self.source.insert(source);
                         }
                         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                             self.disabled = true;
                             return std::future::pending().await;
                         }
                         Err(e) => {
-                            warn!("failed to follow network changes again: {e}");
-                            delay = (delay * 2).min(REOPEN_MAX);
+                            warn!("failed to follow network changes: {e}");
+                            delay = (delay * 2).clamp(REOPEN_FIRST, REOPEN_MAX);
                         }
                     }
-                }
-            }
-
-            let Some(source) = &mut self.source else {
-                continue;
+                },
             };
+            // Changes before subscription may have produced no event.
             let Err(e) = until_rebound(&mut self.bindings, source, initial).await
             else {
                 return;
             };
             warn!("network change events lost: {e}; listening again");
             self.source = None;
-            let mut delay = REOPEN_FIRST;
-            loop {
-                sleep(delay).await;
-                match self.bindings.open() {
-                    Ok(source) => {
-                        self.source = Some(source);
-                        break;
-                    }
-                    Err(e) => {
-                        warn!("failed to follow network changes again: {e}");
-                        delay = (delay * 2).min(REOPEN_MAX);
-                    }
-                }
-            }
-            initial = InitialInspect::Force;
+            delay = REOPEN_FIRST;
         }
     }
 }
@@ -170,6 +187,7 @@ async fn until_rebound<B: NetworkBindings>(
     };
     loop {
         let event = match retry {
+            Some(Duration::ZERO) => None,
             Some(delay) => tokio::select! {
                 event = events.next() => Some(event?),
                 () = sleep(delay) => None,

@@ -9,6 +9,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_rs::{
@@ -30,6 +31,9 @@ pub enum TcpAction<F, L> {
 /// One lightweight handler per stack generation. TCP admission must not
 /// wait for I/O. Local futures own any permits acquired during admission.
 pub trait TunHandler: Clone + Send + Sync + 'static {
+    /// Once a newer binding is published, stay true for this generation.
+    fn binding_changed(&self) -> bool;
+
     fn on_tcp(
         self,
         stream: TcpStream,
@@ -38,7 +42,8 @@ pub trait TunHandler: Clone + Send + Sync + 'static {
         impl Future<Output = ()> + Send + 'static,
     >;
 
-    /// Own the socket for the generation. Returning ends forwarding.
+    /// Check the binding before admitting each datagram. Returning ends
+    /// forwarding unless a newer binding has superseded this generation.
     fn run_udp(self, socket: UdpSocket)
     -> impl Future<Output = ()> + Send + 'static;
 }
@@ -54,7 +59,7 @@ pub trait HandlerFactory: Send + Sync + 'static {
 pub(crate) async fn run(
     device: Arc<AsyncDevice>,
     host: impl HandlerFactory,
-    network: NetworkWatch<impl NetworkBindings>,
+    network: impl NetworkBindings,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
     forward(
@@ -67,9 +72,23 @@ pub(crate) async fn run(
 }
 
 async fn forward<D>(
+    frame: impl FnMut() -> D,
+    host: impl HandlerFactory,
+    network: impl NetworkBindings,
+    cancellation_token: CancellationToken,
+) -> Result<(), Error>
+where
+    D: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
+{
+    NetworkWatch::new(network)
+        .run(|changes| forward_generations(frame, host, changes, cancellation_token))
+        .await
+}
+
+async fn forward_generations<D>(
     mut frame: impl FnMut() -> D,
     host: impl HandlerFactory,
-    mut network: NetworkWatch<impl NetworkBindings>,
+    mut network_rx: mpsc::Receiver<()>,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error>
 where
@@ -93,13 +112,25 @@ where
         let res = tokio::select! {
             e = stack_to_tun(stack_stream, tun_sink) => Some(Err(e)),
             e = tun_to_stack(tun_stream, stack_sink) => Some(Err(e)),
-            e = accept_tcp(tcp_listener, handler.clone(), &generation) => Some(Err(e)),
-            () = handler.run_udp(udp_socket) => Some(Err(Error::Stopped("UDP handler"))),
-            () = network.rebound() => None,
+            end = accept_tcp(tcp_listener, &handler, &generation) => end.map(Err),
+            () = handler.clone().run_udp(udp_socket) => {
+                (!handler.binding_changed()).then_some(Err(Error::Stopped("UDP handler")))
+            }
             () = cancellation_token.cancelled() => {
                 info!("tun stop signal received");
                 Some(Ok(()))
-            }
+            },
+            // A wakeup may describe a binding already adopted by this stack.
+            changed = async {
+                while !handler.binding_changed() {
+                    network_rx.recv().await?;
+                }
+                Some(())
+            } => match changed {
+                Some(()) => None,
+                None if cancellation_token.is_cancelled() => Some(Ok(())),
+                None => Some(Err(Error::Stopped("network watcher"))),
+            },
         };
         match res {
             Some(res) => return res,
@@ -206,17 +237,18 @@ async fn tun_to_stack(
 }
 
 /// Keep polling local sessions even while the listener is idle.
+/// Return `None` to rebuild when a new stream finds a stale binding.
 async fn accept_tcp(
     mut listener: TcpListener,
-    handler: impl TunHandler,
+    handler: &impl TunHandler,
     generation: &CancellationToken,
-) -> Error {
+) -> Option<Error> {
     let mut local_sessions = futures::stream::FuturesUnordered::new();
     loop {
         let stream = tokio::select! {
             next = listener.next() => match next {
                 Some(stream) => stream,
-                None => return Error::Stopped("TCP listener"),
+                None => return Some(Error::Stopped("TCP listener")),
             },
             _ = local_sessions.next(), if !local_sessions.is_empty() => continue,
         };
@@ -225,6 +257,10 @@ async fn accept_tcp(
             stream.local_addr(),
             stream.remote_addr()
         );
+        // Publication can precede the wakeup by an entire scheduling turn.
+        if handler.binding_changed() {
+            return None;
+        }
         let session = match handler.clone().on_tcp(stream) {
             TcpAction::Drop => continue,
             TcpAction::Local(local) => {

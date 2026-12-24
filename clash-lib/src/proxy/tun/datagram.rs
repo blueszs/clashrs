@@ -11,7 +11,22 @@ use crate::{
     session::{Network, Session, Type},
 };
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
+
+async fn enqueue(
+    requests: &mpsc::Sender<UdpPacket>,
+    packet: UdpPacket,
+    binding_changed: impl FnOnce() -> bool,
+) -> Option<()> {
+    // The binding may change while the dispatcher queue is full.
+    let slot = requests.reserve().await.ok()?;
+    if binding_changed() {
+        return None;
+    }
+    slot.send(packet);
+    Some(())
+}
 
 pub(crate) async fn handle_inbound_datagram(
     socket: oxi_tun::UdpSocket,
@@ -20,6 +35,7 @@ pub(crate) async fn handle_inbound_datagram(
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
     dns_hijack: TunDnsHijack,
+    binding_changed: impl Fn() -> bool,
 ) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
@@ -71,6 +87,9 @@ pub(crate) async fn handle_inbound_datagram(
             }
 
             if dns_hijack.matches(remote_addr, Network::Udp) {
+                if binding_changed() {
+                    break;
+                }
                 trace!("tun dns hijack: {local_addr} -> {remote_addr}");
                 let mut dns_writer = dns_writer.clone();
                 dns.spawn(data.data().to_vec(), move |reply| async move {
@@ -93,7 +112,7 @@ pub(crate) async fn handle_inbound_datagram(
 
             trace!("tun -> dispatcher: {:?}", pkt);
 
-            if requests.send(pkt).await.is_err() {
+            if enqueue(&requests, pkt, &binding_changed).await.is_none() {
                 break;
             }
         }
@@ -123,6 +142,25 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::{sync::mpsc, time::timeout};
+
+    #[tokio::test]
+    async fn rebind_while_dispatch_queue_is_full_discards_waiting_packet()
+    -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(UdpPacket::default()).await?;
+        let stale = std::cell::Cell::new(false);
+        let mut pending =
+            std::pin::pin!(enqueue(&tx, UdpPacket::default(), || stale.get()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        stale.set(true);
+        rx.try_recv()?;
+        assert!(pending.await.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open()
@@ -168,6 +206,7 @@ mod tests {
             None,
             None,
             TunDnsHijack::Udp53,
+            || false,
         ));
         let (out, mut sent) = mpsc::channel(1);
         let (_, mut client) =

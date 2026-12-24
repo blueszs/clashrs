@@ -547,7 +547,7 @@ async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<(
         interface.as_ref().map(|iface| iface.name.clone())
     };
 
-    let first = load("mode: rule", None).await?;
+    let mut first = load("mode: rule", None).await?;
     first.apply_runtime_settings().await;
     let bound = format!("interface: '{name}'");
     let other_instance = load(&bound, None).await?;
@@ -555,11 +555,56 @@ async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<(
     let second = load(&bound, Some(&first)).await?;
     assert_eq!(used(&first).await, None, "not active yet");
 
-    second.apply_runtime_settings().await;
+    struct DelayedShutdown(tokio::sync::Notify);
+    impl crate::runner::Runner for DelayedShutdown {
+        fn start(&self) -> futures::future::BoxFuture<'_, Vec<String>> {
+            Box::pin(async { Vec::new() })
+        }
+
+        fn shutdown(&self) {}
+
+        fn join(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(self.0.notified())
+        }
+    }
+    let listener = std::sync::Arc::new(DelayedShutdown(tokio::sync::Notify::new()));
+    first.dns_listener = listener.clone();
+    let mut switch = std::pin::pin!(second.replace_listeners(&first));
+    assert!(futures::poll!(&mut switch).is_pending());
+    assert_eq!(used(&first).await, None, "old inbounds are still accepting");
+    listener.0.notify_one();
+    assert!(switch.await.is_empty());
     assert_eq!(used(&first).await.as_ref(), Some(&name));
     assert_eq!(used(&second).await.as_ref(), Some(&name));
 
-    let third = load("mode: rule", Some(&second)).await?;
+    let third = load(
+        "tun: {enable: true, auto-detect-interface: false, dns-hijack: false}",
+        Some(&second),
+    )
+    .await?;
+    // The replacement can already forward while the old listeners drain.
+    assert_eq!(used(&third).await.as_ref(), Some(&name));
+    for network in [crate::session::Network::Tcp, crate::session::Network::Udp] {
+        let mut session = crate::session::Session {
+            typ: crate::session::Type::Tun,
+            network,
+            iface: third.default_interface.read().await.clone(),
+            ..Default::default()
+        };
+        crate::app::dispatcher::route_session(
+            &mut session,
+            crate::config::def::RunMode::Direct,
+            &third.router,
+            third.dispatcher.default_interface(),
+            None,
+        )
+        .await;
+        assert!(
+            session.iface.is_none(),
+            "replacement inherited the old interface"
+        );
+    }
+    second.stop_listeners().await;
     third.apply_runtime_settings().await;
     assert_eq!(used(&first).await, None);
     assert_eq!(used(&other_instance).await.as_ref(), Some(&name));

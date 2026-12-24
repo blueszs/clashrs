@@ -16,7 +16,6 @@ use crate::{
     Error, HandlerFactory, NetworkBindings, TunOptions,
     device::{self, Opened},
     forward::run,
-    network_watch::NetworkWatch,
 };
 
 /// Registration stays active through route cleanup. Each forwarding task
@@ -209,7 +208,7 @@ impl<H: TunHost> Driver for System<H> {
         run(
             device.clone(),
             self.host.clone(),
-            NetworkWatch::new(self.host.network_changes()),
+            self.host.network_changes(),
             cancel,
         )
     }

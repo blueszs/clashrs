@@ -109,6 +109,14 @@ impl RuntimeComponents {
         Ok(true)
     }
 
+    pub(crate) async fn replace_listeners(&self, previous: &Self) -> Vec<String> {
+        // Stop accepting under the old policy before publishing the shared
+        // interface.
+        previous.stop_listeners().await;
+        self.apply_runtime_settings().await;
+        self.start_listeners().await
+    }
+
     pub(crate) async fn apply_runtime_settings(&self) {
         use crate::proxy::anytls;
         proxy::utils::set_tcp_keepalive_disabled(self.disable_keep_alive);
@@ -128,10 +136,13 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
-        // Hold the handle while publishing, so a network watcher replacing the
-        // interface meanwhile publishes after this, not before.
-        let interface = self.default_interface.read().await;
-        *self.dispatcher.default_interface().write().await = interface.clone();
+        #[cfg(feature = "tun")]
+        self.tun_runner.activate_bindings().await;
+        #[cfg(not(feature = "tun"))]
+        {
+            let interface = self.default_interface.read().await;
+            *self.dispatcher.default_interface().write().await = interface.clone();
+        }
     }
 
     /// Starts everything that listens, once. Returns what could not be bound.
@@ -510,6 +521,7 @@ pub(crate) async fn create_components(
         selection,
         dispatcher.clone(),
         dns_resolver.clone(),
+        active.is_none(),
     );
 
     debug!("initializing dns listener");

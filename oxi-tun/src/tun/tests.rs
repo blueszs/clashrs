@@ -24,7 +24,7 @@ impl TunHost for Host {
 impl NetworkBindings for Host {
     type Source = Self;
 
-    fn open(&mut self) -> io::Result<Self> {
+    async fn open(&mut self) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -52,6 +52,10 @@ impl HandlerFactory for Host {
 }
 
 impl TunHandler for Host {
+    fn binding_changed(&self) -> bool {
+        false
+    }
+
     fn on_tcp(
         self,
         _: TcpStream,

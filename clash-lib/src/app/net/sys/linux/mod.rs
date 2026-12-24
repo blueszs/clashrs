@@ -53,7 +53,8 @@ mod imp {
         protocol: socket2::Protocol,
         mark: Option<u32>,
     ) -> io::Result<u32> {
-        let fd = request(&msg::route_request(dst, i32::from(protocol) as u8, mark))?;
+        let fd =
+            request(&msg::route_request(dst, i32::from(protocol) as u8, mark), 0)?;
         let mut buf = [0u8; 4096];
         let n = recv(&fd, &mut buf)?;
         for (typ, payload) in msg::messages(&buf[..n]) {
@@ -80,8 +81,8 @@ mod imp {
     }
 
     /// A netlink socket that `req` was sent on, for its answer.
-    fn request(req: &[u8]) -> io::Result<OwnedFd> {
-        let fd = open(0, 0)?;
+    fn request(req: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
+        let fd = open(0, flags)?;
         loop {
             // SAFETY: sending a buffer of the given length.
             let sent = unsafe {
@@ -145,9 +146,7 @@ mod imp {
         }
     }
 
-    /// The kernel's answer to a dump request `typ` for `family`, as netlink
-    /// messages.
-    fn dump(typ: u16, family: libc::c_int) -> io::Result<Vec<u8>> {
+    fn dump_request(typ: u16, family: libc::c_int) -> [u8; 28] {
         const NLM_F_REQUEST: u16 = 0x1;
         const NLM_F_DUMP: u16 = 0x300;
 
@@ -159,7 +158,11 @@ mod imp {
         req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
         req[8..12].copy_from_slice(&1u32.to_ne_bytes());
         req[16] = family as u8;
-        let fd = request(&req)?;
+        req
+    }
+
+    fn dump(typ: u16, family: libc::c_int) -> io::Result<Vec<u8>> {
+        let fd = request(&dump_request(typ, family), 0)?;
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -184,8 +187,14 @@ mod imp {
         addresses: Addresses,
     }
 
+    fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+        // SAFETY: AsyncFd owns the descriptor for the whole registration.
+        unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(io::Error::from)
+    }
+
     impl EventSource {
-        pub fn open() -> io::Result<Self> {
+        pub async fn open() -> io::Result<Self> {
             let fd = open(
                 RTMGRP_LINK
                     | RTMGRP_IPV4_IFADDR
@@ -194,19 +203,38 @@ mod imp {
                     | RTMGRP_IPV6_ROUTE,
                 libc::SOCK_NONBLOCK,
             )?;
-            // Subscribed first, so no address added meanwhile is missed.
-            let mut addresses =
-                msg::messages(&dump(msg::RTM_GETADDR, libc::AF_UNSPEC)?)
-                    .filter(|&(typ, _)| typ == msg::RTM_NEWADDR)
-                    .filter_map(|(_, payload)| msg::address(payload))
-                    .map(|addr| (addr.key, addr.flags))
-                    .collect();
+            // Subscribe first so changes during the address dump are queued.
+            let req = dump_request(msg::RTM_GETADDR, libc::AF_UNSPEC);
+            Self::initialize(fd, request(&req, libc::SOCK_NONBLOCK)?).await
+        }
+
+        async fn initialize(fd: OwnedFd, dump: OwnedFd) -> io::Result<Self> {
+            let dump = register(dump)?;
+            let mut addresses = Addresses::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            'snapshot: loop {
+                let n = dump
+                    .async_io(Interest::READABLE, |fd| recv(fd, &mut buf))
+                    .await?;
+                for (typ, payload) in msg::messages(&buf[..n]) {
+                    match typ {
+                        msg::NLMSG_DONE => break 'snapshot,
+                        msg::NLMSG_ERROR => return Err(nlmsg_error(payload)),
+                        msg::RTM_NEWADDR => {
+                            is_change(&mut addresses, typ, payload);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            drop(dump);
             // Changes queued while the snapshot was taken may already be in
             // it: report them all rather than drop them as unchanged, but
             // still track them, so later renewals are recognized.
             let mut pending = VecDeque::new();
-            let mut buf = vec![0u8; 64 * 1024];
             loop {
+                // Let stop interrupt even a continuous stream of events.
+                tokio::task::consume_budget().await;
                 match recv(&fd, &mut buf) {
                     Ok(n) => {
                         for (typ, payload) in msg::messages(&buf[..n]) {
@@ -218,13 +246,8 @@ mod imp {
                     Err(e) => return Err(e),
                 }
             }
-            // SAFETY: the `OwnedFd` keeps the descriptor open for as long as
-            // the `AsyncFd` owns it.
-            let fd =
-                unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
-                    .map_err(io::Error::from)?;
             Ok(Self {
-                fd,
+                fd: register(fd)?,
                 pending,
                 addresses,
             })
@@ -305,9 +328,29 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn cancelling_subscription_closes_both_sockets() -> io::Result<()> {
+            use std::{io::Read, os::unix::net::UnixStream};
+
+            let (events, mut writer) = UnixStream::pair()?;
+            let (dump, mut kernel) = UnixStream::pair()?;
+            events.set_nonblocking(true)?;
+            dump.set_nonblocking(true)?;
+            for peer in [&writer, &kernel] {
+                peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+            }
+            let mut opening =
+                Box::pin(EventSource::initialize(events.into(), dump.into()));
+            assert!(futures::poll!(&mut opening).is_pending());
+            drop(opening);
+            assert_eq!(writer.read(&mut [0])?, 0);
+            assert_eq!(kernel.read(&mut [0])?, 0);
+            Ok(())
+        }
+
+        #[tokio::test]
         #[ignore = "requires CAP_NET_ADMIN, e.g. a disposable network namespace"]
-        async fn reports_changes_but_not_renewals() {
-            let mut events = EventSource::open().unwrap();
+        async fn reports_changes_but_not_renewals() -> io::Result<()> {
+            let mut events = EventSource::open().await?;
             let mut next = async || {
                 tokio::time::timeout(Duration::from_millis(500), events.next())
                     .await
@@ -348,6 +391,7 @@ mod imp {
 
             ip(&["link", "del", "crs-test0"]);
             assert!(next().await.is_some());
+            Ok(())
         }
     }
 }
