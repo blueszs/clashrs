@@ -362,10 +362,10 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         _connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
         error!("tcp relay not supported for {}", self.proto());
-        Err(io::Error::other(format!(
-            "tcp relay not supported for {}",
-            self.proto()
-        )))
+        Err(
+            ProxyError::Unsupported(format!("tcp relay for {}", self.proto()))
+                .into(),
+        )
     }
 
     async fn connect_datagram_with_connector(
@@ -374,10 +374,10 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         _resolver: ThreadSafeDNSResolver,
         _connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedDatagram> {
-        Err(io::Error::other(format!(
-            "udp relay not supported for {}",
-            self.proto()
-        )))
+        Err(
+            ProxyError::Unsupported(format!("udp relay for {}", self.proto()))
+                .into(),
+        )
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {

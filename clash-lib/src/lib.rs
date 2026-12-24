@@ -52,8 +52,14 @@ pub enum Error {
     DNSServerError(#[from] watfaq_dns::DNSError),
     #[error("crypto error: {0}")]
     Crypto(String),
-    #[error("operation error: {0}")]
-    Operation(String),
+    #[error("config applied, but listeners failed to start: {}", .0.join("; "))]
+    ListenersFailed(Vec<String>),
+    #[error("shutdown did not finish in {0:?}")]
+    ShutdownTimeout(std::time::Duration),
+    #[error("failed to get network interfaces: {0}")]
+    Interfaces(#[source] network_interface::Error),
+    #[error("proxy {0} not found")]
+    ProxyNotFound(String),
     #[cfg(feature = "tun")]
     #[error(transparent)]
     Tun(oxi_tun::Error),
@@ -618,10 +624,7 @@ pub async fn start(
             let _ = done.send(if failures.is_empty() {
                 Ok(())
             } else {
-                Err(Error::Operation(format!(
-                    "config applied, but listeners failed to start: {}",
-                    failures.join("; ")
-                )))
+                Err(Error::ListenersFailed(failures))
             });
         }
         // Release the API listener before the process restarts or `start`
@@ -655,13 +658,13 @@ pub async fn start(
         .await
         .is_err()
     {
-        let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
-        error!("{msg}, exiting anyway");
+        let err = Error::ShutdownTimeout(SHUTDOWN_TIMEOUT);
+        error!("{err}, exiting anyway");
         // Clean-up goes on for as long as the runtime runs: a host process
         // that keeps it gets everything stopped once the stuck call returns.
         // Do not start another instance on top of it.
         tokio::spawn(stop);
-        return Err(Error::Operation(msg));
+        return Err(err);
     }
     // A shutdown asked for while cleaning up for a restart wins over it.
     if restarting && !shutdown_token.is_cancelled() {

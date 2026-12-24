@@ -261,10 +261,7 @@ impl SocksAddr {
             SocksAddrType::DOMAIN => {
                 let domain_len = r.read_u8().await? as usize;
                 let mut buf = vec![0u8; domain_len];
-                let n = r.read_exact(&mut buf).await?;
-                if n != domain_len {
-                    return Err(io::Error::other("invalid domain length"));
-                }
+                r.read_exact(&mut buf).await?;
                 let domain = String::from_utf8(buf).map_err(|_| invalid_domain())?;
                 let port = r.read_u16().await?;
                 Ok(Self::Domain(domain, port))
@@ -306,7 +303,7 @@ impl TryFrom<(String, u16)> for SocksAddr {
             return Ok(Self::from((ip, value.1)));
         }
         if value.0.len() > 0xff {
-            return Err(io::Error::other("domain too long"));
+            return Err(invalid_domain());
         }
         Ok(Self::Domain(value.0, value.1))
     }
@@ -361,25 +358,14 @@ impl TryFrom<&[u8]> for SocksAddr {
                     return Err(insuff_bytes());
                 }
                 let domain = String::from_utf8((buf[2..domain_len + 2]).to_vec())
-                    .map_err(|e| io::Error::other(format!("invalid domain: {e}")))?;
+                    .map_err(|_| invalid_domain())?;
                 let mut port_bytes = [0u8; 2];
                 (port_bytes).copy_from_slice(&buf[domain_len + 2..domain_len + 4]);
                 let port = u16::from_be_bytes(port_bytes);
                 Ok(Self::Domain(domain, port))
             }
 
-            _ => Err(io::Error::other("invalid ATYP")),
-        }
-    }
-}
-
-impl TryFrom<SocksAddr> for SocketAddr {
-    type Error = io::Error;
-
-    fn try_from(s: SocksAddr) -> Result<Self, Self::Error> {
-        match s {
-            SocksAddr::Ip(ip) => Ok(ip),
-            SocksAddr::Domain(..) => Err(io::Error::other("cannot convert")),
+            _ => Err(invalid_atyp()),
         }
     }
 }

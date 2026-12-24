@@ -180,9 +180,8 @@ fn build_ios_unspecified_handlers(
     ctx: &ListenerContext,
     users_rx: UsersRx,
 ) -> Result<Vec<Arc<dyn InboundHandlerTrait>>, crate::Error> {
-    let ifaces = network_interface::NetworkInterface::show().map_err(|e| {
-        crate::Error::Operation(format!("failed to get network interfaces: {e}"))
-    })?;
+    let ifaces = network_interface::NetworkInterface::show()
+        .map_err(crate::Error::Interfaces)?;
     let iface_v4s = ifaces.into_iter().flat_map(|iface| iface.addr).filter_map(
         |addr| match addr {
             Addr::V4(v4) => Some(v4.ip),
@@ -197,9 +196,11 @@ fn build_ios_unspecified_handlers(
         handlers.extend(build_handler(&opts, ctx, users_rx.clone())?);
     }
     if handlers.is_empty() {
-        return Err(crate::Error::Operation(
-            "no listener on any IPv4 interface".to_owned(),
-        ));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no listener on any IPv4 interface",
+        )
+        .into());
     }
     Ok(handlers)
 }

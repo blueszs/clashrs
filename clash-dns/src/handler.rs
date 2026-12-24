@@ -1,8 +1,9 @@
 use crate::{
     DNSListenAddr, DnsMessageExchanger,
-    utils::{load_cert_chain, load_priv_key, new_io_error, self_signed_cert},
+    utils::{load_cert_chain, load_priv_key, self_signed_cert},
 };
 use async_trait::async_trait;
+use hickory_net::NetError;
 use hickory_proto::{
     op::{
         Header, HeaderCounts, Message, MessageType, Metadata, OpCode, ResponseCode,
@@ -38,11 +39,21 @@ fn server_cert(
             load_priv_key(&cwd.join(key))?,
         ),
         (None, None) => self_signed_cert()?,
-        _ => return Err(new_io_error("ca-cert and ca-key must be set together")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ca-cert and ca-key must be set together",
+            ));
+        }
     };
-    let provider = CryptoProvider::get_default()
-        .ok_or_else(|| new_io_error("no default crypto provider installed"))?;
-    let key = CertifiedKey::from_der(certs, key, provider).map_err(new_io_error)?;
+    let provider = CryptoProvider::get_default().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no default crypto provider installed",
+        )
+    })?;
+    let key =
+        CertifiedKey::from_der(certs, key, provider).map_err(io::Error::other)?;
     Ok(Arc::new(SingleCertAndKey::from(key)))
 }
 
@@ -57,7 +68,9 @@ pub enum DNSError {
     #[error("invalid OP code: {0}")]
     InvalidOpQuery(String),
     #[error("query failed: {0}")]
-    QueryFailed(String),
+    QueryFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("dns server error: {0}")]
+    Server(#[from] NetError),
 }
 
 impl<X> DnsHandler<X>
@@ -89,7 +102,7 @@ where
             .queries
             .queries()
             .first()
-            .ok_or(DNSError::QueryFailed("no query".to_string()))?;
+            .ok_or(DNSError::InvalidOpQuery("no query".into()))?;
 
         if query.query_type() == RecordType::AAAA && !self.exchanger.ipv6() {
             metadata.authoritative = true;
@@ -99,7 +112,7 @@ where
             return response_handle
                 .send_response(resp)
                 .await
-                .map_err(|e| DNSError::QueryFailed(e.to_string()));
+                .map_err(DNSError::Server);
         }
 
         let mut m = Message::new(
@@ -149,14 +162,11 @@ where
                     &m.answers,
                 );
 
-                Ok(response_handle
-                    .send_response(rv)
-                    .await
-                    .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
+                Ok(response_handle.send_response(rv).await?)
             }
             Err(e) => {
                 debug!("dns resolve error: {}", e);
-                Err(DNSError::QueryFailed(e.to_string()))
+                Err(e)
             }
         }
     }
@@ -294,7 +304,7 @@ where
             };
             result.map_err(|x| {
                 warn!("dns server error: {}", x);
-                DNSError::Io(new_io_error(format!("dns server error: {x}")))
+                x.into()
             })
         }) as _
     });

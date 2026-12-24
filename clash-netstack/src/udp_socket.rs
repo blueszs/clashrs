@@ -142,9 +142,10 @@ impl SplitWrite {
         match self.send.try_send(Packet::new(ip_packet_writer)) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(std::io::Error::other("packet outbound channel closed"))
-            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "packet outbound channel closed",
+            )),
         }
     }
 }

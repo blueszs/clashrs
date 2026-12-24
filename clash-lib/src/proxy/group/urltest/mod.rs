@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Mutex, PoisonError,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -302,6 +302,12 @@ impl Handler {
         (current.as_deref() != Some(name)).then(|| current.replace(name.to_owned()))
     }
 
+    fn manual_lock(&self) -> MutexGuard<'_, Option<String>> {
+        self.manual_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Select fastest node, including adaptive tolerance + traffic skip + force
     /// switch logic.
     ///
@@ -321,8 +327,8 @@ impl Handler {
         let proxy_health = self.proxy_health.clone();
 
         // Checked first, so a load finishing meanwhile keeps the lock.
-        let loading = self.manual_lock.lock().is_ok_and(|lock| lock.is_some())
-            && any_provider_empty(&self.group.providers).await;
+        let locked = self.manual_lock().is_some();
+        let loading = locked && any_provider_empty(&self.group.providers).await;
         let proxies = self.group.proxies(touch).await;
         if proxies.is_empty() {
             return None;
@@ -332,19 +338,21 @@ impl Handler {
         // /proxies/AUTO) --- When locked: return locked node without
         // auto-switching. If locked node was removed, clear lock and
         // resume auto selection.
-        if let Ok(mut lock) = self.manual_lock.lock()
-            && let Some(locked_name) = lock.clone()
         {
-            if let Some(proxy) = proxies.iter().find(|p| p.name() == locked_name) {
-                self.set_current(&locked_name);
-                self.force_switch.swap(false, Ordering::Relaxed);
-                return Some(proxy.clone());
-            } else if !loading {
-                *lock = None;
-                warn!(
-                    locked_name = locked_name,
-                    "manual_lock: node no longer exists, lock cleared"
-                );
+            let mut lock = self.manual_lock();
+            if let Some(locked_name) = lock.clone() {
+                if let Some(proxy) = proxies.iter().find(|p| p.name() == locked_name)
+                {
+                    self.set_current(&locked_name);
+                    self.force_switch.swap(false, Ordering::Relaxed);
+                    return Some(proxy.clone());
+                } else if !loading {
+                    *lock = None;
+                    warn!(
+                        locked_name = locked_name,
+                        "manual_lock: node no longer exists, lock cleared"
+                    );
+                }
             }
         }
 
@@ -619,27 +627,18 @@ impl SelectorControl for Handler {
                 && (name.eq_ignore_ascii_case("auto")
                     || name.eq_ignore_ascii_case("default")))
         {
-            if let Ok(mut lock) = self.manual_lock.lock() {
-                *lock = None;
-                warn!("manual_lock: cleared, resuming auto mode");
-                return Ok(());
-            } else {
-                return Err(Error::Operation("manual_lock poisoned".to_string()));
-            }
+            *self.manual_lock() = None;
+            warn!("manual_lock: cleared, resuming auto mode");
+            return Ok(());
         }
 
-        if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
-            if let Ok(mut lock) = self.manual_lock.lock() {
-                *lock = Some(proxy.name().to_string());
-                self.set_current(proxy.name());
-                warn!(node = name, "manual_lock: locked to node");
-                Ok(())
-            } else {
-                Err(Error::Operation("manual_lock poisoned".to_string()))
-            }
-        } else {
-            Err(Error::Operation(format!("proxy {name} not found")))
+        if !proxies.iter().any(|p| p.name() == name) {
+            return Err(Error::ProxyNotFound(name.to_owned()));
         }
+        *self.manual_lock() = Some(name.to_owned());
+        self.set_current(name);
+        warn!(node = name, "manual_lock: locked to node");
+        Ok(())
     }
 
     #[cfg(test)]
@@ -880,6 +879,14 @@ mod tests {
 
         // Initially b is chosen
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+
+        // A panic while the lock is held must not disable the manual choice.
+        let poisoned =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _lock = handler.manual_lock();
+                panic!("poison the lock");
+            }));
+        assert!(poisoned.is_err() && handler.manual_lock.is_poisoned());
 
         // Manually lock to "a"
         handler.select("a").await.unwrap();

@@ -15,7 +15,6 @@ use crate::{
         dns::{RuleDispatch, ThreadSafeDNSResolver},
         net::{OutboundInterface, get_interface_by_name},
     },
-    common::errors::new_io_error,
     proxy::{
         AnyOutboundHandler,
         datagram::UdpPacket,
@@ -243,7 +242,8 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(pkt) = ready!(state.datagram.poll_next_unpin(cx)) else {
-                return Poll::Ready(Err(new_io_error(
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
                     "dns proxy outbound is closed",
                 )));
             };

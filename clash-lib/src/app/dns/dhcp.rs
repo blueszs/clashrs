@@ -1,5 +1,5 @@
 use crate::{
-    common::socket_mark::SocketMark,
+    common::{errors::ProxyError, socket_mark::SocketMark},
     dns::{
         Client, DnsError, EnhancedResolver, ThreadSafeDNSClient,
         dns_client::DNSNetMode, helper::make_clients,
@@ -223,33 +223,23 @@ impl DhcpClient {
 
         let iface = &self.interface()?;
 
-        let addr = iface.addr_v4.ok_or(io::Error::other(format!(
-            "no address on interface: {:?}",
-            self.iface
-        )))?;
+        let addr = iface
+            .addr_v4
+            .ok_or_else(|| unusable(&self.iface, "no address"))?;
+        let netmask = iface
+            .netmask_v4
+            .ok_or_else(|| unusable(&self.iface, "no netmask"))?;
 
         if Instant::now() < inner.dns_expires_at
             && inner.iface_addr.addr() == addr
-            && inner.iface_addr.netmask()
-                == iface.netmask_v4.ok_or(io::Error::other(format!(
-                    "no netmask on iface: {:?}",
-                    self.iface
-                )))?
+            && inner.iface_addr.netmask() == netmask
         {
             Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
-            inner.iface_addr = ipnet::IpNet::new(
-                addr.into(),
-                u32::from(iface.netmask_v4.ok_or(io::Error::other("no netmask"))?)
-                    .count_ones() as _,
-            )
-            .map_err(|_x| {
-                io::Error::other(format!(
-                    "invalid netmask: {}",
-                    iface.netmask_v4.expect("expect netmask parse error")
-                ))
-            })?;
+            inner.iface_addr =
+                ipnet::IpNet::with_netmask(addr.into(), netmask.into())
+                    .map_err(|_| unusable(&self.iface, "invalid netmask"))?;
             Ok(expired)
         }
     }
@@ -260,6 +250,13 @@ enum Lease {
     Valid(Vec<ThreadSafeDNSClient>),
     /// Ask DHCP again; `generation` is the reset count when this was decided.
     Expired { generation: u64, discoveries: u64 },
+}
+
+fn unusable(iface: &str, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!("{why} on interface {iface}"),
+    )
 }
 
 /// A socket on the DHCP client port of `iface`, shared with the system's own
@@ -288,18 +285,14 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
     debug!("probing NS servers from DHCP");
     let socket = listen_dhcp_client(iface).await?;
 
-    let mac_address = &iface
+    let mac_address = iface
         .mac_addr
         .as_ref()
-        .ok_or(io::Error::other(format!(
-            "no MAC address on interface: {iface:?}"
-        )))?
+        .ok_or_else(|| unusable(&iface.name, "no MAC address"))?
         .split(':')
-        .map(|x| {
-            u8::from_str_radix(x, 16)
-                .map_err(|_x| io::Error::other("malformed MAC addr"))
-        })
-        .collect::<io::Result<Vec<u8>>>()?;
+        .map(|x| u8::from_str_radix(x, 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| unusable(&iface.name, "malformed MAC address"))?;
 
     let mut msg = dhcproto::v4::Message::default();
     msg.set_flags(dhcproto::v4::Flags::default().set_broadcast())
@@ -386,12 +379,12 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
 
     tokio::select! {
         result = &mut rx => {
-            result.map_err(|_x| io::Error::other("channel error"))
+            result.map_err(|_| io::ErrorKind::BrokenPipe.into())
         },
 
         _ = tokio::time::sleep(Duration::from_secs(10)) => {
             debug!("DHCP timeout after 10 secs");
-            Err(io::Error::other("dhcp timeout"))
+            Err(ProxyError::Timeout("DHCP discovery").into())
         }
     }
 }

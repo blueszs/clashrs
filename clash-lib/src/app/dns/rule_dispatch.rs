@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     app::{outbound::manager::OutboundManager, router::Router},
-    common::errors::new_io_error,
+    common::errors::ProxyError,
 };
 
 /// Late-bound handles consulted by `DnsRuntimeProvider` when
@@ -43,7 +43,9 @@ impl RuleDispatch {
             .upgrade()
             .zip(manager.upgrade())
             .map(Some)
-            .ok_or_else(|| new_io_error("the DNS resolver's config was replaced"))
+            .ok_or_else(|| {
+                ProxyError::Cancelled("lookup for a replaced config").into()
+            })
     }
 }
 

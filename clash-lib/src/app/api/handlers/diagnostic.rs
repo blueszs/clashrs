@@ -110,7 +110,7 @@ async fn network_diagnostic(
         &outbound
             .as_ref()
             .map(drop)
-            .ok_or_else(|| io::Error::other("no outbound selected")),
+            .ok_or(crate::proxy::ProxyError::NoOutbound),
     );
 
     let mut chains = vec![];

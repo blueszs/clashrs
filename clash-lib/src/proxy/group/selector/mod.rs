@@ -94,7 +94,7 @@ impl SelectorControl for Handler {
                 .unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
             Ok(())
         } else {
-            Err(Error::Operation(format!("proxy {name} not found")))
+            Err(Error::ProxyNotFound(name.to_owned()))
         }
     }
 

@@ -99,7 +99,7 @@ impl Handler {
                 Some(iface) => Some(iface),
                 None if cfg!(target_os = "android") => None,
                 None => {
-                    return Err(crate::Error::Operation(format!(
+                    return Err(crate::Error::InvalidConfig(format!(
                         "tor: could not resolve interface `{name}`"
                     )));
                 }
@@ -118,7 +118,7 @@ impl Handler {
             .config(TorClientConfig::default())
             .bootstrap_behavior(arti_client::BootstrapBehavior::OnDemand)
             .create_unbootstrapped()
-            .map_err(|e| crate::Error::Operation(e.to_string()))?;
+            .map_err(std::io::Error::other)?;
 
         Ok(Self { opts, client })
     }

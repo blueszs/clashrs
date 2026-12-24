@@ -39,6 +39,10 @@ const SYN_TRACK_MAX: usize = 10_000;
 
 /// A smoltcp TCP socket configured for a netstack connection (not yet
 /// listening).
+fn closed(what: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, what)
+}
+
 fn new_tcp_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
@@ -243,9 +247,7 @@ impl TcpListener {
                         *time = now;
                         device_injector.send(frame).map_err(|e| {
                             error!("Failed to inject retransmitted SYN packet: {e}");
-                            std::io::Error::other(
-                                "Failed to inject retransmitted SYN packet",
-                            )
+                            closed("Failed to inject retransmitted SYN packet")
                         })?;
                         injected = true;
                         continue;
@@ -279,11 +281,11 @@ impl TcpListener {
                         })
                         .map_err(|e| {
                             error!("Failed to send TCP stream: {e}");
-                            std::io::Error::other("Failed to send TCP stream")
+                            closed("Failed to send TCP stream")
                         })?;
                     new_socket_tx.send((socket, handle)).map_err(|e| {
                         error!("Failed to register TCP socket: {e}");
-                        std::io::Error::other("Failed to register TCP socket")
+                        closed("Failed to register TCP socket")
                     })?;
                 } else {
                     // Non-SYN packet: the connection has progressed past the
@@ -293,7 +295,7 @@ impl TcpListener {
 
                 device_injector.send(frame).map_err(|e| {
                     error!("Failed to send packet to device: {e}");
-                    std::io::Error::other("Failed to inject packet to device")
+                    closed("Failed to inject packet to device")
                 })?;
                 injected = true;
             }

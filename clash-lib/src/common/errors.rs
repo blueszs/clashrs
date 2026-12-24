@@ -157,8 +157,6 @@ fn ssh_reason(err: &russh::Error) -> Option<FailureReason> {
 pub enum ProxyError {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("proxy error: {0}")]
-    General(String),
     #[error("invalid url: {0}")]
     InvalidUrl(String),
     #[error("authentication failed: {0}")]
@@ -200,8 +198,7 @@ impl ProxyError {
         match self {
             // `transparent` hides the wrapped error from the source chain.
             Self::Io(err) => Some(FailureReason::of(err)),
-            Self::General(_)
-            | Self::InvalidUrl(_)
+            Self::InvalidUrl(_)
             | Self::NoOutbound
             | Self::NoProxy(_)
             | Self::Unsupported(_)
@@ -242,13 +239,6 @@ impl From<ProxyError> for io::Error {
             err => io::Error::new(err.io_kind(), err),
         }
     }
-}
-
-pub fn new_io_error<T>(msg: T) -> io::Error
-where
-    T: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    io::Error::other(msg.into())
 }
 
 #[macro_export]

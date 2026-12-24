@@ -29,7 +29,7 @@ pub async fn exchange_with_resolver<'a>(
     }
     resolver.exchange(req).await.map_err(|e| {
         debug!("dns resolve error: {}", e);
-        watfaq_dns::DNSError::QueryFailed(e.to_string())
+        watfaq_dns::DNSError::QueryFailed(e.into())
     })
 }
 
