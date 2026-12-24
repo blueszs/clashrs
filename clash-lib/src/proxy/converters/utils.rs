@@ -5,7 +5,10 @@ use http::uri::{Authority, InvalidUri};
 
 use crate::{
     Error,
-    config::proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
+    config::{
+        proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
+        utils::warn,
+    },
     proxy::transport::{
         self, GrpcClient, H2Client, TLSOptions, TransportLayer, WsClient,
         XhttpClient,
@@ -216,14 +219,19 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
         } else {
             normalized
         };
-        let mode = x.mode.clone().unwrap_or_else(|| "auto".to_owned());
+        if let Some(mode) = x.mode.as_deref()
+            && !matches!(mode, "" | "auto" | "stream-one")
+        {
+            warn(&format!(
+                "xhttp mode `{mode}` is not supported, using stream-one"
+            ));
+        }
         let headers = x.headers.clone().unwrap_or_default();
         let x_padding_bytes = x.x_padding_bytes.clone();
 
         Ok(transport::XhttpClient::new(
             host,
             path.try_into()?,
-            mode,
             headers,
             x_padding_bytes,
         ))

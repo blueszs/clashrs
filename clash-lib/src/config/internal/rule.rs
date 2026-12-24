@@ -1,4 +1,4 @@
-use crate::{Error, common::domain_name::normalize_domain};
+use crate::{Error, common::domain_name::normalize_domain, config::utils::warn};
 use std::{fmt::Display, str::FromStr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -387,14 +387,7 @@ impl RuleType {
     ) -> Result<Self, Error> {
         let rule = Self::from_parts(proto, payload, target, params)?;
         for warning in rule.process_path_warnings() {
-            // Initial CLI parsing runs before logging is configured.
-            if tracing::dispatcher::get_default(|d| {
-                d.is::<tracing::subscriber::NoSubscriber>()
-            }) {
-                eprintln!("warning: {warning}");
-            } else {
-                tracing::warn!("{warning}");
-            }
+            warn(&warning);
         }
         Ok(rule)
     }

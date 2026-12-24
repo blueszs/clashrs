@@ -5,6 +5,7 @@ use crate::{
 use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_yaml::Value;
 use std::{
     collections::HashMap,
     fmt::Display,
@@ -25,7 +26,7 @@ use super::{
             OutboundGroupProtocol, OutboundProxyProtocol, OutboundProxyProviderDef,
         },
     },
-    utils::OneOrMany,
+    utils::{self, OneOrMany},
     yaml,
 };
 
@@ -680,8 +681,61 @@ impl FromStr for Config {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let value = yaml::parse(s)?;
+        warn_ignored_options(&value);
         Config::deserialize(&value).map_err(|e| yaml::value_error(s, &value, e))
     }
+}
+
+/// Warns about mihomo options that change which proxies a group or provider
+/// has. Even the strict mode does not see them: serde hides the keys of tagged
+/// enums.
+fn warn_ignored_options(config: &Value) {
+    for warning in ignored_options(config) {
+        utils::warn(&warning);
+    }
+}
+
+fn ignored_options(config: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (section, options) in [
+        (
+            "proxy-groups",
+            &[
+                "filter",
+                "exclude-filter",
+                "exclude-type",
+                "include-all",
+                "include-all-proxies",
+                "include-all-providers",
+            ][..],
+        ),
+        (
+            "proxy-providers",
+            &["filter", "exclude-filter", "exclude-type", "override"],
+        ),
+    ] {
+        let entries: Vec<_> = match config.get(section) {
+            Some(Value::Sequence(groups)) => groups
+                .iter()
+                .map(|group| (group.get("name").and_then(Value::as_str), group))
+                .collect(),
+            Some(Value::Mapping(providers)) => providers
+                .iter()
+                .map(|(name, provider)| (name.as_str(), provider))
+                .collect(),
+            _ => continue,
+        };
+        for (name, entry) in entries {
+            for option in options.iter().filter(|o| entry.get(**o).is_some()) {
+                warnings.push(format!(
+                    "{section}: `{option}` of `{}` is not supported and has no \
+                     effect",
+                    name.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// Strict-mode parse: deserialize the config and reject any unknown key at any
@@ -690,6 +744,7 @@ impl FromStr for Config {
 /// through here to opt into rejection.
 pub(crate) fn check_unknown_fields(s: &str) -> crate::Result<Config> {
     let value = yaml::parse(s)?;
+    warn_ignored_options(&value);
     let mut unknown: Vec<String> = Vec::new();
     let cfg = serde_ignored::deserialize::<_, _, Config>(&value, |path| {
         unknown.push(path.to_string());
@@ -1219,6 +1274,20 @@ mod tests {
         "#;
         let c = cfg.parse::<Config>().expect("should parse");
         assert_eq!(c.port, Some(Port(9090)));
+    }
+
+    #[test]
+    fn options_that_change_group_members_are_reported() -> anyhow::Result<()> {
+        let config = serde_yaml::from_str(
+            "{proxy-groups: [{name: hk, type: select, filter: HK, use: [p]}, {name: \
+             all, type: select, proxies: [DIRECT]}], proxy-providers: {p: {type: \
+             http, url: 'http://a', override: {udp: true}}}}",
+        )?;
+        let warnings = super::ignored_options(&config);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("`filter` of `hk`"));
+        assert!(warnings[1].contains("`override` of `p`"));
+        Ok(())
     }
 
     /// Verify that unknown proxy types (snell, ssr, bare http) fail while the

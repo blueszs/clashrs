@@ -2,6 +2,18 @@ use serde::{Deserialize, Serialize};
 
 use std::{fmt::Display, str::FromStr};
 
+/// Logs a warning about the config. The first parse runs before logging is
+/// configured, so print it then.
+pub fn warn(message: &str) {
+    if tracing::dispatcher::get_default(|d| {
+        d.is::<tracing::subscriber::NoSubscriber>()
+    }) {
+        eprintln!("warning: {message}");
+    } else {
+        tracing::warn!("{message}");
+    }
+}
+
 pub fn deserialize_download_urls<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error>
@@ -40,6 +52,48 @@ where
     match StringOrNum::<T>::deserialize(deserializer)? {
         StringOrNum::String(s) => s.parse().map_err(serde::de::Error::custom),
         StringOrNum::Num(n) => Ok(n),
+    }
+}
+
+/// Reads text such as a password that YAML takes for a number if unquoted. The
+/// text is the decimal form: `0x1f` needs quotes to stay as it is.
+pub fn deserialize_text<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: From<String> + Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "expected a string")]
+    enum Text<T> {
+        Number(u64),
+        Text(T),
+    }
+    Ok(match Text::deserialize(deserializer)? {
+        Text::Number(n) => n.to_string().into(),
+        Text::Text(text) => text,
+    })
+}
+
+/// WireGuard's reserved bytes, as a list or in base64.
+#[cfg(feature = "wireguard")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected 3 bytes, as a list or in base64")]
+pub enum Reserved {
+    List(Vec<u8>),
+    Base64(String),
+}
+
+#[cfg(feature = "wireguard")]
+impl Reserved {
+    /// `None` unless there are exactly 3. Not checked while parsing: a provider
+    /// drops an entry that does not parse, and a group would use another one.
+    pub fn bytes(&self) -> Option<[u8; 3]> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        match self {
+            Self::List(bytes) => bytes.as_slice().try_into().ok(),
+            Self::Base64(text) => STANDARD.decode(text).ok()?.try_into().ok(),
+        }
     }
 }
 
@@ -126,7 +180,31 @@ impl<'de> Deserialize<'de> for Bandwidth {
 
 #[cfg(test)]
 mod tests {
-    use super::Bandwidth;
+    use super::{Bandwidth, deserialize_text};
+    use serde::Deserialize;
+
+    #[test]
+    fn unquoted_numbers_are_text() -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        struct Login {
+            #[serde(deserialize_with = "deserialize_text")]
+            user: String,
+            #[serde(default, deserialize_with = "deserialize_text")]
+            password: Option<String>,
+        }
+        for (yaml, user, password) in [
+            ("{user: 123, password: 456}", "123", Some("456")),
+            ("{user: a, password: '0456'}", "a", Some("0456")),
+            ("{user: a, password: }", "a", None),
+            ("{user: a}", "a", None),
+        ] {
+            let login: Login = serde_yaml::from_str(yaml)?;
+            assert_eq!(login.user, user);
+            assert_eq!(login.password.as_deref(), password, "{yaml}");
+        }
+        assert!(serde_yaml::from_str::<Login>("{user: [a]}").is_err());
+        Ok(())
+    }
 
     #[test]
     fn bandwidth_units() {

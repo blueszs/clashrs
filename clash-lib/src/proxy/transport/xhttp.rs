@@ -10,8 +10,6 @@ use crate::proxy::AnyStream;
 pub struct Client {
     pub host: String,
     pub path: http::uri::PathAndQuery,
-    #[allow(dead_code)]
-    pub mode: String,
     pub headers: HashMap<String, String>,
     pub x_padding_bytes: Option<String>,
 }
@@ -20,14 +18,12 @@ impl Client {
     pub fn new(
         host: String,
         path: http::uri::PathAndQuery,
-        mode: String,
         headers: HashMap<String, String>,
         x_padding_bytes: Option<String>,
     ) -> Self {
         Self {
             host,
             path,
-            mode,
             headers,
             x_padding_bytes,
         }
@@ -192,7 +188,6 @@ mod tests {
         let client = Client::new(
             "example.com".into(),
             "/xhttp-test".try_into().unwrap(),
-            "auto".into(),
             headers,
             Some("abcdef".into()),
         );
@@ -217,7 +212,6 @@ mod tests {
         let client = Client::new(
             "example.com".into(),
             "/xhttp-test".try_into().unwrap(),
-            "auto".into(),
             HashMap::new(),
             None,
         );
@@ -240,7 +234,6 @@ mod tests {
         let client = Client::new(
             "example.com".into(),
             "/xhttp-test".try_into().unwrap(),
-            "auto".into(),
             HashMap::new(),
             Some("150-250".into()),
         );
@@ -261,7 +254,6 @@ mod tests {
         let client = Client::new(
             "example.com".into(),
             "/xhttp-test".try_into().unwrap(),
-            "auto".into(),
             HashMap::new(),
             Some("0-0".into()),
         );
@@ -281,7 +273,6 @@ mod tests {
         let client = Client::new(
             "example.com".into(),
             "/xhttp-test".try_into().unwrap(),
-            "auto".into(),
             headers,
             Some("abc".into()),
         );
@@ -303,7 +294,6 @@ mod tests {
         let client = Client::new(
             "example.com".into(),
             "/xhttp-test".try_into().unwrap(),
-            "auto".into(),
             headers,
             Some("abc".into()),
         );

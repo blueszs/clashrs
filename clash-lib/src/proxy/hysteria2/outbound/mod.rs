@@ -40,7 +40,6 @@ use std::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
     num::ParseIntError,
-    path::PathBuf,
     pin::Pin,
     str::FromStr,
     sync::{
@@ -76,13 +75,10 @@ pub struct HystOption {
     /// Bytes per second.
     pub up_down: (Option<u64>, Option<u64>),
     pub fingerprint: Option<String>,
-    pub ca: Option<PathBuf>,
     pub udp_mtu: Option<u32>,
     pub disable_mtu_discovery: bool,
     #[allow(dead_code)]
-    pub ca_str: Option<String>,
     #[allow(dead_code)]
-    pub cwnd: Option<u64>,
     /// File path or inline PEM client certificate for mTLS.
     pub tls_cert: Option<String>,
     /// File path or inline PEM client private key for mTLS.
@@ -131,9 +127,6 @@ impl Handler {
         std::time::Duration::from_secs(300);
 
     pub fn new(opts: HystOption) -> std::io::Result<Self> {
-        if opts.ca.is_some() {
-            warn!("hysteria2 does not support ca yet");
-        }
         let verify = Arc::new(DefaultTlsVerifier::new(
             opts.fingerprint.clone(),
             opts.skip_cert_verify,
@@ -866,7 +859,6 @@ mod tests {
             sni: "example.org".to_owned(),
             addr: (ip, port).into(),
             alpn: vec![],
-            ca: None,
             fingerprint: None,
             skip_cert_verify: true,
             passwd: "passwd".to_owned(),
@@ -874,8 +866,6 @@ mod tests {
             hop_interval: None,
             obfs,
             up_down: (Some(12_500_000), Some(12_500_000)),
-            ca_str: None,
-            cwnd: None,
             udp_mtu: None,
             disable_mtu_discovery: false,
             tls_cert: None,
@@ -946,11 +936,8 @@ mod resolve_tests {
             hop_interval: None,
             up_down: (None, None),
             fingerprint: None,
-            ca: None,
             udp_mtu: None,
             disable_mtu_discovery: false,
-            ca_str: None,
-            cwnd: None,
             tls_cert: None,
             tls_key: None,
         })

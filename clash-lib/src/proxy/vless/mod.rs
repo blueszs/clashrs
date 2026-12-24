@@ -508,7 +508,6 @@ mod tests {
         let xhttp_client = XhttpClient::new(
             "example.org".to_owned(),
             "/xhttp/".try_into()?,
-            "auto".to_owned(),
             HashMap::new(),
             None,
         );

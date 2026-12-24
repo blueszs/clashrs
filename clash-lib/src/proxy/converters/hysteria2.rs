@@ -1,5 +1,8 @@
 use crate::{
-    config::internal::proxy::{Hysteria2Obfs, OutboundHysteria2},
+    config::{
+        internal::proxy::{Hysteria2Obfs, OutboundHysteria2},
+        utils::warn,
+    },
     proxy::hysteria2::{self, Handler, HystOption, SalamanderObfs},
     session::SocksAddr,
 };
@@ -97,6 +100,18 @@ impl TryFrom<OutboundHysteria2> for Handler {
     fn try_from(value: OutboundHysteria2) -> Result<Self, Self::Error> {
         let addr = SocksAddr::try_from((value.server, value.port))?;
 
+        for (option, set) in [
+            ("ca", value.ca.is_some()),
+            ("ca-str", value.ca_str.is_some()),
+            ("cwnd", value.cwnd.is_some()),
+        ] {
+            if set {
+                warn(&format!(
+                    "hysteria2 {}: `{option}` is not supported",
+                    value.name
+                ));
+            }
+        }
         let obfs = match (value.obfs, value.obfs_password.as_ref()) {
             (Some(obfs), Some(passwd)) => match obfs {
                 Hysteria2Obfs::Salamander => {
@@ -136,7 +151,6 @@ impl TryFrom<OutboundHysteria2> for Handler {
                 .unwrap_or_else(|| addr.host()),
             addr,
             alpn: value.alpn.unwrap_or_default(),
-            ca: value.ca.map(|s| s.into()),
             fingerprint: value.fingerprint,
             skip_cert_verify: value.skip_cert_verify,
             passwd: value.password,
@@ -144,8 +158,6 @@ impl TryFrom<OutboundHysteria2> for Handler {
             hop_interval,
             obfs,
             up_down: (value.up.map(|x| x.0), value.down.map(|x| x.0)),
-            ca_str: value.ca_str,
-            cwnd: value.cwnd,
             udp_mtu: value.udp_mtu,
             disable_mtu_discovery: value.disable_mtu_discovery.unwrap_or(false),
             tls_cert: value.tls_cert,

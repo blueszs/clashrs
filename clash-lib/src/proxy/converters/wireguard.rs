@@ -90,7 +90,18 @@ impl TryFrom<&OutboundWireguard> for Handler {
             mtu: s.mtu,
             udp: s.udp.unwrap_or_default(),
             allowed_ips: s.allowed_ips.as_ref().map(|x| x.to_owned()),
-            reserved_bits: s.reserved_bits.as_ref().map(|x| x.to_owned()),
+            reserved_bits: s
+                .reserved_bits
+                .as_ref()
+                .map(|reserved| {
+                    reserved.bytes().ok_or_else(|| {
+                        Error::InvalidConfig(format!(
+                            "wireguard reserved of {} must be 3 bytes",
+                            s.common_opts.name
+                        ))
+                    })
+                })
+                .transpose()?,
         });
         Ok(h)
     }
@@ -140,6 +151,28 @@ mod tests {
         assert!(!load("10.0.0.2", "fd00::zz")?);
         assert!(!load("10.0.0.2", "10.0.0.3")?);
         assert!(!load("fd00::2", "fd00::2")?);
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_is_3_bytes_as_a_list_or_base64() -> anyhow::Result<()> {
+        for (reserved, valid) in [
+            ("[209, 98, 59]", true),
+            ("0WI7", true),
+            ("[1, 2]", false),
+            ("[1, 2, 3, 4]", false),
+            ("AA==", false),
+        ] {
+            for key in ["reserved", "reserved-bits"] {
+                let config: OutboundWireguard = serde_yaml::from_str(&format!(
+                    "{{name: wg, server: 127.0.0.1, port: 51820, ip: 10.0.0.2, \
+                     private-key: {KEY}, public-key: {KEY}, {key}: {reserved}}}"
+                ))?;
+                let bytes = config.reserved_bits.as_ref().and_then(|r| r.bytes());
+                assert_eq!(bytes, valid.then_some([209, 98, 59]), "{reserved}");
+                assert_eq!(Handler::try_from(&config).is_ok(), valid);
+            }
+        }
         Ok(())
     }
 }
