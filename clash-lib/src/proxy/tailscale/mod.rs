@@ -234,6 +234,26 @@ impl Handler {
     }
 }
 
+/// Binds a UDP socket to the device's IPv4 or IPv6 address.
+async fn bind_udp(
+    device: &::tailscale::Device,
+    ipv6: bool,
+) -> std::io::Result<::tailscale::netstack::UdpSocket> {
+    let local_ip = if ipv6 {
+        device.ipv6_addr().await.map(IpAddr::V6)
+    } else {
+        device.ipv4_addr().await.map(IpAddr::V4)
+    }
+    .map_err(|e| ts_error("failed to fetch tailscale address", e))?;
+    let port = rand::random_range(49152u16..=u16::MAX);
+    device.udp_bind((local_ip, port).into()).await.map_err(|e| {
+        ts_error(
+            format!("failed to bind tailscale udp socket on {local_ip}"),
+            e,
+        )
+    })
+}
+
 impl Drop for Handler {
     fn drop(&mut self) {
         if let Some(probe) = self.status.probe.lock().unwrap().take() {
@@ -297,47 +317,13 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
         let device = self.get_device().await?;
-        let local_ip: IpAddr = match &sess.destination {
-            // Strict: IP literal family must match — fail fast rather than
-            // binding wrong family
-            SocksAddr::Ip(addr) if addr.is_ipv6() => {
-                device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                    ts_error(
-                        "failed to fetch tailscale ipv6 address for ipv6 \
-                         destination",
-                        e,
-                    )
-                })?
-            }
-            SocksAddr::Ip(_) => {
-                device.ipv4_addr().await.map(IpAddr::V4).map_err(|e| {
-                    ts_error(
-                        "failed to fetch tailscale ipv4 address for ipv4 \
-                         destination",
-                        e,
-                    )
-                })?
-            }
-            // Domain destination: v4-first with v6 fallback is appropriate
-            SocksAddr::Domain(..) => match device.ipv4_addr().await {
-                Ok(ip) => IpAddr::V4(ip),
-                Err(_) => {
-                    device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                        ts_error("failed to fetch tailscale address", e)
-                    })?
-                }
+        let udp = match &sess.destination {
+            SocksAddr::Ip(addr) => bind_udp(&device, addr.is_ipv6()).await?,
+            SocksAddr::Domain(..) => match bind_udp(&device, false).await {
+                Ok(udp) => udp,
+                Err(_) => bind_udp(&device, true).await?,
             },
         };
-        let port = rand::random_range(49152u16..=u16::MAX);
-        let udp = device
-            .udp_bind((local_ip, port).into())
-            .await
-            .map_err(|e| {
-                ts_error(
-                    format!("failed to bind tailscale udp socket on {local_ip}"),
-                    e,
-                )
-            })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
         Ok(Connected::new(Box::new(d), self))
@@ -900,47 +886,61 @@ mod tests {
 
         // UDP via the tailscale datagram: exercise connect_datagram and the
         // Sink/Stream wrappers by sending a real DNS query to the homelab.
-        let resolver =
-            std::sync::Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver);
-        let sess = crate::session::Session {
-            destination: SocksAddr::Ip(udp_addr),
-            ..Default::default()
-        };
-        let mut dgram = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            h.connect_datagram(&sess, resolver),
-        )
-        .await
-        .expect("timed out creating tailscale datagram outbound")
-        .expect("connect_datagram over tailscale failed")
-        .io;
+        // The second session is bound to IPv6 and has to bind IPv4 for the
+        // query.
+        let ipv6 = device
+            .ipv6_addr()
+            .await
+            .expect("tailscale device failed to acquire IPv6 address");
+        for opened_for in [udp_addr, SocketAddr::from((ipv6, 53))] {
+            let resolver = std::sync::Arc::new(
+                crate::proxy::utils::test_utils::noop::NoopResolver,
+            );
+            let sess = crate::session::Session {
+                destination: SocksAddr::Ip(opened_for),
+                ..Default::default()
+            };
+            let mut dgram = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.connect_datagram(&sess, resolver),
+            )
+            .await
+            .expect("timed out creating tailscale datagram outbound")
+            .expect("connect_datagram over tailscale failed")
+            .io;
 
-        let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
-        let pkt = UdpPacket {
-            data: query,
-            src_addr: SocksAddr::Ip(std::net::SocketAddr::new(addr.into(), 0)),
-            dst_addr: SocksAddr::Ip(udp_addr),
-            inbound_user: None,
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), dgram.send(pkt))
+            let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
+            let pkt = UdpPacket {
+                data: query,
+                src_addr: SocksAddr::Ip(std::net::SocketAddr::new(addr.into(), 0)),
+                dst_addr: SocksAddr::Ip(udp_addr),
+                inbound_user: None,
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                dgram.send(pkt),
+            )
             .await
             .expect("timed out sending datagram over tailscale")
             .expect("datagram send over tailscale failed");
 
-        let resp =
-            tokio::time::timeout(std::time::Duration::from_secs(20), dgram.next())
-                .await
-                .expect("timed out receiving datagram over tailscale")
-                .expect("datagram stream ended without a response");
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                dgram.next(),
+            )
+            .await
+            .expect("timed out receiving datagram over tailscale")
+            .expect("datagram stream ended without a response");
 
-        assert!(
-            resp.data.len() >= 2,
-            "expected non-empty datagram response over tailscale"
-        );
-        let resp_txid = u16::from_be_bytes([resp.data[0], resp.data[1]]);
-        assert_eq!(
-            resp_txid, DNS_TEST_TXID,
-            "unexpected DNS transaction id in datagram response"
-        );
+            assert!(
+                resp.data.len() >= 2,
+                "expected non-empty datagram response over tailscale"
+            );
+            let resp_txid = u16::from_be_bytes([resp.data[0], resp.data[1]]);
+            assert_eq!(
+                resp_txid, DNS_TEST_TXID,
+                "unexpected DNS transaction id in datagram response"
+            );
+        }
     }
 }
