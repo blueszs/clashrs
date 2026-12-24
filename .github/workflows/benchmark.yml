@@ -70,9 +70,14 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
+      # The build uses target-cpu=native, so its objects only run on the same CPU.
+      - name: Identify the runner CPU
+        id: cpu
+        run: echo "hash=$(gcc -march=native -Q --help=target | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
       - uses: ./.workflow-actions/.github/actions/setup-sccache
         with:
-          key-prefix: benchmark
+          key-prefix: benchmark-${{ steps.cpu.outputs.hash }}
 
       - name: Test the TUN benchmark scripts
         run: |
