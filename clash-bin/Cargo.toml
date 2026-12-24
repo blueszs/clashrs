@@ -54,8 +54,8 @@ ctrlc = { version = "3", features = ["termination"] }
 tracing = "0.1"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7", optional = true }
-tikv-jemalloc-ctl = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
+tikv-jemalloc-ctl = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

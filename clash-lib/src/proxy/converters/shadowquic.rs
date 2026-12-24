@@ -44,7 +44,9 @@ impl TryFrom<&OutboundShadowQuic> for Handler {
                 min_mtu: s.min_mtu.unwrap_or(default_min_mtu()),
                 keep_alive_interval: s
                     .keep_alive_interval
-                    .unwrap_or(default_keep_alive_interval()),
+                    .map_or_else(default_keep_alive_interval, |ms| {
+                        u64::from(ms).into()
+                    }),
                 blackhole_detection: default_blackhole_detection(),
 
                 protect_path: None,

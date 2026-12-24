@@ -7,8 +7,8 @@ use bollard::{
     models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding},
     query_parameters::{
         CreateContainerOptions, CreateImageOptions, CreateImageOptionsBuilder,
-        LogsOptions, RemoveContainerOptions, StartContainerOptions,
-        UploadToContainerOptions,
+        InspectImageOptions, LogsOptions, RemoveContainerOptions,
+        StartContainerOptions, UploadToContainerOptions,
     },
 };
 use bytes::Bytes;
@@ -103,9 +103,10 @@ impl DockerTestRunner {
         // Immutable fixtures remain usable when the registry is unavailable.
         // Mutable tags still refresh on every run.
         let cached_pinned = match container_conf.image.as_deref() {
-            Some(image) if image.contains("@sha256:") => {
-                docker.inspect_image(image).await.is_ok()
-            }
+            Some(image) if image.contains("@sha256:") => docker
+                .inspect_image(image, None::<InspectImageOptions>)
+                .await
+                .is_ok(),
             _ => false,
         };
         if !cached_pinned {

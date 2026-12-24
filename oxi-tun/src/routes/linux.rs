@@ -570,7 +570,7 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() -> anyhow::Result<()> 
 fn setup_replaces_rules_left_by_a_crash() -> anyhow::Result<()> {
     // The same rule from another program (wg-quick) must be left alone.
     ip_rule(&["add", "table", "main", "suppress_prefixlength", "0"])?;
-    // And one netlink-packet-route cannot decode must not stop the cleanup.
+    // A tun_id rule from another source must not stop the cleanup.
     ip_rule(&["add", "tun_id", "7", "table", "100"])?;
     scopeguard::defer! {
         let _ = std::process::Command::new("ip")

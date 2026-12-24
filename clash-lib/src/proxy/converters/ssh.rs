@@ -1,5 +1,5 @@
 use russh::keys::{EcdsaCurve, HashAlg};
-use totp_rs::{Rfc6238, Secret, TOTP};
+use totp_rs::{Builder, Secret};
 use tracing::warn;
 
 use crate::{
@@ -59,52 +59,49 @@ impl TryFrom<&OutboundSsh> for Handler {
                 .filter_map(|s| str_to_algo(s))
                 .collect::<Vec<_>>()
         });
-        let totp: Option<Result<TOTP, Self::Error>> =
-            s.totp_opt.clone().map(|t| match t {
-                crate::config::internal::proxy::TotpOption::OtpAuth(secret) => {
-                    let rfc6238 = Rfc6238::with_defaults(
-                        Secret::Encoded(secret).to_bytes().map_err(|e| {
+        let invalid_secret = |e| {
+            crate::Error::InvalidConfig(format!("ssh totp, invalid secret {e:?}"))
+        };
+        let totp: Option<Result<totp_rs::Totp, Self::Error>> =
+            s.totp_opt.clone().map(|t| {
+                let builder = match t {
+                    crate::config::internal::proxy::TotpOption::OtpAuth(secret) => {
+                        Builder::new().with_secret(
+                            Secret::try_from_base32(secret)
+                                .map_err(invalid_secret)?,
+                        )
+                    }
+                    crate::config::internal::proxy::TotpOption::Common(
+                        common_opt,
+                    ) => {
+                        let Totp {
+                            secret,
+                            screw,
+                            step,
+                            digits,
+                            algorithm,
+                        } = common_opt;
+                        let digits = u8::try_from(digits).map_err(|_| {
                             crate::Error::InvalidConfig(format!(
-                                "ssh totp, invalid secret {e:?}"
+                                "ssh totp, invalid digits {digits}"
                             ))
-                        })?,
-                    )
-                    .map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "ssh totp, invalid totp: {e}"
-                        ))
-                    })?;
-                    TOTP::from_rfc6238(rfc6238).map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "ssh totp, invalid totp: {e}"
-                        ))
-                    })
-                }
-                crate::config::internal::proxy::TotpOption::Common(common_opt) => {
-                    let Totp {
-                        secret,
-                        screw,
-                        step,
-                        digits,
-                        algorithm,
-                    } = common_opt;
-                    TOTP::new(
-                        algorithm,
-                        digits,
-                        screw,
-                        step,
-                        Secret::Encoded(secret).to_bytes().map_err(|e| {
-                            crate::Error::InvalidConfig(format!(
-                                "ssh totp, invalid secret {e:?}"
-                            ))
-                        })?,
-                    )
-                    .map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "ssh totp, invalid totp: {e}"
-                        ))
-                    })
-                }
+                        })?;
+                        Builder::new()
+                            .with_algorithm(algorithm)
+                            .with_digits(digits)
+                            .with_skew(screw.into())
+                            .with_step_duration(step)
+                            .with_secret(
+                                Secret::try_from_base32(secret)
+                                    .map_err(invalid_secret)?,
+                            )
+                    }
+                };
+                builder.build().map_err(|e| {
+                    crate::Error::InvalidConfig(format!(
+                        "ssh totp, invalid totp: {e}"
+                    ))
+                })
             });
 
         let totp = match totp {

@@ -128,7 +128,7 @@ fn interface_state(family: ADDRESS_FAMILY, index: u32) -> Option<InterfaceState>
     // SAFETY: `row` names the interface to read and receives its entry.
     unsafe { GetIpInterfaceEntry(&mut row) }
         .is_ok()
-        .then_some((row.Connected, row.Metric))
+        .then_some((row.Connected != 0, row.Metric))
 }
 
 fn interface_states() -> io::Result<HashMap<InterfaceKey, InterfaceState>> {
@@ -152,7 +152,7 @@ fn interface_states() -> io::Result<HashMap<InterfaceKey, InterfaceState>> {
         .map(|row| {
             (
                 (row.Family.0, row.InterfaceIndex),
-                (row.Connected, row.Metric),
+                (row.Connected != 0, row.Metric),
             )
         })
         .collect())
@@ -178,7 +178,7 @@ impl NotifySource {
                 AF_UNSPEC,
                 Some(route_changed),
                 context,
-                false,
+                0,
                 &mut handle,
             )
             .ok()?;
@@ -187,7 +187,7 @@ impl NotifySource {
                 AF_UNSPEC,
                 Some(interface_changed),
                 Some(context),
-                false,
+                0,
                 &mut handle,
             )
             .ok()?;
@@ -196,7 +196,7 @@ impl NotifySource {
                 AF_UNSPEC,
                 Some(address_changed),
                 Some(context),
-                false,
+                0,
                 &mut handle,
             )
             .ok()?;

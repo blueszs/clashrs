@@ -54,7 +54,9 @@ fn default_interface_index(family: ADDRESS_FAMILY) -> Option<u32> {
             InterfaceIndex: index,
             ..Default::default()
         };
-        if unsafe { GetIpInterfaceEntry(&mut iface) }.is_err() || !iface.Connected {
+        if unsafe { GetIpInterfaceEntry(&mut iface) }.is_err()
+            || iface.Connected == 0
+        {
             return None;
         }
         Some(iface.Metric)

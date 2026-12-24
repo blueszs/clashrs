@@ -22,7 +22,8 @@ use tracing::{debug, error, info, trace, warn};
 use wasmtime::{
     Config, Engine, ResourceLimiter, Store, UpdateDeadline,
     component::{
-        Accessor, Component, HasData, Linker, Resource, ResourceTable, StreamReader,
+        Access, Accessor, Component, HasData, Linker, Resource, ResourceTable,
+        StreamReader,
     },
     error::Context as _,
 };
@@ -408,11 +409,11 @@ impl host::Host for State {
 impl host::HostDialer for State {}
 
 impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
-    async fn drop(
-        accessor: &Accessor<T, Self>,
+    fn drop(
+        mut access: Access<'_, T, Self>,
         rep: Resource<DialerCtx>,
     ) -> wasmtime::Result<()> {
-        accessor.with(|mut a| a.get().table.delete(rep))?;
+        access.get().table.delete(rep)?;
         Ok(())
     }
 

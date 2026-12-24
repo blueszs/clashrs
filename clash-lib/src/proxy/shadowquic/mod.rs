@@ -34,7 +34,8 @@ use super::{
     PlainProxyAPIResponse, ProxyInfo,
 };
 // This is ugly, it may be exposed better by shadowquic in the future
-type SQConn = shadowquic::squic::SQConn<<EndClient as QuicClient>::C>;
+type SQClientConn =
+    shadowquic::squic::outbound::SQClientConn<<EndClient as QuicClient>::C>;
 pub type HandlerOptions = config::ShadowQuicClientCfg;
 
 #[cfg(socket_mark)]
@@ -74,7 +75,7 @@ impl SocketFactory for BoundSocketFactory {
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
-    connection: SQConn,
+    connection: SQClientConn,
 }
 
 /// How long a replaced connection gets to deliver the end of its last streams.
@@ -581,7 +582,7 @@ mod connection_tests {
     #[tokio::test]
     async fn connection_closes_after_its_last_user() -> anyhow::Result<()> {
         let (_server, mut opts) = loopback_server().await;
-        opts.keep_alive_interval = 1000;
+        opts.keep_alive_interval = 1000.into();
         let handler = Handler::new("test".into(), opts);
         let resolver = Arc::new(MockClashResolver::new());
         let user = handler.prepare_conn(&Session::default(), resolver).await?;

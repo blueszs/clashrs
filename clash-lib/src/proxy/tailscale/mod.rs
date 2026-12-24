@@ -486,7 +486,12 @@ async fn probe(
                 node.tailnet.as_deref(),
                 node.tailnet_address.ipv4.addr(),
                 node.tailnet_address.ipv6.addr(),
-                node.node_key_expiry,
+                node.node_key_expiry.and_then(|t| {
+                    chrono::DateTime::from_timestamp(
+                        t.as_second(),
+                        u32::try_from(t.subsec_nanosecond()).unwrap_or(0),
+                    )
+                }),
                 node.derp_region.map(|r| r.to_string()),
             ),
             // Keep the identity from the last answer rather than dropping it.

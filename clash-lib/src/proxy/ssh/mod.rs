@@ -47,7 +47,7 @@ pub struct HandlerOptions {
     /// try public key first, then password
     pub password: Option<String>,
     /// TOTP secret, support full config and Rfc6238
-    pub totp: Option<totp_rs::TOTP>,
+    pub totp: Option<totp_rs::Totp>,
     /// key content or path
     /// if contains "PRIVATE KEY", it's raw content, otherwise it's a file path
     /// if so, it can start with "~" to represent home directory,
