@@ -12,7 +12,7 @@ use crate::{
         remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
         router::{RuleMatcher, map_rule_type, rules::geodata::GeoSiteMatcher},
     },
-    config::internal::rule::{RuleKind, RuleType},
+    config::internal::rule::{RuleKind, RuleType, split_rule_options},
     session,
 };
 
@@ -62,25 +62,6 @@ impl RuleExpression {
             RuleExpression::Not(expr) => expr.should_find_process(),
         }
     }
-}
-
-/// Split trailing rule options (`no-resolve`, `interface=...`) off a sub-rule
-/// body such as `cncidr,no-resolve`. Only recognized options are split off, so
-/// payloads that contain commas (e.g. `DOMAIN-REGEX,^a{1,3}$`) are kept whole.
-fn split_sub_rule_options(rest: &str) -> (&str, Vec<&str>) {
-    let mut payload = rest;
-    let mut params = Vec::new();
-    while let Some((head, last)) = payload.rsplit_once(',') {
-        let last = last.trim();
-        if last == "no-resolve" || last.starts_with("interface=") {
-            params.push(last);
-            payload = head;
-        } else {
-            break;
-        }
-    }
-    params.reverse();
-    (payload.trim(), params)
 }
 
 /// Parsing and evaluation recurse, so deep nesting would overflow the stack.
@@ -352,7 +333,7 @@ impl CompositeRule {
         }
 
         // It's a leaf rule - parse as RuleType
-        let (payload, params) = split_sub_rule_options(rest);
+        let (payload, params) = split_rule_options(rest);
         let rule = RuleType::from_parts(rule_type, payload, "", Some(params))?;
         if rule.interface().is_some() {
             return Err(crate::Error::InvalidConfig(format!(

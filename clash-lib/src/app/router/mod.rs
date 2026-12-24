@@ -676,30 +676,41 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
         use crate::{
-            app::remote_content_manager::providers::rule_provider::{
-                RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+            app::remote_content_manager::providers::{
+                Provider,
+                rule_provider::{
+                    RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+                },
             },
             config::def::{RuleSetBehavior, RuleSetFormat},
         };
         use std::collections::HashMap;
 
         let mut registry: HashMap<String, ThreadSafeRuleProvider> = HashMap::new();
-        for (name, behavior) in [
-            ("cidr", RuleSetBehavior::Ipcidr),
-            ("classical", RuleSetBehavior::Classical),
-            ("domains", RuleSetBehavior::Domain),
+        for (name, behavior, rules) in [
+            ("cidr", RuleSetBehavior::Ipcidr, vec![]),
+            (
+                "classical",
+                RuleSetBehavior::Classical,
+                vec!["DOMAIN,a.test", "IP-CIDR,10.0.0.0/8"],
+            ),
+            (
+                "classical-domains",
+                RuleSetBehavior::Classical,
+                vec!["DOMAIN,a.test", "IP-CIDR,10.0.0.0/8,no-resolve"],
+            ),
+            ("domains", RuleSetBehavior::Domain, vec![]),
         ] {
-            registry.insert(
-                name.to_owned(),
-                Arc::new(RuleProviderImpl::new(RuleProviderOptions {
-                    format: RuleSetFormat::Text,
-                    inline_rules: Some(vec![]),
-                    ..RuleProviderOptions::for_test(name, behavior)
-                })),
-            );
+            let provider = RuleProviderImpl::new(RuleProviderOptions {
+                format: RuleSetFormat::Text,
+                inline_rules: Some(rules.into_iter().map(str::to_owned).collect()),
+                ..RuleProviderOptions::for_test(name, behavior)
+            });
+            provider.initialize().await?;
+            registry.insert(name.to_owned(), Arc::new(provider));
         }
 
         let should_resolve = |line: &str| {
@@ -716,6 +727,7 @@ mod tests {
         assert!(!should_resolve("RULE-SET,cidr,DIRECT,no-resolve")?);
         assert!(should_resolve("RULE-SET,classical,DIRECT")?);
         assert!(!should_resolve("RULE-SET,classical,DIRECT,no-resolve")?);
+        assert!(!should_resolve("RULE-SET,classical-domains,DIRECT")?);
         assert!(!should_resolve("RULE-SET,domains,DIRECT")?);
         Ok(())
     }

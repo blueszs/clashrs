@@ -3,7 +3,6 @@ use crate::{
         remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
         router::rules::RuleMatcher,
     },
-    config::def::RuleSetBehavior,
     session::Session,
 };
 
@@ -54,12 +53,8 @@ impl RuleMatcher for RuleSet {
         "RuleSet"
     }
 
-    /// Resolve the destination domain before matching unless `no-resolve` is
-    /// set. Domain rule-sets never match on IPs, so they never
-    /// need resolution.
     fn should_resolve_ip(&self) -> bool {
-        !self.no_resolve
-            && !matches!(self.rule_provider.behavior(), RuleSetBehavior::Domain)
+        !self.no_resolve && self.rule_provider.should_resolve_ip()
     }
 
     fn should_find_process(&self) -> bool {
