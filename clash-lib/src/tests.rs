@@ -218,13 +218,9 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     crate::setup_default_crypto_provider();
-    let free_port = || {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    // Below the ephemeral ports, which tests running in parallel bind.
+    let mut free_ports = (23000..24000)
+        .filter(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok());
     // Binding the port to probe it could keep the listener from starting.
     let listening = async |port: u16| {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -232,7 +228,9 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
             .is_ok()
     };
     let cwd = tempfile::tempdir().unwrap();
-    let (api, candidate) = (free_port(), free_port());
+    let (Some(api), Some(candidate)) = (free_ports.next(), free_ports.next()) else {
+        panic!("no free ports");
+    };
     // Providers load one after another, in no set order. The first
     // download gets a listener at once; the second waits to be released.
     let listeners = format!(

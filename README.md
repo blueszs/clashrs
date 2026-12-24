@@ -61,6 +61,7 @@ mcp:
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [Roadmap](https://github.com/oxi-proxy/clash-rs/issues/59)
 - [Telegram User Group](https://t.me/thisisnotclash)
+- [QEMU guest tests for the TUN lifecycle and TCP/UDP echo](.github/docs/qemu/README.md)
 
 Install Git hooks with [pre-commit](https://pre-commit.com/) before submitting changes:
 
@@ -73,5 +74,3 @@ pre-commit install
 
 - [Dreamacro/clash](https://github.com/Dreamacro/clash)
 - [eycorsican/leaf](https://github.com/eycorsican/leaf)
-
-[QEMU guest tests for the TUN lifecycle and TCP/UDP echo](.github/docs/qemu/README.md)

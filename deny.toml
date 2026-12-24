@@ -1,0 +1,11 @@
+[graph]
+all-features = true
+
+[advisories]
+# Only vulnerabilities: no replacement for an unmaintained crate is urgent.
+unmaintained = "none"
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 is only affected when built with nightly" },
+    { id = "RUSTSEC-2023-0071", reason = "arti needs rsa 0.9; Tor clients only verify RSA signatures" },
+    { id = "RUSTSEC-2026-0459", reason = "arti needs the old SQLite; it only opens its own cache" },
+]

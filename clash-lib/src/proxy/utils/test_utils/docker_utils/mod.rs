@@ -17,6 +17,10 @@ use tokio::{
 };
 use tracing::{debug, info, trace};
 
+/// For one destination. Emulated targets take seconds for a handshake.
+const ATTEMPT_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(qemu_emulated) { 30 } else { 3 });
+
 // Keep Docker test ports below the Linux ephemeral range.
 #[cfg(docker_test)]
 pub(super) static PORT_COUNTER: std::sync::atomic::AtomicU16 =
@@ -224,7 +228,7 @@ pub async fn ping_pong_test(
             };
 
             let stream = match tokio::time::timeout(
-                Duration::from_secs(3),
+                ATTEMPT_TIMEOUT,
                 handler.connect_stream(&sess, resolver.clone()),
             )
             .await
@@ -246,16 +250,14 @@ pub async fn ping_pong_test(
                 }
                 Err(_) => {
                     tracing::error!(
-                        "connect_stream timeout (5s) for destination(tcp): {}",
+                        "connect_stream timed out for destination(tcp): {}",
                         destination
                     );
                     continue;
                 }
             };
 
-            match tokio::time::timeout(Duration::from_secs(3), proxy_fn(stream.io))
-                .await
-            {
+            match tokio::time::timeout(ATTEMPT_TIMEOUT, proxy_fn(stream.io)).await {
                 Ok(Ok(())) => {
                     tracing::info!(
                         "proxy_fn succeeded for destination(tcp): {}",
@@ -273,7 +275,7 @@ pub async fn ping_pong_test(
                 }
                 Err(_) => {
                     tracing::error!(
-                        "proxy_fn timeout (3s) for destination(tcp): {}",
+                        "proxy_fn timed out for destination(tcp): {}",
                         destination
                     );
                     continue;
@@ -398,7 +400,7 @@ pub async fn ping_pong_udp_test(
                 };
 
             match tokio::time::timeout(
-                Duration::from_secs(3),
+                ATTEMPT_TIMEOUT,
                 proxy_fn(datagram.io, src, dst),
             )
             .await
@@ -420,7 +422,7 @@ pub async fn ping_pong_udp_test(
                 }
                 Err(_) => {
                     tracing::error!(
-                        "proxy_fn(udp) timeout (3s) for destination: {}",
+                        "proxy_fn(udp) timed out for destination: {}",
                         destination
                     );
                     continue;
@@ -495,7 +497,9 @@ pub async fn dns_test(handler: Arc<dyn OutboundHandler>) -> anyhow::Result<()> {
     for _ in 0..3 {
         sink.send(udp_packet.clone()).await?;
 
-        if let Some(pkt) = stream.next().await {
+        // The request or its answer may be lost.
+        let answer = tokio::time::timeout(ATTEMPT_TIMEOUT, stream.next()).await;
+        if let Ok(Some(pkt)) = answer {
             assert!(!pkt.data.is_empty());
             tracing::debug!("dns test time cost: {:?}", start_time.elapsed());
             return Ok(());
