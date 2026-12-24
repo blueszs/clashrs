@@ -39,6 +39,10 @@ use udp_dns::UdpDns;
 pub use virtual_ip::VirtualIpDevice;
 
 const MAX_PACKET: usize = 65536;
+/// Datagrams that a UDP socket buffers in each direction.
+const UDP_SLOTS: usize = 256;
+/// Datagrams that wait for room in a UDP socket.
+const MAX_UDP_QUEUE: usize = 1024;
 
 #[allow(clippy::large_enum_variant)]
 enum Socket {
@@ -357,7 +361,11 @@ impl DeviceManager {
                             if let Some(local) = udp_queue.get_mut(&handle)
                                 && local.generation == generation
                             {
-                                local.queue.push_back((data, active));
+                                if active && local.queue.len() >= MAX_UDP_QUEUE {
+                                    debug!("wireguard: tunnel is behind, dropping udp packet");
+                                } else {
+                                    local.queue.push_back((data, active));
+                                }
                                 next_poll = NextPoll::Now;
                             }
                         }
@@ -470,6 +478,11 @@ impl DeviceManager {
 
                                                 match socket.send_slice(&pkt.data, (ip, pkt.dst_addr.port())) {
                                                     Ok(_) => {}
+                                                    // Sent once the device took what is buffered.
+                                                    Err(udp::SendError::BufferFull) if socket.send_queue() > 0 => {
+                                                        local.queue.push_front((pkt, active));
+                                                        break;
+                                                    }
                                                     Err(e) => {
                                                         error!(
                                                             "Failed to send slice via virtual client socket: {:?}",
@@ -560,8 +573,8 @@ impl DeviceManager {
     }
 
     fn new_client_datagram() -> udp::Socket<'static> {
-        let rx_meta = vec![udp::PacketMetadata::EMPTY; 10];
-        let tx_meta = vec![udp::PacketMetadata::EMPTY; 10];
+        let rx_meta = vec![udp::PacketMetadata::EMPTY; UDP_SLOTS];
+        let tx_meta = vec![udp::PacketMetadata::EMPTY; UDP_SLOTS];
         let rx_data = vec![0u8; MAX_PACKET];
         let tx_data = vec![0u8; MAX_PACKET];
         let udp_rx_buffer = udp::PacketBuffer::new(rx_meta, rx_data);

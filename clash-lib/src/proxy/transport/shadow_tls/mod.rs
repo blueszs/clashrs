@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use rand::{RngExt, distr::Distribution};
 use std::{io, ptr::copy_nonoverlapping, sync::Arc};
 use stream::{HandshakeCodec, verified_stream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use utils::Hmac;
 
@@ -181,7 +181,6 @@ async fn fake_request<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = stream.shutdown().await;
 
     // read until eof
-    let mut buf = Vec::with_capacity(1024);
-    let r = stream.read_to_end(&mut buf).await;
-    r.map(|_| ())
+    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+    Ok(())
 }

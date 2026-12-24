@@ -778,3 +778,45 @@ async fn one_udp_socket_serves_both_ip_versions() -> anyhow::Result<()> {
     peer.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_burst_of_small_udp_packets_is_not_dropped() -> anyhow::Result<()> {
+    const COUNT: usize = 100;
+    let (to_peer, mut from_device) = tokio::sync::mpsc::channel(1024);
+    let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+    let (notifier, notified) = tokio::sync::mpsc::channel(1);
+    let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+    let ip = Ipv4Addr::new(10, 0, 0, 2);
+    let manager = Arc::new(DeviceManager::new(ip, None, vec![]));
+    let poller = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.poll_sockets(device, notified).await }
+    });
+    let mut udp = manager.new_udp_socket(no_lookups()).await;
+    let remote = SocketAddr::from(([10, 0, 0, 1], 53));
+    udp.send(UdpPacket::new(
+        b"hello".to_vec(),
+        SocksAddr::any_ipv4(),
+        SocksAddr::Ip(remote),
+    ))
+    .await?;
+    let request = from_device
+        .recv()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("device stopped"))?;
+    let port = u16::from_be_bytes([request[20], request[21]]);
+
+    // All of them are queued before the device runs again.
+    let builder = etherparse::PacketBuilder::ipv4([10, 0, 0, 1], ip.octets(), 64)
+        .udp(53, port);
+    let mut reply = Vec::new();
+    builder.write(&mut reply, b"hello")?;
+    for _ in 0..COUNT {
+        to_device.try_send((PortProtocol::Udp, reply.clone().into()))?;
+    }
+    let replies = udp.take(COUNT).collect::<Vec<_>>();
+    let replies = tokio::time::timeout(Duration::from_secs(5), replies).await?;
+    assert_eq!(replies.len(), COUNT);
+    poller.abort();
+    Ok(())
+}

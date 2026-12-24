@@ -20,7 +20,14 @@ use crate::{
 
 use async_trait::async_trait;
 use etherparse::PacketBuilder;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 use tokio::net::TcpListener;
 use tracing::{debug, info, trace, warn};
 use udp::UdpReceiver;
@@ -259,12 +266,59 @@ async fn sendto_with_src(
         dst
     };
     let addr = socket2::SockAddr::from(addr);
-    socket
-        .async_io(tokio::io::Interest::WRITABLE, |socket| {
-            socket.send_to(&packet, &addr)
-        })
-        .await?;
+    let send = async |packet: &[u8]| {
+        socket
+            .async_io(tokio::io::Interest::WRITABLE, |socket| {
+                socket.send_to(packet, &addr)
+            })
+            .await
+    };
+    match send(&packet).await {
+        // The kernel does not fragment what a raw socket sends.
+        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
+            for fragment in ip_fragments(&packet, src.is_ipv4()) {
+                send(&fragment).await?;
+            }
+        }
+        result => {
+            result?;
+        }
+    }
     Ok(())
+}
+
+/// Splits a UDP packet without IP options or extension headers into fragments
+/// that fit the smallest IPv6 MTU, 1280 bytes. For IPv4 the kernel fills in the
+/// header checksum.
+fn ip_fragments(packet: &[u8], ipv4: bool) -> impl Iterator<Item = Vec<u8>> {
+    const DATA_LEN: usize = 1232;
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (header, data) = packet.split_at(if ipv4 { 20 } else { 40 });
+    data.chunks(DATA_LEN).enumerate().map(move |(i, chunk)| {
+        let offset = i * DATA_LEN;
+        let more = offset + chunk.len() < data.len();
+        let mut fragment = header.to_vec();
+        if ipv4 {
+            let len = (header.len() + chunk.len()) as u16;
+            let flags = (offset / 8) as u16 | u16::from(more) << 13;
+            fragment[2..4].copy_from_slice(&len.to_be_bytes());
+            // The kernel replaces zero, differently for each fragment.
+            let id = (id % u32::from(u16::MAX)) as u16 + 1;
+            fragment[4..6].copy_from_slice(&id.to_be_bytes());
+            fragment[6..8].copy_from_slice(&flags.to_be_bytes());
+        } else {
+            let len = (8 + chunk.len()) as u16;
+            let flags = offset as u16 | u16::from(more);
+            fragment[4..6].copy_from_slice(&len.to_be_bytes());
+            let next_header = std::mem::replace(&mut fragment[6], 44);
+            fragment.extend([next_header, 0]);
+            fragment.extend(flags.to_be_bytes());
+            fragment.extend(id.to_be_bytes());
+        }
+        fragment.extend(chunk);
+        fragment
+    })
 }
 
 async fn handle_inbound_datagram(
@@ -454,6 +508,38 @@ mod tests {
     fn gro_preserves_datagram_boundaries() {
         assert!(udp_datagrams(b"abcde", 0).eq([b"abcde".as_slice()]));
         assert!(udp_datagrams(b"abcde", 2).eq([b"ab".as_slice(), b"cd", b"e"]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable Linux network namespace with loopback up"]
+    async fn replies_larger_than_the_mtu_are_fragmented() -> anyhow::Result<()> {
+        let status = std::process::Command::new("ip")
+            .args(["link", "set", "lo", "mtu", "1500"])
+            .status()?;
+        anyhow::ensure!(status.success(), "can't set the mtu");
+        let sockets = ReplySockets {
+            v4: Some(new_reply_socket(socket2::Domain::IPV4)?),
+            v6: Some(new_reply_socket(socket2::Domain::IPV6)?),
+        };
+        for ip in ["127.0.0.1", "::1"] {
+            let ip: std::net::IpAddr = ip.parse()?;
+            let receiver = tokio::net::UdpSocket::bind((ip, 0)).await?;
+            let src = SocketAddr::new(ip, 32188);
+            for len in [1400, 5000, 60000] {
+                let reply: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                sendto_with_src(&sockets, &reply, receiver.local_addr()?, src)
+                    .await?;
+                let mut buf = vec![0; 65536];
+                let (n, peer) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    receiver.recv_from(&mut buf),
+                )
+                .await??;
+                assert_eq!(peer, src);
+                assert!(buf[..n] == reply, "{ip} {len}: got {n} bytes");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

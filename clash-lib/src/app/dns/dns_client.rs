@@ -77,8 +77,6 @@ mod tests {
         op,
         rr::{Name, rdata::opt::EdnsOption},
     };
-    use tokio::net::UdpSocket;
-
     fn client_with_ecs(ecs: Option<EdnsClientSubnet>) -> DnsClient {
         DnsClient::with_opts(Opts {
             father: None,
@@ -146,27 +144,6 @@ mod tests {
         assert!(client.live_client().await.is_some());
     }
 
-    #[tokio::test]
-    async fn a_late_failure_keeps_the_next_connection() -> anyhow::Result<()> {
-        let mut client = client_with_ecs(None);
-        client.opts.host = url::Host::Domain("dns.test".to_owned());
-        let mut generations = Vec::new();
-        for _ in 0..2 {
-            let addr = "127.0.0.1:53".parse()?;
-            let (c, bg) =
-                dns_stream_builder(&client.opts, DNSNetMode::Udp, addr, None)
-                    .await?;
-            let generation = client.inner.read().await.generation;
-            let published = client.publish(generation, c, bg).await;
-            generations.extend(published.map(|(_, generation)| generation));
-        }
-        client.forget_address(generations[0]).await;
-        assert!(client.live_client().await.is_some());
-        client.forget_address(generations[1]).await;
-        assert!(client.live_client().await.is_none());
-        Ok(())
-    }
-
     fn build_message(record_type: RecordType) -> Message {
         let mut msg = Message::new(
             0,
@@ -212,7 +189,7 @@ mod tests {
         client.opts.port = addr.port();
         client.opts.net = DNSNetMode::Tcp;
         client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
-        let (handle, _) = client.connect().await.unwrap();
+        let handle = client.connect().await.unwrap();
         let mut msg = Message::query();
         msg.add_query(op::Query::query(
             Name::from_ascii("batch.test.").unwrap(),
@@ -291,24 +268,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_query_looks_up_the_nameserver_again() -> anyhow::Result<()> {
-        let server = UdpSocket::bind("127.0.0.1:0").await?;
-        let port = server.local_addr()?.port();
-        tokio::spawn(async move {
-            let mut buf = [0; 512];
-            while let Ok((len, peer)) = server.recv_from(&mut buf).await {
-                let mut reply = Message::from_vec(&buf[..len])?;
-                reply.metadata.message_type = op::MessageType::Response;
-                server.send_to(&reply.to_vec()?, peer).await?;
-            }
-            anyhow::Ok(())
-        });
-
+    async fn nameserver_is_looked_up_for_every_connect() -> anyhow::Result<()> {
         let mut father = dns::MockClashResolver::new();
         let mut results = vec![
-            Ok(Some(IpAddr::from([127, 0, 0, 1]))),
-            // Nothing answers here.
-            Ok(Some(net::Ipv6Addr::LOCALHOST.into())),
+            Ok(Some(IpAddr::from([192, 0, 2, 2]))),
+            Ok(Some(IpAddr::from([192, 0, 2, 1]))),
             Err(anyhow!("no network")),
         ];
         father
@@ -317,16 +281,12 @@ mod tests {
             .returning(move |_, _| results.pop().unwrap_or(Ok(None)));
         let mut client = client_with_ecs(None);
         client.opts.host = url::Host::Domain("dns.example".to_owned());
-        client.opts.port = port;
         client.opts.father = Some(Arc::new(father));
 
-        let query = build_message(RecordType::A);
-        assert!(client.exchange(&query).await.is_err());
-        assert!(client.exchange(&query).await.is_err());
-        client.exchange(&query).await?;
-        // A failure of an earlier connection must not drop this one.
-        client.forget_address(0).await;
-        client.exchange(&query).await?;
+        assert!(client.server_addr().await.is_err());
+        for addr in ["192.0.2.1:53", "192.0.2.2:53"] {
+            assert_eq!(client.server_addr().await?.to_string(), addr);
+        }
         Ok(())
     }
 
@@ -457,7 +417,7 @@ mod tests {
             EdnsOption::Subnet(subnet) => {
                 assert_eq!(subnet.addr(), net::IpAddr::from([1, 2, 3, 0]));
                 assert_eq!(subnet.source_prefix(), 24);
-                assert_eq!(subnet.scope_prefix(), 24);
+                assert_eq!(subnet.scope_prefix(), 0);
             }
             _ => panic!("unexpected edns option"),
         }
@@ -674,8 +634,8 @@ impl Opts {
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
     bg_handle: Option<JoinHandle<()>>,
-    /// Bumped when `c` is dropped: a connection set up before a `reset` may use
-    /// the old interface, and is not kept.
+    /// Bumped by `reset`: a connection set up before it may use the old
+    /// interface, and is not kept.
     generation: u64,
 }
 
@@ -704,16 +664,11 @@ impl DnsClient {
         }
     }
 
-    /// The current client handle and its generation, if its background task is
-    /// still running.
-    async fn live_client(
-        &self,
-    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
+    /// The current client handle, if its background task is still running.
+    async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
         let inner = self.inner.read().await;
         match (&inner.c, &inner.bg_handle) {
-            (Some(c), Some(bg)) if !bg.is_finished() => {
-                Some((c.clone(), inner.generation))
-            }
+            (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
             _ => None,
         }
     }
@@ -721,14 +676,12 @@ impl DnsClient {
     /// Connects and publishes the new client. A connection that a reset
     /// overtook may use the interface from before it: it is dropped, and
     /// the connect repeated with the current one. Run under `rebuild_lock`.
-    async fn connect(
-        &self,
-    ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, u64)> {
+    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
         loop {
             let generation = self.inner.read().await.generation;
             let (client, bg) = self.rebuild_with_retries().await?;
-            if let Some(published) = self.publish(generation, client, bg).await {
-                return Ok(published);
+            if let Some(client) = self.publish(generation, client, bg).await {
+                return Ok(client);
             }
             info!(
                 "network changed while connecting, reconnecting: {}",
@@ -737,23 +690,21 @@ impl DnsClient {
         }
     }
 
-    /// Stores the client under a new generation, which it returns, unless a
-    /// reset happened since `generation`.
+    /// Stores the client unless a reset happened since `generation`.
     async fn publish(
         &self,
         generation: u64,
         client: client::Client<DnsRuntimeProvider>,
         bg: JoinHandle<()>,
-    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
+    ) -> Option<client::Client<DnsRuntimeProvider>> {
         let mut inner = self.inner.write().await;
         if inner.generation != generation {
             bg.abort();
             return None;
         }
-        inner.generation += 1;
         inner.c = Some(client.clone());
         inner.bg_handle = Some(bg);
-        Some((client, inner.generation))
+        Some(client)
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.
@@ -838,9 +789,9 @@ impl DnsClient {
         }
     }
 
-    /// Looked up on every connect, as the address can change and a failure,
-    /// such as no network at startup, must not disable the nameserver for
-    /// good.
+    /// Looked up on every connect, as the address can differ on another network
+    /// and a failure, such as no network at startup, must not disable the
+    /// nameserver for good.
     async fn server_addr(&self) -> anyhow::Result<net::SocketAddr> {
         let ip = match (&self.opts.host, &self.opts.father) {
             (url::Host::Ipv4(ip), _) => (*ip).into(),
@@ -854,19 +805,6 @@ impl DnsClient {
             }
         };
         Ok((ip, self.opts.port).into())
-    }
-
-    /// Makes the next query look up the server's address again. Other queries
-    /// can still finish on the old connection.
-    async fn forget_address(&self, generation: u64) {
-        let mut inner = self.inner.write().await;
-        // Another failed query may have led to a new connection already.
-        if matches!(self.opts.host, url::Host::Domain(_))
-            && inner.generation == generation
-        {
-            inner.generation += 1;
-            inner.c = None;
-        }
     }
 
     /// Repeats a query whose UDP reply was cut off.
@@ -932,7 +870,8 @@ impl DnsClient {
 
         let options = edns.options_mut();
         options.remove(EdnsCode::Subnet);
-        options.insert(EdnsOption::Subnet(ClientSubnet::new(addr, prefix, prefix)));
+        // RFC 7871: the scope is 0 in queries.
+        options.insert(EdnsOption::Subnet(ClientSubnet::new(addr, prefix, 0)));
     }
 }
 
@@ -983,7 +922,7 @@ impl Client for DnsClient {
         };
         // Neither lock is held across the upstream query: the client handle
         // is cloned out, and (re)connects run under `rebuild_lock` only.
-        let (client, generation) = match self.live_client().await {
+        let client = match self.live_client().await {
             Some(client) => client,
             None => {
                 let _rebuild = self.rebuild_lock.lock().await;
@@ -1011,13 +950,11 @@ impl Client for DnsClient {
             outbound.metadata.id = rand::random();
         }
         let req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        let response = match client.send(req.clone()).first_answer().await {
-            Ok(response) => response.into_message(),
-            Err(err) => {
-                self.forget_address(generation).await;
-                return Err(err.into());
-            }
-        };
+        let response = client
+            .send(req.clone())
+            .first_answer()
+            .await?
+            .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
                 Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),

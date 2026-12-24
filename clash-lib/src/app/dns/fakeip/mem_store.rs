@@ -17,6 +17,9 @@ struct Maps {
 }
 
 impl InMemStore {
+    /// Most mappings kept for a range, however large it is.
+    pub const MAX: usize = 1 << 18;
+
     pub fn new(size: usize) -> Self {
         Self(Mutex::new(Maps {
             itoh: hashlink::LruCache::new(size),
@@ -30,10 +33,9 @@ impl InMemStore {
 
     /// Enough entries to map every lease of `net`, bounded for huge ranges.
     pub fn size_for(net: ipnet::IpNet) -> usize {
-        const MAX: usize = 1 << 18;
         let leases = super::Pool::leases(net);
         usize::try_from((leases.end() + 1).saturating_sub(*leases.start()))
-            .map_or(MAX, |n| n.min(MAX))
+            .map_or(Self::MAX, |n| n.min(Self::MAX))
     }
 }
 

@@ -15,18 +15,27 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::app::{
-    api::{
-        AppState,
-        handlers::{flows::build_flow_records, memory::GetMemoryResponse},
+use crate::{
+    app::{
+        api::{
+            AppState,
+            handlers::{flows::build_flow_records, memory::GetMemoryResponse},
+        },
+        events::CoreEvent,
+        logging::LogEvent,
     },
-    events::CoreEvent,
-    logging::LogEvent,
+    config::def::LogLevel,
 };
 
 #[derive(Deserialize)]
 struct IntervalQuery {
     interval: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    /// Lowest level to send, all by default.
+    level: Option<LogLevel>,
 }
 
 #[derive(Deserialize)]
@@ -188,8 +197,13 @@ async fn flows(
     )
 }
 
-async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    stream_logs(ws, state.closing.clone(), state.log_source_tx.subscribe())
+async fn log(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LogQuery>,
+) -> Response {
+    let rx = state.log_source_tx.subscribe();
+    stream_logs(ws, state.closing.clone(), rx, query.level)
 }
 
 async fn events(
@@ -354,6 +368,7 @@ fn stream_logs(
     ws: WebSocketUpgrade,
     closing: CancellationToken,
     mut rx: Receiver<LogEvent>,
+    min_level: Option<LogLevel>,
 ) -> Response {
     upgrade_push(ws, closing, move |mut socket| async move {
         loop {
@@ -363,6 +378,9 @@ fn stream_logs(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
             };
+            if min_level.is_some_and(|min| evt.level < min) {
+                continue;
+            }
             let body = match serde_json::to_string(&evt) {
                 Ok(body) => body,
                 Err(e) => {
@@ -383,7 +401,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::config::def::LogLevel;
     use futures::TryStreamExt;
 
     /// Serve `handler` and return its first `count` messages.
@@ -470,10 +487,29 @@ mod tests {
                     msg: msg.to_owned(),
                 });
             }
-            stream_logs(ws, Default::default(), rx)
+            stream_logs(ws, Default::default(), rx, None)
         };
         let logs = messages(handler, 1).await?;
         assert!(logs.iter().any(|log| log.contains("kept")), "{logs:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn log_stream_leaves_out_lower_levels() -> anyhow::Result<()> {
+        let (tx, _) = tokio::sync::broadcast::channel(4);
+        let handler = move |ws| {
+            let rx = tx.subscribe();
+            for level in [LogLevel::Info, LogLevel::Warning, LogLevel::Error] {
+                _ = tx.send(LogEvent {
+                    level,
+                    msg: String::new(),
+                });
+            }
+            stream_logs(ws, Default::default(), rx, Some(LogLevel::Warning))
+        };
+        let logs = messages(handler, 2).await?;
+        assert!(logs[0].contains("warning"), "{logs:?}");
+        assert!(logs[1].contains("error"), "{logs:?}");
         Ok(())
     }
 }

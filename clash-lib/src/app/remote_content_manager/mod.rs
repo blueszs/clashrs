@@ -732,7 +732,7 @@ impl ProxyHealth {
             .lock()
             .expect("finished_url_tests poisoned")
             .get(&key)
-            && at.elapsed() < max_age.max(queued.elapsed())
+            && (*at > queued || at.elapsed() < max_age)
         {
             return result.clone();
         }

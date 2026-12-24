@@ -77,11 +77,14 @@ fn tune_jemalloc() {
     use tikv_jemalloc_ctl::raw;
     let decay_ms: isize = 1000;
 
-    // Update decay for already-existing arenas.
-    // (Setting `arenas.dirty_decay_ms` only affects FUTURE arenas created
-    // after this call, and is read-only in some jemalloc builds — so we
-    // iterate existing arenas directly.  New arenas are rare in a long-running
-    // proxy, and they inherit a reasonable default.)
+    // For the arenas created from now on, e.g. by the worker threads.
+    // SAFETY: both keys take an `ssize_t`.
+    unsafe {
+        let _ = raw::write(b"arenas.dirty_decay_ms\0", decay_ms);
+        let _ = raw::write(b"arenas.muzzy_decay_ms\0", decay_ms);
+    }
+
+    // For the arenas that exist already.
     let narenas = tikv_jemalloc_ctl::arenas::narenas::read().unwrap_or(0);
     for i in 0..narenas {
         // Use CString-style null-terminated bytes; format! + push('\0') avoids

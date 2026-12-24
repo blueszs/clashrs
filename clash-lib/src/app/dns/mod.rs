@@ -21,6 +21,7 @@ mod runtime;
 mod server;
 
 pub use config::{Config, EdnsClientSubnet};
+pub(crate) use fakeip::InMemStore;
 
 pub use filters::PendingMmdb;
 pub use rule_dispatch::RuleDispatch;

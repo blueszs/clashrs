@@ -21,7 +21,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
+use futures::{SinkExt, StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, Runtime, ServerConfig,
@@ -44,6 +44,7 @@ use crate::{
         datagram::{PacketDatagram, PacketIo, UdpPacket, sink_closed},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::{InboundHandlerTrait, Serving},
+        transport::handshake_deadline,
         utils::{AllowLan, SourceFilter, ToCanonical},
     },
     session::{Network, Session, SocksAddr, Type},
@@ -216,7 +217,10 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                             continue;
                         }
 
-                        handshakes.push(async move { (src_addr, incoming.await) });
+                        handshakes.push(async move {
+                            let handshake = async { Ok(incoming.await?) };
+                            (src_addr, handshake_deadline(handshake).await)
+                        });
                     }
 
                     Some((src_addr, result)) = handshakes.next() => {
@@ -294,7 +298,8 @@ async fn handle_connection(
     fw_mark: Option<SocketMark>,
     user_map: Arc<HashMap<String, String>>,
 ) {
-    let (inbound_user, _h3_conn) = match authenticate(&conn, &user_map).await {
+    let auth = authenticate(&conn, &user_map).map_err(std::io::Error::other);
+    let (inbound_user, _h3_conn) = match handshake_deadline(auth).await {
         Ok(u) => u,
         Err(e) => {
             debug!("hysteria2 inbound auth failed from {src_addr}: {e}");

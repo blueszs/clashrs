@@ -114,6 +114,10 @@ impl tokio::io::AsyncRead for TcpStream {
     }
 }
 
+fn write_closed() -> Error {
+    Error::new(ErrorKind::BrokenPipe, "TCP stream write half closed")
+}
+
 impl tokio::io::AsyncWrite for TcpStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -121,10 +125,7 @@ impl tokio::io::AsyncWrite for TcpStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if self.handle.close.write_refused() {
-            return Poll::Ready(Err(Error::new(
-                ErrorKind::BrokenPipe,
-                "TCP stream write half closed",
-            )));
+            return Poll::Ready(Err(write_closed()));
         }
 
         let send_buf = &self.handle.send_buffer;
@@ -136,6 +137,9 @@ impl tokio::io::AsyncWrite for TcpStream {
             // re-check below detects the buffer is now non-full and
             // falls through to enqueue data.
             self.handle.send_waker.register(cx.waker());
+            if self.handle.close.write_refused() {
+                return Poll::Ready(Err(write_closed()));
+            }
             if send_buf.is_full() {
                 trace!(
                     "TcpStream::poll_write: send buffer is full, waiting for space"

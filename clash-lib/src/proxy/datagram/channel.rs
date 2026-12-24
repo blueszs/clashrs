@@ -65,7 +65,12 @@ impl<T: Send + 'static, R: Send + 'static> ChannelDatagram<T, R> {
 
     /// Keeps `guard` alive until this datagram is dropped.
     #[cfg_attr(
-        not(any(feature = "naive", feature = "tailscale", feature = "wireguard")),
+        not(any(
+            feature = "naive",
+            feature = "shadowquic",
+            feature = "tailscale",
+            feature = "wireguard"
+        )),
         allow(dead_code)
     )]
     pub fn with_guard(mut self, guard: impl Any + Send + Sync) -> Self {

@@ -1,4 +1,6 @@
-use std::{fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc};
+use std::{
+    fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc, time::Duration,
+};
 
 use async_trait::async_trait;
 
@@ -7,15 +9,17 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::map_io_error,
+    common::{errors::map_io_error, io::Guarded},
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, ProxyError,
         datagram::{ChannelDatagram, UdpPacket},
+        transport::handshake_deadline,
         utils::{DialCache, must_bind_socket_on_interface},
     },
     session::{ProxyName, Session, SocksAddr},
 };
 use bytes::Bytes;
+use futures::TryFutureExt;
 use shadowquic::{
     config,
     dns::ResolverManager,
@@ -71,6 +75,24 @@ struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
     connection: SQConn,
+}
+
+/// How long a replaced connection gets to deliver the end of its last streams.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Drop for CachedConnection {
+    /// Its background task would hold it open, for good with keep-alive.
+    fn drop(&mut self) {
+        let connection = self.connection.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(DRAIN_TIMEOUT).await;
+                connection.close(0u32.into(), b"unused");
+            });
+        } else {
+            connection.close(0u32.into(), b"unused");
+        }
+    }
 }
 
 pub struct Handler {
@@ -158,10 +180,9 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<SQConn> {
+    ) -> io::Result<Arc<CachedConnection>> {
         let iface = sess.iface.as_ref();
-        let cached = self
-            .conn
+        self.conn
             .get_or_dial(
                 iface,
                 |c| c.connection.close_reason().is_none(),
@@ -177,10 +198,9 @@ impl Handler {
                         .await
                         .map_err(Arc::new)?;
                     let endpoint = self.prepare_endpoint(sess, peer);
-                    let connection = endpoint
-                        .get_conn()
-                        .await
-                        .map_err(|e| Arc::new(sq_error(e)))?;
+                    let dial = endpoint.get_conn().map_err(sq_error);
+                    let connection =
+                        handshake_deadline(dial).await.map_err(Arc::new)?;
                     Ok(Arc::new(CachedConnection {
                         _endpoint: endpoint,
                         peer,
@@ -189,8 +209,7 @@ impl Handler {
                 },
             )
             .await
-            .map_err(|e| io::Error::new(e.kind(), e))?;
-        Ok(cached.connection.clone())
+            .map_err(|e| io::Error::new(e.kind(), e))
     }
 }
 
@@ -242,13 +261,13 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let conn = self.prepare_conn(sess, resolver).await?;
-        let conn = shadowquic::squic::outbound::connect_tcp(
-            &conn,
+        let stream = shadowquic::squic::outbound::connect_tcp(
+            &conn.connection,
             to_sq_socks_addr(sess.destination.clone()),
         )
         .await
         .map_err(sq_error)?;
-        Ok(Connected::new(Box::new(conn), self))
+        Ok(Connected::new(Box::new(Guarded::new(stream, conn)), self))
     }
 
     /// connect to remote target via UDP
@@ -266,7 +285,7 @@ impl OutboundHandler for Handler {
             "[::]:0"
         };
         let socket = shadowquic::squic::outbound::associate_udp(
-            &conn,
+            &conn.connection,
             addr.parse::<SocketAddr>().unwrap().into(),
             self.opts.over_stream,
         )
@@ -286,7 +305,8 @@ impl OutboundHandler for Handler {
                 };
                 Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
             },
-        );
+        )
+        .with_guard(conn);
         Ok(Connected::new(Box::new(datagram), self))
     }
 
@@ -562,7 +582,25 @@ mod connection_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(a.stable_id(), b.stable_id());
+        assert_eq!(a.connection.stable_id(), b.connection.stable_id());
+    }
+
+    #[tokio::test]
+    async fn connection_closes_after_its_last_user() -> anyhow::Result<()> {
+        let (_server, mut opts) = loopback_server().await;
+        opts.keep_alive_interval = 1000;
+        let handler = Handler::new("test".into(), opts);
+        let resolver = Arc::new(MockClashResolver::new());
+        let user = handler.prepare_conn(&Session::default(), resolver).await?;
+        let connection = user.connection.clone();
+        drop(handler);
+        let closed = connection.closed();
+        tokio::pin!(closed);
+        let wait = DRAIN_TIMEOUT + Duration::from_secs(1);
+        assert!(tokio::time::timeout(wait, &mut closed).await.is_err());
+        drop(user);
+        tokio::time::timeout(wait, closed).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -592,7 +630,7 @@ mod connection_tests {
             .prepare_conn(&sess, answer(Some(addr.ip())))
             .await
             .unwrap();
-        conn.close(0u32.into(), b"reconnect");
+        conn.connection.close(0u32.into(), b"reconnect");
         // An unspecified remote address fails immediately, without sending
         // traffic.
         assert!(
@@ -602,6 +640,9 @@ mod connection_tests {
                 .is_err()
         );
         let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
-        assert_eq!(conn.remote_address().ip().to_canonical(), addr.ip());
+        assert_eq!(
+            conn.connection.remote_address().ip().to_canonical(),
+            addr.ip()
+        );
     }
 }

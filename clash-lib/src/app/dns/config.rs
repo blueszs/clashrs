@@ -287,6 +287,15 @@ impl Config {
                 v => v,
             };
 
+            // The DoH client takes one name for TLS and for the URL, and only
+            // the latter has brackets.
+            if url.scheme() == "https" && matches!(host, url::Host::Ipv6(_)) {
+                warn!(
+                    "DoH to {host} will fail: use the host name of the server, or \
+                     plain DNS in `default-nameserver`"
+                );
+            }
+
             let iface = Self::parse_outbound_interface(&url);
             let proxy = Self::parse_outbound_proxy(&url);
             let net: &str;

@@ -399,13 +399,18 @@ where
             // watcher in an endless read→touch→event loop.
             if vehicle.typ() != ProviderVehicleType::File {
                 let path = vehicle.path().to_owned();
-                tokio::task::spawn_blocking(move || {
+                let touched = tokio::task::spawn_blocking(move || {
                     fs::set_times(
                         path,
                         fs::FileTimes::new().set_accessed(now).set_modified(now),
                     )
                 })
-                .await??;
+                .await?;
+                // E.g. the file was deleted.
+                if touched.is_err() {
+                    save_cache(vehicle.path().to_owned(), content, cancel_token)
+                        .await?;
+                }
             }
             this.loaded = true;
             return Ok(false);
@@ -1147,6 +1152,11 @@ mod tests {
         assert_eq!(std::fs::read(&cache).unwrap(), b"new");
         assert!(!f.update().await.unwrap());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Written again if it was deleted, though the content is the same.
+        std::fs::remove_file(&cache).unwrap();
+        assert!(!f.update().await.unwrap());
+        assert_eq!(std::fs::read(&cache).unwrap(), b"new");
     }
 
     #[tokio::test]

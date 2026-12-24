@@ -1,12 +1,16 @@
 use std::{collections::HashMap, sync::Arc};
 
+use hashlink::LinkedHashMap;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
+
+use crate::app::dns::InMemStore;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 struct FakeIpMappings {
     #[serde(default)]
-    ip_to_host: HashMap<String, String>,
+    /// Oldest first.
+    ip_to_host: LinkedHashMap<String, String>,
     #[serde(default)]
     host_to_ip: HashMap<String, String>,
 }
@@ -24,6 +28,14 @@ impl FakeIpMappings {
             && self.ip_to_host.get(&old_ip).is_some_and(|old| old == host)
         {
             self.ip_to_host.remove(&old_ip);
+        }
+        // An IPv6 range never runs out of addresses to add.
+        while self.ip_to_host.len() > InMemStore::MAX
+            && let Some((ip, host)) = self.ip_to_host.pop_front()
+        {
+            if self.host_to_ip.get(&host) == Some(&ip) {
+                self.host_to_ip.remove(&host);
+            }
         }
     }
 }
@@ -383,6 +395,17 @@ mod tests {
             assert_eq!(selected.is_some(), stored);
         }
         Ok(())
+    }
+
+    #[test]
+    fn fake_ip_mappings_drop_the_oldest() {
+        let mut mappings = FakeIpMappings::default();
+        for i in 0..=InMemStore::MAX {
+            mappings.insert(&format!("ip{i}"), &format!("host{i}"));
+        }
+        assert_eq!(mappings.ip_to_host.len(), InMemStore::MAX);
+        assert_eq!(mappings.host_to_ip.len(), InMemStore::MAX);
+        assert!(!mappings.host_to_ip.contains_key("host0"));
     }
 
     #[tokio::test(start_paused = true)]

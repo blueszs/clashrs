@@ -115,10 +115,15 @@ pub(crate) async fn client_handshake(
 
         let mut buf = BytesMut::with_capacity(MAX_AUTH_LEN);
         buf.put_u8(1);
-        buf.put_u8(username.len() as u8);
-        buf.put_slice(username.as_bytes());
-        buf.put_u8(password.len() as u8);
-        buf.put_slice(password.as_bytes());
+        for field in [username, password] {
+            let len = u8::try_from(field.len()).map_err(|_| {
+                ProxyError::InvalidConfig(
+                    "SOCKS5 username or password exceeds 255 bytes".into(),
+                )
+            })?;
+            buf.put_u8(len);
+            buf.put_slice(field.as_bytes());
+        }
         s.write_all(&buf).await?;
         s.flush().await?;
 

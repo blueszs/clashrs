@@ -97,6 +97,9 @@ impl From<HttpError> for io::Error {
     }
 }
 
+/// Largest body of a download. Some callers keep it in memory.
+const MAX_DOWNLOAD: usize = 256 << 20;
+
 #[derive(Clone, Debug)]
 struct ClashHTTPClientExt {
     outbound: Option<String>,
@@ -290,7 +293,7 @@ impl HttpClient {
     /// URL picks the outbound. `headers` are sent to the origin of `url` only,
     /// as they may hold credentials.
     ///
-    /// Fails on an error status and on a body that stalls.
+    /// Fails on an error status and on a body that stalls or is too large.
     pub async fn get(
         &self,
         url: &str,
@@ -359,8 +362,8 @@ impl HttpClient {
 
         let timeout = self.timeout;
         Ok(futures::stream::try_unfold(
-            body,
-            move |mut body| async move {
+            (body, MAX_DOWNLOAD),
+            move |(mut body, left)| async move {
                 let chunk = tokio::time::timeout(timeout, body.next())
                     .await
                     .map_err(|_| {
@@ -369,10 +372,16 @@ impl HttpClient {
                             "response body timed out",
                         )
                     })?;
-                Ok(chunk
-                    .transpose()
-                    .map_err(HttpError::Body)?
-                    .map(|chunk| (chunk, body)))
+                let Some(chunk) = chunk.transpose().map_err(HttpError::Body)? else {
+                    return Ok(None);
+                };
+                let left = left.checked_sub(chunk.len()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "response body is too large",
+                    )
+                })?;
+                Ok(Some((chunk, (body, left))))
             },
         ))
     }

@@ -187,7 +187,10 @@ impl Display for RunMode {
     }
 }
 
-#[derive(PartialEq, Serialize, Deserialize, Default, Copy, Clone, Debug)]
+/// Ordered by severity.
+#[derive(
+    PartialEq, PartialOrd, Serialize, Deserialize, Default, Copy, Clone, Debug,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Trace,
