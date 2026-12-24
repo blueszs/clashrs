@@ -114,9 +114,7 @@ impl Deref for Client {
 impl Client {
     pub(crate) fn tls_config(&self) -> io::Result<ClientConfig> {
         let reality = RealityConfig::new(self.public_key, self.short_id.clone())
-            .map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-            })?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         let mut config = client_config_builder(
             RejectNonRealityCert::new()?,
@@ -138,10 +136,8 @@ impl Client {
         stream: S,
     ) -> io::Result<TlsStream<S>> {
         let tls_config = self.tls_config()?;
-        let sni: ServerName<'_> =
-            ServerName::try_from(self.sni.clone()).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-            })?;
+        let sni: ServerName<'_> = ServerName::try_from(self.sni.clone())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         TlsConnector::from(std::sync::Arc::new(tls_config))
             .connect(sni, stream)

@@ -9,7 +9,10 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::io::poll_write_buf;
 
-use crate::proxy::{AnyStream, transport::Transport};
+use crate::{
+    common::errors::ProxyError,
+    proxy::{AnyStream, transport::Transport},
+};
 
 const MAX_RESPONSE_HEADER: usize = 64 * 1024;
 
@@ -226,10 +229,10 @@ impl AsyncRead for HTTPObfs {
                         let body = header.split_off(from + idx + 4);
                         this.read_state = ReadState::Body(body);
                     } else if header.len() > MAX_RESPONSE_HEADER {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "obfs http response header too large",
-                        )));
+                        return Poll::Ready(Err(ProxyError::Protocol(
+                            "obfs http response header too large".to_owned(),
+                        )
+                        .into()));
                     }
                 }
                 // With no body, read on: an empty read would look like EOF.

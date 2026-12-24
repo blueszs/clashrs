@@ -17,7 +17,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::new_io_error,
+    common::errors::{ProxyError, map_io_error},
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
         AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
@@ -73,29 +73,28 @@ impl RemoteConnector for DirectConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
-        let addrs: Vec<SocketAddr> = if let Some(ip) =
-            crate::app::dns::parse_ip_literal(address)
-        {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let resolver = proxy_server_resolver(&resolver);
-            let ips = resolver
-                .resolve_all(address, false)
-                .await
-                .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?;
-            if ips.is_empty() {
-                let ip = resolver
-                    .resolve(address, false)
-                    .await
-                    .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?
-                    .ok_or(new_io_error("no dns result"))?;
+        let addrs: Vec<SocketAddr> =
+            if let Some(ip) = crate::app::dns::parse_ip_literal(address) {
                 vec![SocketAddr::new(ip, port)]
             } else {
-                ips.into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()
-            }
-        };
+                let resolver = proxy_server_resolver(&resolver);
+                let ips = resolver
+                    .resolve_all(address, false)
+                    .await
+                    .map_err(map_io_error)?;
+                if ips.is_empty() {
+                    let ip = resolver
+                        .resolve(address, false)
+                        .await
+                        .map_err(map_io_error)?
+                        .ok_or(ProxyError::TargetResolution)?;
+                    vec![SocketAddr::new(ip, port)]
+                } else {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }
+            };
 
         new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
             .await
@@ -340,7 +339,10 @@ impl DialerConnector {
         dialling.push(self.owner.clone());
 
         let proxy = self.find().await.ok_or_else(|| {
-            new_io_error(format!("dialer-proxy {} not found", self.name))
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("dialer-proxy {} not found", self.name),
+            )
         })?;
         // Checked before connecting: a proxy may hold a lock while it dials.
         let mut next = Some(proxy.clone());
@@ -352,10 +354,13 @@ impl DialerConnector {
             };
         }
         if looped {
-            return Err(new_io_error(format!(
-                "dialer-proxy {} of {} is part of a loop",
-                self.name, self.owner
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "dialer-proxy {} of {} is part of a loop",
+                    self.name, self.owner
+                ),
+            ));
         }
         DIALLING.scope(dialling, connect(proxy)).await
     }

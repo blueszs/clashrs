@@ -77,9 +77,10 @@ pub(crate) fn check_sent(n: usize, len: usize) -> io::Result<()> {
     if n == len {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "failed to send entire datagram, sent {n} of {len} bytes"
-        )))
+        Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!("failed to send entire datagram, sent {n} of {len} bytes"),
+        ))
     }
 }
 
@@ -127,7 +128,10 @@ impl<P: PacketIo> Sink<UdpPacket> for PacketDatagram<P> {
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> io::Result<()> {
         let this = self.get_mut();
         if this.slot.is_some() {
-            return Err(io::Error::other("start_send without poll_ready"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "start_send without poll_ready",
+            ));
         }
         this.slot = Some(this.io.prepare(item)?);
         Ok(())

@@ -75,21 +75,52 @@ impl UdpPacket {
 /// retrying (and logging) every later packet. Errors without this marker
 /// may be transient (e.g. one unreachable destination on a UDP socket).
 #[derive(Debug)]
-pub(crate) struct SinkClosed(String);
+pub(crate) struct SinkClosed {
+    message: String,
+    /// The error that closed the sink, kept so its type can still be read.
+    source: Option<std::sync::Arc<std::io::Error>>,
+}
 
 impl Display for SinkClosed {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match &self.source {
+            Some(source) => write!(f, "{}: {source}", self.message),
+            None => f.write_str(&self.message),
+        }
     }
 }
 
-impl std::error::Error for SinkClosed {}
+impl std::error::Error for SinkClosed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|e| e as _)
+    }
+}
 
 pub(crate) fn sink_closed(
     kind: std::io::ErrorKind,
     msg: impl Into<String>,
 ) -> std::io::Error {
-    std::io::Error::new(kind, SinkClosed(msg.into()))
+    std::io::Error::new(
+        kind,
+        SinkClosed {
+            message: msg.into(),
+            source: None,
+        },
+    )
+}
+
+/// A sink closed by `source`, with the same kind.
+pub(crate) fn sink_failed(
+    message: &str,
+    source: std::sync::Arc<std::io::Error>,
+) -> std::io::Error {
+    std::io::Error::new(
+        source.kind(),
+        SinkClosed {
+            message: message.to_owned(),
+            source: Some(source),
+        },
+    )
 }
 
 /// Whether `e` reports a sink that can never send again (see [`SinkClosed`]).

@@ -1,7 +1,30 @@
+use crate::common::errors::ProxyError;
 use aes::cipher::KeyIvInit;
 #[cfg(test)]
 use aes_gcm::{AeadInOut as _, KeyInit};
-use anyhow::anyhow;
+
+/// A cipher that could not be set up, or that rejected its input.
+#[derive(thiserror::Error, Debug)]
+pub enum CryptoError {
+    #[error("illegal key size {0}")]
+    KeySize(usize),
+    #[error("invalid key or iv length")]
+    KeyIvLength(#[from] aes::cipher::InvalidLength),
+    #[error("invalid nonce length {0}")]
+    NonceLength(usize),
+    /// Sealing failed, or opening found a bad tag.
+    #[error("aead operation failed")]
+    Aead(#[from] aes_gcm::Error),
+}
+
+impl From<CryptoError> for std::io::Error {
+    fn from(err: CryptoError) -> Self {
+        match err {
+            CryptoError::Aead(_) => ProxyError::MalformedData(err.into()).into(),
+            err => std::io::Error::new(std::io::ErrorKind::InvalidInput, err),
+        }
+    }
+}
 
 /// GCM and Poly1305 authentication tag size in bytes
 const AEAD_TAG_SIZE: usize = 16;
@@ -10,27 +33,24 @@ pub fn aes_cfb_encrypt(
     key: &[u8],
     iv: &[u8],
     data: &mut [u8],
-) -> anyhow::Result<()> {
+) -> Result<(), CryptoError> {
     match key.len() {
         16 => {
-            cfb_mode::Encryptor::<aes::Aes128>::new_from_slices(key, iv)
-                .map_err(|e| anyhow!("{e}"))?
+            cfb_mode::Encryptor::<aes::Aes128>::new_from_slices(key, iv)?
                 .encrypt(data);
             Ok(())
         }
         24 => {
-            cfb_mode::Encryptor::<aes::Aes192>::new_from_slices(key, iv)
-                .map_err(|e| anyhow!("{e}"))?
+            cfb_mode::Encryptor::<aes::Aes192>::new_from_slices(key, iv)?
                 .encrypt(data);
             Ok(())
         }
         32 => {
-            cfb_mode::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
-                .map_err(|e| anyhow!("{e}"))?
+            cfb_mode::Encryptor::<aes::Aes256>::new_from_slices(key, iv)?
                 .encrypt(data);
             Ok(())
         }
-        _ => anyhow::bail!("invalid key length"),
+        n => Err(CryptoError::KeySize(n)),
     }
 }
 
@@ -38,27 +58,24 @@ pub fn aes_cfb_decrypt(
     key: &[u8],
     iv: &[u8],
     data: &mut [u8],
-) -> anyhow::Result<()> {
+) -> Result<(), CryptoError> {
     match key.len() {
         16 => {
-            cfb_mode::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
-                .map_err(|e| anyhow!("{e}"))?
+            cfb_mode::Decryptor::<aes::Aes128>::new_from_slices(key, iv)?
                 .decrypt(data);
             Ok(())
         }
         24 => {
-            cfb_mode::Decryptor::<aes::Aes192>::new_from_slices(key, iv)
-                .map_err(|e| anyhow!("{e}"))?
+            cfb_mode::Decryptor::<aes::Aes192>::new_from_slices(key, iv)?
                 .decrypt(data);
             Ok(())
         }
         32 => {
-            cfb_mode::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
-                .map_err(|e| anyhow!("{e}"))?
+            cfb_mode::Decryptor::<aes::Aes256>::new_from_slices(key, iv)?
                 .decrypt(data);
             Ok(())
         }
-        _ => anyhow::bail!("invalid key length"),
+        n => Err(CryptoError::KeySize(n)),
     }
 }
 
@@ -75,11 +92,11 @@ pub enum AeadAlgorithm {
 
 impl AeadAlgorithm {
     /// AES-GCM variant matching the key length (16 or 32 bytes).
-    pub fn aes_gcm_for_key(key: &[u8]) -> anyhow::Result<Self> {
+    pub fn aes_gcm_for_key(key: &[u8]) -> Result<Self, CryptoError> {
         match key.len() {
             16 => Ok(Self::Aes128Gcm),
             32 => Ok(Self::Aes256Gcm),
-            n => Err(anyhow!("Illegal key size {n}")),
+            n => Err(CryptoError::KeySize(n)),
         }
     }
 }
@@ -93,14 +110,14 @@ use aws_lc_rs::aead as native_aead;
 pub struct NativeAead(native_aead::LessSafeKey);
 
 impl NativeAead {
-    pub fn new(alg: AeadAlgorithm, key: &[u8]) -> anyhow::Result<Self> {
+    pub fn new(alg: AeadAlgorithm, key: &[u8]) -> Result<Self, CryptoError> {
         let alg = match alg {
             AeadAlgorithm::Aes128Gcm => &native_aead::AES_128_GCM,
             AeadAlgorithm::Aes256Gcm => &native_aead::AES_256_GCM,
             AeadAlgorithm::ChaCha20Poly1305 => &native_aead::CHACHA20_POLY1305,
         };
         let key = native_aead::UnboundKey::new(alg, key)
-            .map_err(|_| anyhow!("Illegal key size {}", key.len()))?;
+            .map_err(|_| CryptoError::KeySize(key.len()))?;
         Ok(Self(native_aead::LessSafeKey::new(key)))
     }
 
@@ -158,13 +175,13 @@ pub enum RustCryptoAead {
 
 #[cfg(test)]
 impl RustCryptoAead {
-    pub fn new(alg: AeadAlgorithm, key: &[u8]) -> anyhow::Result<Self> {
+    pub fn new(alg: AeadAlgorithm, key: &[u8]) -> Result<Self, CryptoError> {
         let expected = match alg {
             AeadAlgorithm::Aes128Gcm => 16,
             _ => 32,
         };
         if key.len() != expected {
-            return Err(anyhow!("Illegal key size {}", key.len()));
+            return Err(CryptoError::KeySize(key.len()));
         }
         Ok(match alg {
             AeadAlgorithm::Aes128Gcm => {
@@ -220,10 +237,10 @@ impl RustCryptoAead {
 /// The AEAD implementation used on the data path.
 pub type FastAead = NativeAead;
 
-fn nonce_array(nonce: &[u8]) -> anyhow::Result<&[u8; AEAD_NONCE_SIZE]> {
+fn nonce_array(nonce: &[u8]) -> Result<&[u8; AEAD_NONCE_SIZE], CryptoError> {
     nonce
         .try_into()
-        .map_err(|_| anyhow!("invalid nonce length {}", nonce.len()))
+        .map_err(|_| CryptoError::NonceLength(nonce.len()))
 }
 
 pub fn aes_gcm_encrypt(
@@ -231,7 +248,7 @@ pub fn aes_gcm_encrypt(
     nonce: &[u8],
     plaintext: &[u8],
     associated_data: Option<&[u8]>,
-) -> anyhow::Result<Vec<u8>> {
+) -> Result<Vec<u8>, CryptoError> {
     let cipher = FastAead::new(AeadAlgorithm::aes_gcm_for_key(key)?, key)?;
     let mut buffer = Vec::with_capacity(plaintext.len() + AEAD_TAG_SIZE);
     buffer.extend_from_slice(plaintext);
@@ -249,7 +266,7 @@ pub fn aes_gcm_decrypt(
     nonce: &[u8],
     ciphertext: &[u8],
     associated_data: Option<&[u8]>,
-) -> anyhow::Result<Vec<u8>> {
+) -> Result<Vec<u8>, CryptoError> {
     let cipher = FastAead::new(AeadAlgorithm::aes_gcm_for_key(key)?, key)?;
     let mut buffer = ciphertext.to_vec();
     let n = cipher.open_in_place(
@@ -416,6 +433,7 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
 }
 #[cfg(test)]
 mod tests {
+    use crate::common::errors::FailureReason;
 
     use crate::common::crypto::aes_gcm_decrypt;
 
@@ -491,5 +509,20 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn bad_tag_is_a_protocol_error() -> anyhow::Result<()> {
+        let Err(err) = aes_gcm_decrypt(&[0; 16], &[0; 12], b"not sealed", None)
+        else {
+            anyhow::bail!("decrypt accepted garbage");
+        };
+        let err = std::io::Error::from(err);
+        assert_eq!(FailureReason::of(&err), FailureReason::ProtocolError);
+
+        let err: std::io::Error = super::CryptoError::KeySize(7).into();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "illegal key size 7");
+        Ok(())
     }
 }

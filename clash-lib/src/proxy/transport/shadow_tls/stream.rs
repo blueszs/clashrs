@@ -2,7 +2,10 @@ use bytes::{BufMut, BytesMut};
 use std::io;
 
 use super::{prelude::*, utils::*};
-use crate::common::io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame};
+use crate::common::{
+    errors::ProxyError,
+    io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame},
+};
 
 /// Largest TLS record body (TLSPlaintext limit).
 const MAX_RECORD_BODY: usize = 1 << 14;
@@ -149,10 +152,7 @@ impl ChunkDecoder for VerifiedCodec {
             Ok(Frame::Data(TLS_HMAC_HEADER_SIZE..frame.len()))
         } else {
             tracing::error!("shadowtls appdata verify failed");
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "appdata verify failed",
-            ))
+            Err(ProxyError::Tls("appdata verify failed".to_owned()).into())
         }
     }
 }
@@ -216,6 +216,27 @@ mod tests {
 
     fn cert() -> Hmac {
         Hmac::new("password", (&[9u8; TLS_RANDOM_SIZE], b"C"))
+    }
+
+    #[tokio::test]
+    async fn a_record_with_a_bad_hmac_is_a_tls_failure() {
+        use crate::common::errors::FailureReason;
+        use tokio::io::AsyncReadExt;
+
+        let mut wire = vec![APPLICATION_DATA, TLS_MAJOR, TLS_MINOR.0, 0, 8];
+        wire.extend_from_slice(&[0; 8]);
+        let mut r = verified_stream(
+            std::io::Cursor::new(wire),
+            BytesMut::new(),
+            cert(),
+            cert(),
+            None,
+        );
+        let err = r.read_to_end(&mut Vec::new()).await.err();
+        assert_eq!(
+            err.map(|e| FailureReason::of(&e)),
+            Some(FailureReason::TlsFailed)
+        );
     }
 
     #[tokio::test]

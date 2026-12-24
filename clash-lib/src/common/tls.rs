@@ -5,7 +5,10 @@ use rustls::{
 };
 use tracing::warn;
 
-use std::sync::{Arc, LazyLock};
+use std::{
+    io,
+    sync::{Arc, LazyLock},
+};
 
 use super::tls_fingerprint::ClientFingerprint;
 
@@ -22,6 +25,49 @@ static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
 fn global_root_store() -> Arc<RootCertStore> {
     let root_store = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     Arc::new(root_store)
+}
+
+/// A TLS certificate, key or client setting that could not be used.
+#[derive(thiserror::Error, Debug)]
+pub enum TlsConfigError {
+    #[error("failed to read certificate '{path}': {source}")]
+    ReadCertificate { path: String, source: io::Error },
+    #[error("failed to read private key '{path}': {source}")]
+    ReadKey { path: String, source: io::Error },
+    #[error("no valid certificates found in PEM")]
+    NoCertificates,
+    #[error("failed to parse private key: {0}")]
+    ParseKey(#[source] io::Error),
+    #[error("no private key found in PEM")]
+    NoKey,
+    #[error("failed to generate ephemeral {who} certificate: {source}")]
+    GenerateCertificate { who: String, source: rcgen::Error },
+    #[error("failed to serialize ephemeral {who} key: {reason}")]
+    SerializeKey { who: String, reason: &'static str },
+    #[error(
+        "{0} inbound: certificate and private-key must both be set, or both omitted"
+    )]
+    PartialServerCertificate(String),
+    #[error("invalid mTLS client cert/key: {0}")]
+    ClientCertificate(#[source] rustls::Error),
+    #[error("tls-cert and tls-key must both be set or both omitted")]
+    PartialClientCertificate,
+    #[error("no default crypto provider")]
+    NoCryptoProvider,
+}
+
+impl From<TlsConfigError> for io::Error {
+    fn from(err: TlsConfigError) -> Self {
+        let kind = match &err {
+            TlsConfigError::ReadCertificate { source, .. }
+            | TlsConfigError::ReadKey { source, .. } => source.kind(),
+            TlsConfigError::GenerateCertificate { .. }
+            | TlsConfigError::SerializeKey { .. }
+            | TlsConfigError::NoCryptoProvider => io::ErrorKind::Other,
+            _ => io::ErrorKind::InvalidInput,
+        };
+        io::Error::new(kind, err)
+    }
 }
 
 pub(crate) fn is_inline_pem(value: &str) -> bool {
@@ -47,18 +93,14 @@ pub fn load_cert_and_key(
     cert: &str,
     key: &str,
 ) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let cert_pem = read_pem(cert).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("failed to read certificate '{cert}': {e}"),
-        )
-    })?;
-
-    let key_pem = read_pem(key).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("failed to read private key '{key}': {e}"),
-        )
+    let cert_pem =
+        read_pem(cert).map_err(|source| TlsConfigError::ReadCertificate {
+            path: cert.to_owned(),
+            source,
+        })?;
+    let key_pem = read_pem(key).map_err(|source| TlsConfigError::ReadKey {
+        path: key.to_owned(),
+        source,
     })?;
 
     let certs: Vec<CertificateDer<'static>> =
@@ -70,25 +112,12 @@ pub fn load_cert_and_key(
             .collect();
 
     if certs.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "no valid certificates found in PEM",
-        ));
+        return Err(TlsConfigError::NoCertificates.into());
     }
 
     let private_key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("failed to parse private key: {e}"),
-            )
-        })?
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no private key found in PEM",
-            )
-        })?;
+        .map_err(TlsConfigError::ParseKey)?
+        .ok_or(TlsConfigError::NoKey)?;
 
     Ok((certs, private_key))
 }
@@ -110,27 +139,19 @@ pub fn resolve_server_cert_and_key(
         (None, None) => {
             let rcgen::CertifiedKey { cert, signing_key } =
                 rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-                    .map_err(|e| {
-                        std::io::Error::other(format!(
-                            "failed to generate ephemeral {who} certificate: {e}"
-                        ))
+                    .map_err(|source| TlsConfigError::GenerateCertificate {
+                        who: who.to_owned(),
+                        source,
                     })?;
             let cert_der = CertificateDer::from(cert.der().to_vec());
             let key_der = PrivateKeyDer::try_from(signing_key.serialize_der())
-                .map_err(|e| {
-                    std::io::Error::other(format!(
-                        "failed to serialize ephemeral {who} key: {e}"
-                    ))
+                .map_err(|reason| TlsConfigError::SerializeKey {
+                    who: who.to_owned(),
+                    reason,
                 })?;
             Ok((vec![cert_der], key_der))
         }
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "{who} inbound: certificate and private-key must both be set, or \
-                 both omitted"
-            ),
-        )),
+        _ => Err(TlsConfigError::PartialServerCertificate(who.to_owned()).into()),
     }
 }
 
@@ -154,20 +175,10 @@ pub fn build_tls_client_config(
             let (certs, private_key) = load_cert_and_key(cert, key)?;
             builder
                 .with_client_auth_cert(certs, private_key)
-                .map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid mTLS client cert/key: {e}"),
-                    )
-                })?
+                .map_err(TlsConfigError::ClientCertificate)?
         }
         (None, None) => builder.with_no_client_auth(),
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "tls-cert and tls-key must both be set or both omitted",
-            ));
-        }
+        _ => return Err(TlsConfigError::PartialClientCertificate.into()),
     };
 
     if let Some(fingerprint) = fingerprint {

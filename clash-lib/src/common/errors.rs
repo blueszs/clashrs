@@ -150,6 +150,10 @@ pub enum ProxyError {
     /// ShadowTLS check.
     #[error("tls handshake failed: {0}")]
     Tls(String),
+    /// A malformed message reported by a library, e.g. a WebSocket or gRPC
+    /// decoding error.
+    #[error(transparent)]
+    MalformedData(Box<dyn Error + Send + Sync>),
     #[error("{0} timed out")]
     Timeout(&'static str),
     #[error("target resolution failed")]
@@ -167,7 +171,9 @@ impl ProxyError {
             Self::AuthenticationFailed(_) => {
                 Some(FailureReason::AuthenticationFailed)
             }
-            Self::Protocol(_) => Some(FailureReason::ProtocolError),
+            Self::Protocol(_) | Self::MalformedData(_) => {
+                Some(FailureReason::ProtocolError)
+            }
             Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
             Self::TargetResolution => Some(FailureReason::DnsNoAnswer),

@@ -1,4 +1,6 @@
-use super::sink_closed;
+use std::sync::Arc;
+
+use super::sink_failed;
 
 /// Send-side state for a `Sink<UdpPacket>` that frames packets onto a byte
 /// stream (UDP-over-TCP style outbounds).
@@ -24,20 +26,23 @@ pub(crate) enum StreamSendState {
     Idle,
     Writing(bytes::BytesMut),
     Flushing,
-    /// Terminal. Keeps the kind and text of the error that broke the
-    /// stream, so every later call (e.g. a retried close) reports the same
-    /// failure rather than a generic one.
-    Broken(std::io::ErrorKind, String),
+    /// Terminal. Keeps the error that broke the stream, so every later call
+    /// (e.g. a retried close) reports the same failure rather than a
+    /// generic one.
+    Broken(Arc<std::io::Error>),
 }
 
 impl StreamSendState {
-    fn broken(e: &std::io::Error) -> Self {
-        Self::Broken(e.kind(), e.to_string())
+    /// Becomes `Broken` by `e`, and returns the error to report now.
+    fn break_with(&mut self, e: std::io::Error) -> std::io::Error {
+        let e = Arc::new(e);
+        *self = Self::Broken(e.clone());
+        sink_failed("udp stream failed", e)
     }
 }
 
-fn broken_err(kind: std::io::ErrorKind, msg: &str) -> std::io::Error {
-    sink_closed(kind, format!("udp stream unusable after: {msg}"))
+fn broken_err(e: &Arc<std::io::Error>) -> std::io::Error {
+    sink_failed("udp stream unusable after", e.clone())
 }
 
 impl StreamSendState {
@@ -58,7 +63,7 @@ impl StreamSendState {
     pub(crate) fn check_idle(&self) -> std::io::Result<()> {
         match self {
             Self::Idle => Ok(()),
-            Self::Broken(kind, msg) => Err(broken_err(*kind, msg)),
+            Self::Broken(e) => Err(broken_err(e)),
             Self::Writing(_) | Self::Flushing => Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "previous packet not yet sent",
@@ -82,9 +87,7 @@ impl StreamSendState {
         loop {
             match self {
                 Self::Idle => return Poll::Ready(Ok(())),
-                Self::Broken(kind, msg) => {
-                    return Poll::Ready(Err(broken_err(*kind, msg)));
-                }
+                Self::Broken(e) => return Poll::Ready(Err(broken_err(e))),
                 Self::Writing(buf) => {
                     if buf.is_empty() {
                         *self = Self::Flushing;
@@ -100,24 +103,17 @@ impl StreamSendState {
                     };
                     match res {
                         Ok(n) => buf.advance(n),
-                        Err(e) => {
-                            *self = Self::broken(&e);
-                            return Poll::Ready(Err(sink_closed(
-                                e.kind(),
-                                e.to_string(),
-                            )));
-                        }
+                        Err(e) => return Poll::Ready(Err(self.break_with(e))),
                     }
                 }
                 Self::Flushing => {
-                    let res = ready!(w.as_mut().poll_flush(cx));
-                    *self = match &res {
-                        Ok(()) => Self::Idle,
-                        Err(e) => Self::broken(e),
-                    };
-                    return Poll::Ready(
-                        res.map_err(|e| sink_closed(e.kind(), e.to_string())),
-                    );
+                    return Poll::Ready(match ready!(w.as_mut().poll_flush(cx)) {
+                        Ok(()) => {
+                            *self = Self::Idle;
+                            Ok(())
+                        }
+                        Err(e) => Err(self.break_with(e)),
+                    });
                 }
             }
         }
@@ -416,5 +412,22 @@ mod tests {
             .unwrap();
         assert_eq!(w.out, b"bye");
         assert_eq!((w.flushes, w.shutdowns), (1, 1));
+    }
+
+    #[test]
+    fn broken_sink_keeps_the_cause() {
+        let mut st = StreamSendState::default();
+        let err = st.break_with(io::ErrorKind::TimedOut.into());
+        assert!(crate::proxy::datagram::is_sink_closed(&err));
+        assert_eq!(
+            crate::common::errors::FailureReason::of(&err),
+            crate::common::errors::FailureReason::Timeout
+        );
+        // Later calls report the same cause.
+        let later = st.check_idle().err();
+        assert!(later.is_some_and(|e| {
+            crate::common::errors::FailureReason::of(&e)
+                == crate::common::errors::FailureReason::Timeout
+        }));
     }
 }

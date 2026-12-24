@@ -29,7 +29,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
 use crate::{
-    common::io::chunked::{ChunkDecoder, ChunkedReads, ChunkedStream, Frame},
+    common::{
+        errors::ProxyError,
+        io::chunked::{ChunkDecoder, ChunkedReads, ChunkedStream, Frame},
+    },
     proxy::AnyStream,
 };
 
@@ -78,10 +81,9 @@ impl ChunkDecoder for RecordCodec {
     fn body_len(&mut self, header: &[u8]) -> io::Result<usize> {
         let len = u16::from_be_bytes([header[3], header[4]]) as usize;
         if len > MAX_RECORD_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "tls record too large",
-            ));
+            return Err(
+                ProxyError::Protocol("tls record too large".to_owned()).into()
+            );
         }
         Ok(len)
     }

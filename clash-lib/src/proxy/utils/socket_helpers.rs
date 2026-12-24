@@ -183,7 +183,10 @@ pub async fn new_tcp_stream_happy_eyeballs(
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
     if endpoints.is_empty() {
-        return Err(std::io::Error::other("no destination address provided"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no destination address provided",
+        ));
     }
     let dial = |addr: SocketAddr| {
         let iface = iface.cloned();
@@ -224,8 +227,12 @@ pub async fn new_tcp_stream_happy_eyeballs(
         }
     }
 
-    Err(last_error
-        .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "all connection attempts failed",
+        )
+    }))
 }
 
 /// Synchronous core of [`new_udp_socket`], for callers that need a std

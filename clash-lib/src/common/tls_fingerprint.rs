@@ -72,7 +72,7 @@ impl ClientFingerprint {
     /// The default provider with the browser's key exchange groups.
     pub fn crypto_provider(self) -> io::Result<Arc<CryptoProvider>> {
         let base = CryptoProvider::get_default()
-            .ok_or_else(|| io::Error::other("no default crypto provider"))?;
+            .ok_or(super::tls::TlsConfigError::NoCryptoProvider)?;
         let kx_groups = CHROME_NAMED_GROUPS
             .iter()
             .filter_map(|name| {

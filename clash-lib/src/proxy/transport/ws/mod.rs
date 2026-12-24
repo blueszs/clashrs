@@ -7,8 +7,8 @@ use tokio_tungstenite::{
     tungstenite::{handshake::client::generate_key, protocol::WebSocketConfig},
 };
 
-use super::Transport;
-use crate::{common::errors::map_io_error, proxy::AnyStream};
+use super::{Transport, http_status_error};
+use crate::proxy::AnyStream;
 
 mod websocket;
 mod websocket_early_data;
@@ -101,12 +101,12 @@ impl Transport for Client {
             let (stream, resp) =
                 client_async_with_config(req, stream, self.ws_config)
                     .await
-                    .map_err(map_io_error)?;
+                    .map_err(websocket::ws_io_error)?;
 
             if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid response",
+                return Err(http_status_error(
+                    "websocket handshake failed",
+                    resp.status(),
                 ));
             }
             Ok(Box::new(WebsocketConn::from_websocket(stream)))

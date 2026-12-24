@@ -16,9 +16,10 @@ use tracing::warn;
 use super::{
     Transport,
     h2::H2Sink,
+    h2_io_error, http_status_error,
     message_io::{Duplex, MessageIo},
 };
-use crate::{common::errors::map_io_error, proxy::AnyStream};
+use crate::{common::errors::ProxyError, proxy::AnyStream};
 
 #[derive(Clone)]
 pub struct Client {
@@ -38,7 +39,7 @@ impl Client {
                 .authority(self.host.as_str())
                 .path_and_query(format!("{}/Tun", self.path.as_str()))
                 .build()
-                .map_err(map_io_error)?
+                .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?
         };
         let request = Request::builder()
             .method("POST")
@@ -46,7 +47,9 @@ impl Client {
             .version(Version::HTTP_2)
             .header("content-type", "application/grpc")
             .header("user-agent", "tonic/0.10");
-        Ok(request.body(()).unwrap())
+        request
+            .body(())
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, e))
     }
 }
 
@@ -60,12 +63,12 @@ impl Transport for Client {
             .enable_push(false)
             .handshake(stream)
             .await
-            .map_err(map_io_error)?;
-        let mut client = client.ready().await.map_err(map_io_error)?;
+            .map_err(h2_io_error)?;
+        let mut client = client.ready().await.map_err(h2_io_error)?;
 
         let req = self.req()?;
         let (resp, send_stream) =
-            client.send_request(req, false).map_err(map_io_error)?;
+            client.send_request(req, false).map_err(h2_io_error)?;
         tokio::spawn(async move {
             if let Err(e) = h2.await {
                 // TODO: collect this somewhere?
@@ -125,11 +128,11 @@ impl GrpcRecv {
         if let RecvState::Waiting(resp) = &mut self.state {
             let res = ready!(Pin::new(resp).poll(cx));
             self.state = RecvState::Failed;
-            let resp = res.map_err(|e| Error::new(ErrorKind::ConnectionReset, e))?;
+            let resp = res.map_err(h2_io_error)?;
             if resp.status() != http::StatusCode::OK {
-                return Poll::Ready(Err(Error::new(
-                    ErrorKind::ConnectionRefused,
-                    format!("grpc handshake failed: {}", resp.status()),
+                return Poll::Ready(Err(http_status_error(
+                    "grpc handshake failed",
+                    resp.status(),
                 )));
             }
             self.state = RecvState::Open(resp.into_body());
@@ -270,10 +273,10 @@ fn parse_message_header(buf: &[u8]) -> io::Result<Option<MessageHeader>> {
         return Ok(None);
     }
     if buf[0] != 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "compressed grpc messages are not supported",
-        ));
+        return Err(ProxyError::Protocol(
+            "compressed grpc messages are not supported".to_owned(),
+        )
+        .into());
     }
     let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
     if msg_len == 0 {
@@ -287,10 +290,10 @@ fn parse_message_header(buf: &[u8]) -> io::Result<Option<MessageHeader>> {
         return Ok(None);
     };
     if tag != 0x0a {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("unexpected grpc message field tag: {tag:#x}"),
-        ));
+        return Err(ProxyError::Protocol(format!(
+            "unexpected grpc message field tag: {tag:#x}"
+        ))
+        .into());
     }
     // The varint can't extend past the message body (which starts at 5
     // and includes the tag) or past 10 bytes.
@@ -301,17 +304,18 @@ fn parse_message_header(buf: &[u8]) -> io::Result<Option<MessageHeader>> {
         if varint.len() < varint_max {
             return Ok(None);
         }
-        return Err(Error::new(ErrorKind::InvalidData, "invalid grpc varint"));
+        return Err(ProxyError::Protocol("invalid grpc varint".to_owned()).into());
     };
-    let payload = decode_varint(&mut &varint[..varint_len]).map_err(map_io_error)?;
+    let payload = decode_varint(&mut &varint[..varint_len])
+        .map_err(|e| io::Error::from(ProxyError::MalformedData(e.into())))?;
     // Body space left after the tag and varint; compare before converting so
     // a huge varint can't overflow or wrap.
     let room = msg_len - 1 - varint_len;
     if payload > room as u64 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "grpc payload is longer than its message",
-        ));
+        return Err(ProxyError::Protocol(
+            "grpc payload is longer than its message".to_owned(),
+        )
+        .into());
     }
     let payload = payload as usize;
     Ok(Some(MessageHeader {
@@ -361,6 +365,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::common::errors::FailureReason;
 
     fn drain(buffer: &mut BytesMut, msg: &mut MessageState) -> Vec<u8> {
         let mut out = Vec::new();
@@ -571,7 +576,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+        assert_eq!(FailureReason::of(&err), FailureReason::ProtocolError);
     }
 
     #[tokio::test]
@@ -603,5 +608,13 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn bad_message_header_is_a_protocol_error() {
+        let err = parse_message_header(&[1, 0, 0, 0, 1, 0x0a]).err();
+        assert!(err.is_some_and(|e| {
+            FailureReason::of(&e) == FailureReason::ProtocolError
+        }));
     }
 }

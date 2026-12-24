@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{
     common::{
-        errors::map_io_error,
         tls::{DefaultTlsVerifier, build_tls_client_config},
         tls_fingerprint::ClientFingerprint,
     },
@@ -100,7 +99,7 @@ impl Client {
     ) -> io::Result<tokio_rustls::client::TlsStream<S>> {
         let dns_name =
             rustls::pki_types::ServerName::try_from(self.sni.as_str().to_owned())
-                .map_err(map_io_error)?;
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         self.connector.connect(dns_name, stream).await
     }

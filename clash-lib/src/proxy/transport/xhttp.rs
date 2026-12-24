@@ -3,8 +3,8 @@ use http::Request;
 use std::{collections::HashMap, fmt::Debug};
 use tracing::error;
 
-use super::{Transport, h2::Http2Stream};
-use crate::{common::errors::map_io_error, proxy::AnyStream};
+use super::{Transport, h2::Http2Stream, h2_io_error, http_status_error};
+use crate::proxy::AnyStream;
 
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -157,10 +157,10 @@ fn get_padding(x_padding_bytes: Option<&str>) -> Option<String> {
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
         let (mut client, h2) =
-            h2::client::handshake(stream).await.map_err(map_io_error)?;
+            h2::client::handshake(stream).await.map_err(h2_io_error)?;
         let req = self.req()?;
         let (resp, send_stream) =
-            client.send_request(req, false).map_err(map_io_error)?;
+            client.send_request(req, false).map_err(h2_io_error)?;
 
         tokio::spawn(async move {
             if let Err(e) = h2.await {
@@ -168,12 +168,12 @@ impl Transport for Client {
             }
         });
 
-        let response = resp.await.map_err(map_io_error)?;
+        let response = resp.await.map_err(h2_io_error)?;
         if !response.status().is_success() {
-            return Err(std::io::Error::other(format!(
-                "xhttp request failed with status: {}",
-                response.status()
-            )));
+            return Err(http_status_error(
+                "xhttp request failed with status",
+                response.status(),
+            ));
         }
         let recv_stream = response.into_body();
 

@@ -15,12 +15,9 @@ use tokio_tungstenite::{
     client_async_with_config, tungstenite::protocol::WebSocketConfig,
 };
 
-use crate::{
-    common::errors::{map_io_error, new_io_error},
-    proxy::AnyStream,
-};
+use crate::proxy::{AnyStream, transport::http_status_error};
 
-use super::websocket::WebsocketConn;
+use super::websocket::{WebsocketConn, ws_io_error};
 
 type HandshakeFuture =
     Pin<Box<dyn Future<Output = io::Result<AnyStream>> + Send + Sync>>;
@@ -178,10 +175,11 @@ impl WebsocketEarlyDataConn {
         ) -> io::Result<AnyStream> {
             let (stream, resp) = client_async_with_config(req, stream, config)
                 .await
-                .map_err(map_io_error)?;
+                .map_err(ws_io_error)?;
             if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                return Err(new_io_error(
-                    "msg: websocket early data handshake failed",
+                return Err(http_status_error(
+                    "websocket early data handshake failed",
+                    resp.status(),
                 ));
             }
             let rv = Box::new(WebsocketConn::from_websocket(stream));
@@ -211,9 +209,7 @@ impl WebsocketEarlyDataConn {
         if sent > 0 {
             let name =
                 HeaderName::from_bytes(self.early_data_header_name.as_bytes())
-                    .map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-                    })?;
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let value = HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(&buf[..sent]))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             req.headers_mut().insert(name, value);

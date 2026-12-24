@@ -13,7 +13,7 @@ mod utils;
 use super::Transport;
 use crate::{
     common::{
-        errors::map_io_error,
+        errors::ProxyError,
         io::chunked::{ChunkedReads, ChunkedStream},
         tls::GLOBAL_ROOT_STORE,
     },
@@ -48,7 +48,7 @@ impl Client {
         // handshake
         let hamc_handshake = Hmac::new(&self.password, (&[], &[]));
         let sni_name = rustls::pki_types::ServerName::try_from(self.host.clone())
-            .map_err(map_io_error)?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let session_id_generator =
             move |data: &_| generate_session_id(&hamc_handshake, data);
         let connector = new_connector();
@@ -80,19 +80,23 @@ impl Client {
             tls.get_mut().0.0.set_passthrough();
             fake_request(tls).await?;
 
-            return Err(io::Error::other(
+            return Err(ProxyError::Tls(
                 "V3 strict enabled: traffic hijacked or TLS1.3 is not supported, \
-                 fake request",
-            ));
+                 fake request"
+                    .to_owned(),
+            )
+            .into());
         }
 
         let (server_random, hmac_nop) = match maybe_server_random_and_hamc {
             Some(inner) => inner,
             None => {
-                return Err(io::Error::other(
+                return Err(ProxyError::Tls(
                     "server random and hmac not extracted from handshake, fail to \
-                     connect",
-                ));
+                     connect"
+                        .to_owned(),
+                )
+                .into());
             }
         };
 

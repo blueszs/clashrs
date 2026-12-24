@@ -29,6 +29,41 @@ pub use v2ray::{V2RayOBFSOption, V2rayWsClient};
 pub use ws::Client as WsClient;
 pub use xhttp::Client as XhttpClient;
 
+use crate::common::errors::ProxyError;
+
+/// An h2 failure as an `io::Error`: a socket error keeps its kind, an error
+/// h2 found in the peer's data is a protocol error, and a reset or GOAWAY
+/// from the peer is a reset.
+pub(crate) fn h2_io_error(e: ::h2::Error) -> std::io::Error {
+    use std::io::{Error, ErrorKind};
+    match e.get_io().map(Error::kind) {
+        Some(kind) => Error::new(kind, e),
+        None if e.is_library() => ProxyError::MalformedData(e.into()).into(),
+        None if e.is_reset() || e.is_go_away() => {
+            Error::new(ErrorKind::ConnectionReset, e)
+        }
+        None => Error::other(e),
+    }
+}
+
+/// A transport handshake answered with an HTTP status other than the one
+/// it needs.
+pub(crate) fn http_status_error(
+    what: &str,
+    status: http::StatusCode,
+) -> std::io::Error {
+    use http::StatusCode;
+    let message = format!("{what}: {status}");
+    match status {
+        StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            ProxyError::AuthenticationFailed(message).into()
+        }
+        _ => ProxyError::Protocol(message).into(),
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     async fn proxy_stream(
@@ -104,5 +139,44 @@ impl TransportLayer {
             Self::Reality(t) => Transport::proxy_stream_spliced(t, stream).await,
             other => Ok((other.wrap(stream).await?, None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::common::errors::FailureReason;
+
+    #[test]
+    fn handshake_status_classifies() {
+        let refused =
+            http_status_error("grpc handshake failed", StatusCode::FORBIDDEN);
+        assert_eq!(
+            FailureReason::of(&refused),
+            FailureReason::AuthenticationFailed
+        );
+
+        let bad = http_status_error("xhttp", StatusCode::BAD_GATEWAY);
+        assert_eq!(FailureReason::of(&bad), FailureReason::ProtocolError);
+    }
+
+    #[tokio::test]
+    async fn a_peer_not_speaking_h2_is_a_protocol_error() -> anyhow::Result<()> {
+        let (client, mut server) = tokio::io::duplex(1024);
+        server
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await?;
+        let (_send, conn) = ::h2::client::handshake(client).await?;
+        let Err(err) = conn.await else {
+            anyhow::bail!("h2 accepted an HTTP/1.1 response");
+        };
+        assert_eq!(
+            FailureReason::of(&h2_io_error(err)),
+            FailureReason::ProtocolError
+        );
+        Ok(())
     }
 }

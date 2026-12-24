@@ -43,7 +43,12 @@ fn bind_family(socket: &Socket, family: Domain, idx: u32) -> io::Result<()> {
             IPV6_MULTICAST_IF,
             idx.to_ne_bytes(),
         ),
-        _ => return Err(io::Error::other("unsupported socket family")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported socket family",
+            ));
+        }
     };
     let bind = |option| {
         let rc = unsafe { setsockopt(handle, level.0, option, Some(&index)) };

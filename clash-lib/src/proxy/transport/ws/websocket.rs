@@ -13,8 +13,11 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    common::errors::{map_io_error, new_io_error},
-    proxy::{AnyStream, transport::message_io::MessageIo},
+    common::errors::ProxyError,
+    proxy::{
+        AnyStream,
+        transport::{http_status_error, message_io::MessageIo},
+    },
 };
 
 pub type WebsocketConn = MessageIo<WsMessages>;
@@ -43,12 +46,18 @@ impl Debug for WsMessages {
     }
 }
 
-/// Keep socket errors (e.g. `ConnectionReset`) intact; only protocol
-/// errors need wrapping.
-fn ws_io_error(e: WsError) -> io::Error {
+/// Keeps socket errors (e.g. `ConnectionReset`) intact; other failures are a
+/// refused handshake or a protocol error.
+pub(super) fn ws_io_error(e: WsError) -> io::Error {
     match e {
         WsError::Io(e) => e,
-        e => map_io_error(e),
+        WsError::ConnectionClosed | WsError::AlreadyClosed => {
+            io::Error::new(io::ErrorKind::ConnectionAborted, e)
+        }
+        WsError::Http(resp) => {
+            http_status_error("websocket handshake failed", resp.status())
+        }
+        e => ProxyError::MalformedData(e.into()).into(),
     }
 }
 
@@ -85,9 +94,10 @@ impl Stream for WsMessages {
                 // data.
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 Message::Text(_) => {
-                    return Poll::Ready(Some(Err(new_io_error(
-                        "ws invalid message type",
-                    ))));
+                    return Poll::Ready(Some(Err(ProxyError::Protocol(
+                        "ws invalid message type".to_owned(),
+                    )
+                    .into())));
                 }
             }
         }
@@ -144,6 +154,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::common::errors::FailureReason;
 
     async fn pair() -> (WebsocketConn, WebSocketStream<AnyStream>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -251,5 +262,25 @@ mod tests {
             .unwrap();
         assert_eq!(got, data);
         assert!(closed);
+    }
+
+    #[test]
+    fn websocket_errors_classify() -> anyhow::Result<()> {
+        let resp = http::Response::builder()
+            .status(http::StatusCode::UNAUTHORIZED)
+            .body(None)?;
+        let auth = ws_io_error(WsError::Http(Box::new(resp)));
+        assert_eq!(
+            FailureReason::of(&auth),
+            FailureReason::AuthenticationFailed
+        );
+
+        let proto = ws_io_error(WsError::Utf8(String::new()));
+        assert_eq!(FailureReason::of(&proto), FailureReason::ProtocolError);
+
+        let reset = ws_io_error(WsError::Io(io::ErrorKind::TimedOut.into()));
+        assert_eq!(reset.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(FailureReason::of(&reset), FailureReason::Timeout);
+        Ok(())
     }
 }

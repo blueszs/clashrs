@@ -162,7 +162,10 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder> ChunkedStream<S, C> {
             }
         };
         if range.end > total || range.start > range.end {
-            return Err(io::Error::other("chunk codec returned a bad range"));
+            return Err(crate::common::errors::ProxyError::Protocol(
+                "chunk codec returned a bad range".to_owned(),
+            )
+            .into());
         }
         if range.is_empty() {
             self.rbuf.advance(total);
