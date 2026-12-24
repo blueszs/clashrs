@@ -5,7 +5,7 @@ use tokio_util::codec::{Decoder, Encoder};
 use tracing::debug;
 
 use crate::{
-    proxy::{datagram::UdpPacket, utils::ToCanonical},
+    proxy::{ProxyError, datagram::UdpPacket, utils::ToCanonical},
     session::SocksAddr,
 };
 
@@ -96,10 +96,10 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
     let addr = SocksAddr::peek_read(&buf[..addr_len])?;
     let data_len = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]) as usize;
     if &buf[addr_len + 2..header_len] != b"\r\n" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid trojan udp frame: missing CRLF",
-        ));
+        return Err(ProxyError::Protocol(
+            "invalid trojan udp frame: missing CRLF".into(),
+        )
+        .into());
     }
 
     Ok(Some(FrameHeader {
@@ -227,6 +227,21 @@ mod tests {
         let p = stream.next().await.unwrap();
         assert_eq!((p.src_addr, p.data), (domain, b"third packet".to_vec()));
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn a_frame_without_crlf_is_a_protocol_error() -> anyhow::Result<()> {
+        use crate::common::errors::FailureReason;
+        let addr: SocksAddr = "8.8.8.8:53".parse()?;
+        let mut bytes = frame(&addr, b"x");
+        let crlf = bytes.len() - 3;
+        bytes[crlf] = b'x';
+        let err = TrojanUdpCodec
+            .decode(&mut BytesMut::from(&bytes[..]))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("decoded a frame without CRLF"))?;
+        assert_eq!(FailureReason::of(&err), FailureReason::ProtocolError);
+        Ok(())
     }
 
     #[test]

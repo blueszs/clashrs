@@ -19,12 +19,7 @@ pub(crate) fn build_tls_acceptor(
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("anytls TLS config error: {e}"),
-            )
-        })?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     Ok(TlsAcceptor::from(Arc::new(config)))
 }

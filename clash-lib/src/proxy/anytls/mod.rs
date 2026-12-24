@@ -552,7 +552,7 @@ mod tests {
         let err = write_frame(&mut a, CMD_PSH, 1, &oversized)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     // ---- session reuse tests ----

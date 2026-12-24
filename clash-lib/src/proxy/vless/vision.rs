@@ -10,7 +10,7 @@ use bytes::{BufMut, BytesMut};
 
 use crate::{
     common::io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame},
-    proxy::{AnyStream, transport::VisionOptions},
+    proxy::{AnyStream, ProxyError, transport::VisionOptions},
 };
 
 /// Vision command bytes (first byte of each frame header).
@@ -78,7 +78,7 @@ pub fn new_vision_stream(
     opts: Option<VisionOptions>,
 ) -> io::Result<VisionStream> {
     let uuid_bytes = uuid::Uuid::parse_str(&uuid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID"))?
+        .map_err(|_| ProxyError::InvalidConfig("invalid UUID".into()))?
         .into_bytes();
     Ok(ChunkedStream::new(
         inner,

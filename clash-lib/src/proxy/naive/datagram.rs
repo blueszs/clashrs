@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 use super::CachedEngine;
 use tokio::sync::mpsc;
@@ -6,7 +6,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_core::udp::{UdpPacket as WindPacket, UdpStream};
 
 use crate::{
-    proxy::{datagram::ChannelDatagram, wind::udp_reply},
+    proxy::{ProxyError, datagram::ChannelDatagram, wind::udp_reply},
     session::{Session, SocksAddr},
 };
 
@@ -47,10 +47,10 @@ pub(super) fn new_datagram(
                     .domain()
                     .is_some_and(|name| name.len() > u8::MAX as usize)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Naive UoT packet exceeds framing limits",
-                ));
+                return Err(ProxyError::Unsupported(
+                    "a Naive UoT packet over the framing limits".into(),
+                )
+                .into());
             }
             Ok(packet.into())
         },

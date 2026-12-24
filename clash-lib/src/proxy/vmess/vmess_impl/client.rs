@@ -1,7 +1,7 @@
 use std::io;
 
 use crate::{
-    common::{io::chunked::ChunkedStream, utils},
+    common::{errors::ProxyError, io::chunked::ChunkedStream, utils},
     proxy::{AnyStream, datagram::FramedDatagram},
     session::SocksAddr,
 };
@@ -31,10 +31,10 @@ pub struct Builder {
 impl Builder {
     pub fn new(opt: &VmessOption) -> io::Result<Self> {
         let uuid = uuid::Uuid::parse_str(&opt.uuid).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
+            ProxyError::InvalidConfig(
                 "invalid uuid format, should be \
-                 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                    .into(),
             )
         })?;
 
@@ -47,10 +47,11 @@ impl Builder {
                 _ => SECURITY_CHACHA20_POLY1305,
             },
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid security",
-                ));
+                return Err(ProxyError::InvalidConfig(format!(
+                    "invalid security {}",
+                    opt.security
+                ))
+                .into());
             }
         };
 

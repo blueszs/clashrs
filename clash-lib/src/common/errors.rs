@@ -160,12 +160,14 @@ pub enum ProxyError {
     TargetResolution,
     #[error("failed to resolve {0}")]
     Resolve(String),
-    #[error("no outbound selected")]
-    NoOutbound,
     #[error("{0} is not supported")]
-    Unsupported(&'static str),
+    Unsupported(String),
     #[error("invalid config: {0}")]
     InvalidConfig(String),
+    #[error("{0} cancelled")]
+    Cancelled(&'static str),
+    #[error("no outbound selected")]
+    NoOutbound,
     #[error("REJECT")]
     Rejected,
 }
@@ -189,6 +191,7 @@ impl ProxyError {
             }
             Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
+            Self::Cancelled(_) => Some(FailureReason::Cancelled),
             Self::TargetResolution | Self::Resolve(_) => {
                 Some(FailureReason::DnsNoAnswer)
             }

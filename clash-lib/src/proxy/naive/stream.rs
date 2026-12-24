@@ -15,7 +15,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_core::{FlowContext, Outbound};
 
-use crate::proxy::ProxyStream;
+use crate::proxy::{ProxyError, ProxyStream};
 
 /// Wind begins polling the supplied stream only after CONNECT authentication
 /// and TLS have succeeded. That first poll is the dial-completion boundary.
@@ -112,9 +112,9 @@ pub(super) async fn connect(
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
         tokio::select! {
             result = outbound.handle_tcp(flow, Box::new(remote)) => {
-                result.map_err(|error| io::Error::other(format!("Naive CONNECT: {error}")))
+                result.map_err(|error| super::EngineError::io("Naive CONNECT", error))
             }
-            _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Naive connection cancelled")),
+            _ = cancel.cancelled() => Err(ProxyError::Cancelled("Naive connection").into()),
         }
     }));
     // A successful CONNECT stays ready even if the relay has already ended.

@@ -17,7 +17,7 @@ use tokio::io::ReadBuf;
 use tracing::{error, trace};
 
 use crate::{
-    common::errors::new_io_error,
+    common::errors::ProxyError,
     proxy::{
         AnyDatagram,
         datagram::{PacketIo, UdpPacket, check_sent, sink_closed},
@@ -147,6 +147,11 @@ fn packet_id_exhausted() -> io::Error {
     packet_id_closed()
 }
 
+fn unsupported() -> io::Error {
+    ProxyError::Unsupported("connected send/recv on shadowsocks udp io".into())
+        .into()
+}
+
 fn packet_id_closed() -> io::Error {
     sink_closed(io::ErrorKind::Other, "packet_id overflow")
 }
@@ -190,7 +195,7 @@ impl ShadowsocksUdpIo {
 
 impl DatagramSend for ShadowsocksUdpIo {
     fn poll_send(&self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(new_io_error("not supported for shadowsocks udp io")))
+        Poll::Ready(Err(unsupported()))
     }
 
     fn poll_send_to(
@@ -258,7 +263,7 @@ impl DatagramReceive for ShadowsocksUdpIo {
         _: &mut Context<'_>,
         _: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<std::net::SocketAddr>> {
-        Poll::Ready(Err(new_io_error("not supported for shadowsocks udp io")))
+        Poll::Ready(Err(unsupported()))
     }
 
     fn poll_recv_ready(&self, _: &mut Context<'_>) -> Poll<io::Result<()>> {

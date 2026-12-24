@@ -3,7 +3,7 @@ mod datagram;
 
 use crate::{
     Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
+    common::auth::ThreadSafeAuthenticator,
     config::internal::listener::InboundUser,
     proxy::{
         datagram::PacketDatagram,
@@ -85,9 +85,7 @@ impl ShadowsocksInbound {
 
     fn build_server_config(&self) -> std::io::Result<ServerConfig> {
         ServerConfig::new(self.addr, &self.password, map_cipher(&self.cipher)?)
-            .map_err(|e| {
-                new_io_error(format!("Failed to create Shadowsocks config: {e}"))
-            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
     }
 }
 

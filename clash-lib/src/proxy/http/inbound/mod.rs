@@ -108,6 +108,6 @@ impl InboundHandlerTrait for HttpInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
-        Err(ProxyError::Unsupported("UDP for HTTP inbound").into())
+        Err(ProxyError::Unsupported("UDP for HTTP inbound".into()).into())
     }
 }

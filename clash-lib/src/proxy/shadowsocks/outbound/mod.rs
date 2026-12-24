@@ -8,7 +8,10 @@ use self::{
 
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    common::{errors::new_io_error, io::SendHeader},
+    common::{
+        errors::{ProxyError, map_io_error},
+        io::SendHeader,
+    },
     impl_default_connector,
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
@@ -97,7 +100,7 @@ impl Handler {
             self.opts.password.to_owned(),
             map_cipher(self.opts.cipher.as_str())?,
         )
-        .map_err(|e| new_io_error(e.to_string()))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 }
 
@@ -214,15 +217,11 @@ impl OutboundHandler for Handler {
             .resolve(&self.opts.server, false)
             .await
             .map_err(|x| {
-                new_io_error(format!(
-                    "failed to resolve {}: {}",
-                    self.opts.server, x
-                ))
+                map_io_error(
+                    x.context(format!("failed to resolve {}", self.opts.server)),
+                )
             })?
-            .ok_or(new_io_error(format!(
-                "failed to resolve {}",
-                self.opts.server
-            )))?;
+            .ok_or_else(|| ProxyError::Resolve(self.opts.server.clone()))?;
         let server_addr = SocketAddr::new(server_ip, self.opts.port);
         let Connected {
             io: socket, chain, ..

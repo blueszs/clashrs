@@ -20,12 +20,7 @@ impl AeadCipher {
         let nonce_suffix = iv
             .get(2..AEAD_NONCE_SIZE)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "vmess iv too short",
-                )
-            })?;
+            .ok_or_else(|| super::protocol_error("vmess iv too short"))?;
         Ok(Self {
             aead,
             nonce_suffix,
@@ -54,24 +49,16 @@ impl AeadCipher {
         self.aead
             .open_in_place(&nonce, &[], buf)
             .map(|_| ())
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "vmess chunk authentication failed",
-                )
-            })
+            .map_err(|_| super::protocol_error("vmess chunk authentication failed"))
     }
 
     /// Encrypts `buf[..len - overhead_len()]` in place and writes the tag
     /// into the trailing `overhead_len()` bytes.
     pub fn encrypt_inplace(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         let nonce = self.next_nonce();
-        self.aead.seal_in_place(&nonce, &[], buf).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "vmess chunk encryption failed",
-            )
-        })
+        self.aead
+            .seal_in_place(&nonce, &[], buf)
+            .map_err(|_| super::protocol_error("vmess chunk encryption failed"))
     }
 }
 
@@ -79,6 +66,20 @@ impl AeadCipher {
 mod tests {
     use super::*;
     use crate::common::crypto::RustCryptoAead;
+
+    #[test]
+    fn a_forged_chunk_is_a_protocol_error() -> std::io::Result<()> {
+        use crate::common::errors::FailureReason;
+        let mut cipher =
+            AeadCipher::new(AeadAlgorithm::Aes128Gcm, &[7; 16], &[1; 16])?;
+        let mut forged = [0u8; 32];
+        let err = cipher
+            .decrypt_inplace(&mut forged)
+            .err()
+            .ok_or_else(|| std::io::Error::other("a forged chunk opened"))?;
+        assert_eq!(FailureReason::of(&err), FailureReason::ProtocolError);
+        Ok(())
+    }
 
     fn reference_nonce(count: u16, iv: &[u8]) -> [u8; 12] {
         let mut n = [0u8; 12];

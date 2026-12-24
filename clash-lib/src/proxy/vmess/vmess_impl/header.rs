@@ -1,7 +1,7 @@
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::common::{crypto, errors::map_io_error, utils};
+use crate::common::{crypto, utils};
 
 use super::kdf::{
     self, KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY,
@@ -40,7 +40,7 @@ pub(crate) fn seal_vmess_aead_header(
     key: [u8; 16],
     data: Vec<u8>,
     timestamp: u64,
-) -> anyhow::Result<Vec<u8>> {
+) -> std::io::Result<Vec<u8>> {
     let auth_id = create_auth_id(key, timestamp);
     let mut connection_nonce = [0u8; 8];
     utils::rand_fill(connection_nonce.as_mut());
@@ -64,7 +64,7 @@ pub(crate) fn seal_vmess_aead_header(
         (data.len() as u16).to_be_bytes().as_ref(),
         Some(auth_id.as_ref()),
     )
-    .map_err(map_io_error)?;
+    .map_err(|_| super::protocol_error("vmess header encryption failed"))?;
 
     let payload_header_aead_key = &kdf::vmess_kdf_3_one_shot(
         &key[..],
@@ -85,7 +85,7 @@ pub(crate) fn seal_vmess_aead_header(
         &data,
         Some(auth_id.as_ref()),
     )
-    .map_err(map_io_error)?;
+    .map_err(|_| super::protocol_error("vmess header encryption failed"))?;
 
     let mut out = BytesMut::new();
     out.put_slice(&auth_id[..]);

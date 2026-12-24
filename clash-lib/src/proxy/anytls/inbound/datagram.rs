@@ -7,7 +7,7 @@ use tokio_util::codec::{Decoder, Encoder};
 use tracing::debug;
 
 use crate::{
-    proxy::datagram::UdpPacket,
+    proxy::{ProxyError, datagram::UdpPacket},
     session::{SocksAddr, SocksAddrType},
 };
 
@@ -34,9 +34,9 @@ impl Decoder for UotCodec {
         let addr_len = if self.destination.is_some() {
             0
         } else {
-            let atyp = *FAMILIES
-                .get(family as usize)
-                .ok_or_else(|| io::Error::other("invalid address family"))?;
+            let atyp = *FAMILIES.get(family as usize).ok_or_else(|| {
+                ProxyError::Protocol("invalid anytls udp address family".into())
+            })?;
             match SocksAddr::encoded_len(atyp, src)? {
                 Some(len) => len,
                 None => return Ok(None),

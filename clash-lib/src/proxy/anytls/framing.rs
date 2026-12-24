@@ -5,6 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(test)]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use crate::proxy::ProxyError;
+
 // AnyTLS frame command bytes (see the anytls protocol spec).
 pub(crate) const CMD_WASTE: u8 = 0;
 pub(crate) const CMD_SYN: u8 = 1;
@@ -58,10 +60,10 @@ pub(crate) fn encode_frame(
     data: &[u8],
 ) -> std::io::Result<BytesMut> {
     if data.len() > u16::MAX as usize {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "anytls frame payload exceeds 65535 bytes",
-        ));
+        return Err(ProxyError::Unsupported(
+            "anytls frame payloads over 65535 bytes".into(),
+        )
+        .into());
     }
     let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + data.len());
     put_frame_header(&mut buf, command, stream_id, data.len() as u16);

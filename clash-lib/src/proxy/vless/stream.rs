@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, error};
 
 use crate::{
-    proxy::AnyStream,
+    proxy::{AnyStream, ProxyError},
     session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
 
@@ -97,25 +97,23 @@ impl VlessStream {
         flow: Option<String>,
         diagnostics: ConnectDiagnostics,
     ) -> io::Result<Self> {
-        let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID format")
-        })?;
+        let uuid = uuid::Uuid::parse_str(uuid)
+            .map_err(|_| ProxyError::InvalidConfig("invalid UUID format".into()))?;
 
         if flow.as_ref().is_some_and(|f| f.len() > MAX_FLOW_LEN) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VLESS flow is too long",
-            ));
+            return Err(
+                ProxyError::InvalidConfig("VLESS flow is too long".into()).into()
+            );
         }
 
         // The address length is a single byte on the wire.
         if let SocksAddr::Domain(domain, _) = destination
             && domain.len() > u8::MAX as usize
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VLESS destination domain is too long",
-            ));
+            return Err(ProxyError::Unsupported(
+                "VLESS destination domains longer than 255 bytes".into(),
+            )
+            .into());
         }
 
         debug!("VLESS stream created for destination: {}", destination);
@@ -137,22 +135,22 @@ impl VlessStream {
         })
     }
 
-    fn record_handshake(&mut self, result: &io::Result<()>) {
+    fn record_handshake(&mut self, error: Option<&io::Error>) {
         if self.handshake_recorded {
             return;
         }
         if let Some(started) = self.handshake_started {
-            self.diagnostics.record(
-                ConnectStageName::ProxyHandshake,
-                started,
-                result,
-            );
+            let name = ConnectStageName::ProxyHandshake;
+            match error {
+                None => self.diagnostics.record_success(name, started),
+                Some(err) => self.diagnostics.record_failure(name, started, err),
+            }
             self.handshake_recorded = true;
         }
     }
 
     fn fail_handshake(&mut self, err: io::Error) -> io::Error {
-        self.record_handshake(&Err(io::Error::new(err.kind(), err.to_string())));
+        self.record_handshake(Some(&err));
         err
     }
 
@@ -237,10 +235,11 @@ impl VlessStream {
                     }
                     if hdr[0] != VLESS_VERSION {
                         error!("Invalid VLESS response version: {}", hdr[0]);
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid VLESS response version: {}", hdr[0]),
-                        )));
+                        return Poll::Ready(Err(ProxyError::Protocol(format!(
+                            "invalid VLESS response version: {}",
+                            hdr[0]
+                        ))
+                        .into()));
                     }
                     let addon_len = hdr[1] as usize;
                     self.read_state = if addon_len > 0 {
@@ -277,7 +276,7 @@ impl VlessStream {
                 }
                 ReadState::Open => {
                     debug!("VLESS handshake completed successfully");
-                    self.record_handshake(&Ok(()));
+                    self.record_handshake(None);
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -308,10 +307,12 @@ impl AsyncRead for VlessStream {
                 }
                 if buf.filled().len() != before {
                     buf.set_filled(before);
-                    return Poll::Ready(Err(this.fail_handshake(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "VLESS server sent data before the request",
-                    ))));
+                    return Poll::Ready(Err(this.fail_handshake(
+                        ProxyError::Protocol(
+                            "VLESS server sent data before the request".into(),
+                        )
+                        .into(),
+                    )));
                 }
                 if can_read {
                     this.fail_handshake(io::ErrorKind::UnexpectedEof.into());
@@ -596,6 +597,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn data_before_the_request_is_recorded_as_a_protocol_error()
+    -> anyhow::Result<()> {
+        use crate::common::errors::FailureReason;
+        use futures::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(8);
+        let diagnostics = ConnectDiagnostics::default();
+        let mut s = VlessStream::new_with_diagnostics(
+            Box::new(client),
+            TEST_UUID,
+            &tcp_dest(),
+            false,
+            None,
+            diagnostics.clone(),
+        )?;
+        anyhow::ensure!(s.write(b"x").now_or_never().is_none());
+        server.write_all(b"early").await?;
+        assert!(s.read(&mut [0; 8]).await.is_err());
+        let reasons: Vec<_> = diagnostics
+            .snapshot()
+            .iter()
+            .map(|stage| stage.failure_reason)
+            .collect();
+        assert_eq!(reasons, [Some(FailureReason::ProtocolError)]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_failed_shutdown_drain_fails_the_handshake() -> anyhow::Result<()> {
         use tokio::io::AsyncWriteExt;
         let diagnostics = ConnectDiagnostics::default();
@@ -664,7 +693,7 @@ mod tests {
             VlessStream::new(dummy_stream(), TEST_UUID, &overlong, false, None)
                 .err()
                 .unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[tokio::test]

@@ -168,7 +168,7 @@ impl OutboundHandler for Handler {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        Err(ProxyError::Unsupported("UDP over Tor").into())
+        Err(ProxyError::Unsupported("UDP over Tor".into()).into())
     }
 
     async fn support_connector(&self) -> ConnectorType {

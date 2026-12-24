@@ -90,6 +90,6 @@ impl InboundHandlerTrait for SocksInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
-        Err(ProxyError::Unsupported("UDP").into())
+        Err(ProxyError::Unsupported("UDP".into()).into())
     }
 }

@@ -5,7 +5,10 @@ use tokio_util::codec::{Decoder, Encoder};
 
 use super::stream::VmessCodec;
 use crate::{
-    common::io::chunked::{ChunkDecoder, ChunkEncoder, Frame},
+    common::{
+        errors::ProxyError,
+        io::chunked::{ChunkDecoder, ChunkEncoder, Frame},
+    },
     proxy::datagram::UdpPacket,
     session::SocksAddr,
 };
@@ -78,20 +81,19 @@ impl Encoder<UdpPacket> for VmessPacketCodec {
 
     fn encode(&mut self, item: UdpPacket, dst: &mut BytesMut) -> io::Result<()> {
         if item.dst_addr != self.peer {
-            return Err(io::Error::other(format!(
-                "vmess udp session to {} can't send to {}",
-                self.peer, item.dst_addr
-            )));
+            return Err(ProxyError::Unsupported(format!(
+                "sending to {} on the vmess udp session to {}",
+                item.dst_addr, self.peer
+            ))
+            .into());
         }
         // An empty chunk ends the stream, and a split one is two packets.
         if item.data.is_empty() || item.data.len() > self.inner.max_packet() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "vmess can't carry a udp packet of {} bytes",
-                    item.data.len()
-                ),
-            ));
+            return Err(ProxyError::Unsupported(format!(
+                "a vmess udp packet of {} bytes",
+                item.data.len()
+            ))
+            .into());
         }
         self.inner.encode(&item.data, dst)
     }

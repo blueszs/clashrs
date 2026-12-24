@@ -1,5 +1,5 @@
+use crate::common::errors::ProxyError;
 use shadowsocks::crypto::CipherKind;
-use std::io;
 
 pub mod inbound;
 pub mod outbound;
@@ -18,6 +18,15 @@ pub(crate) fn map_cipher(cipher: &str) -> std::io::Result<CipherKind> {
         }
 
         "rc4-md5" => Ok(CipherKind::SS_RC4_MD5),
-        _ => Err(io::Error::other("unsupported cipher")),
+        _ => Err(ProxyError::Unsupported(format!("cipher {cipher}")).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_unknown_cipher_is_unsupported() {
+        let err = super::map_cipher("rot13").err();
+        assert_eq!(err.map(|e| e.kind()), Some(std::io::ErrorKind::Unsupported));
     }
 }

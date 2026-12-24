@@ -92,7 +92,7 @@ impl InboundHandlerTrait for RedirInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
-        Err(ProxyError::Unsupported("UDP for Redir inbound").into())
+        Err(ProxyError::Unsupported("UDP for Redir inbound".into()).into())
     }
 }
 

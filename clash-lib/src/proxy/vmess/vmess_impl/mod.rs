@@ -6,6 +6,11 @@ mod kdf;
 mod stream;
 mod user;
 
+/// A VMess message that breaks the protocol.
+fn protocol_error(msg: &'static str) -> std::io::Error {
+    crate::common::errors::ProxyError::Protocol(msg.into()).into()
+}
+
 pub(crate) const VERSION: u8 = 1;
 
 pub(crate) const OPTION_CHUNK_STREAM: u8 = 1;

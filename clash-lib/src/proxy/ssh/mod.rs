@@ -298,7 +298,7 @@ impl OutboundHandler for Handler {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        Err(ProxyError::Unsupported("UDP over SSH").into())
+        Err(ProxyError::Unsupported("UDP over SSH".into()).into())
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

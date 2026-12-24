@@ -7,7 +7,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::{
     common::{
         crypto::{self, AeadAlgorithm},
-        errors::map_io_error,
+        errors::ProxyError,
         io::chunked::{ChunkDecoder, ChunkEncoder, Frame},
         utils,
     },
@@ -26,6 +26,7 @@ use super::{
         KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV,
         KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY,
     },
+    protocol_error,
     user::ID,
 };
 
@@ -52,20 +53,18 @@ pub struct VmessCodec {
     resp_v: u8,
 }
 
-fn invalid(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
 impl VmessCodec {
     fn check_resp_header(&self, h: &[u8]) -> io::Result<()> {
         if h.len() < 4 {
-            return Err(invalid("invalid response - header too short"));
+            return Err(protocol_error("invalid response - header too short"));
         }
         if h[0] != self.resp_v {
-            return Err(invalid("invalid response - version mismatch"));
+            return Err(protocol_error("invalid response - version mismatch"));
         }
         if h[2] != 0 {
-            return Err(invalid("invalid response - dynamic port not supported"));
+            return Err(protocol_error(
+                "invalid response - dynamic port not supported",
+            ));
         }
         Ok(())
     }
@@ -101,22 +100,25 @@ impl ChunkDecoder for VmessCodec {
                     &self.resp_body_iv,
                     KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV,
                 )[..12];
-                let len = crypto::aes_gcm_decrypt(key, iv, header, None)
-                    .map_err(map_io_error)?;
+                let len = crypto::aes_gcm_decrypt(key, iv, header, None).map_err(
+                    |_| protocol_error("response header decryption failed"),
+                )?;
                 if len.len() < 2 {
-                    return Err(invalid("invalid response header length"));
+                    return Err(protocol_error("invalid response header length"));
                 }
                 Ok(u16::from_be_bytes([len[0], len[1]]) as usize + GCM_TAG_SIZE)
             }
             ReadPhase::Body => {
                 let len = u16::from_be_bytes([header[0], header[1]]) as usize;
                 if len > MAX_CHUNK_SIZE {
-                    return Err(invalid("invalid response - chunk size too large"));
+                    return Err(protocol_error(
+                        "invalid response - chunk size too large",
+                    ));
                 }
                 // The length is plaintext and unauthenticated; a chunk must at
                 // least hold the AEAD tag.
                 if len < self.overhead(&self.read_cipher) {
-                    return Err(invalid(
+                    return Err(protocol_error(
                         "invalid response - chunk size smaller than tag",
                     ));
                 }
@@ -133,7 +135,7 @@ impl ChunkDecoder for VmessCodec {
                     &self.resp_body_iv,
                     frame,
                 )
-                .map_err(map_io_error)?;
+                .map_err(|_| protocol_error("response header decryption failed"))?;
                 self.check_resp_header(frame)?;
                 self.phase = ReadPhase::Body;
                 Ok(Frame::Data(0..0))
@@ -153,7 +155,7 @@ impl ChunkDecoder for VmessCodec {
                     &frame[AEAD_RESP_LEN_SIZE..],
                     None,
                 )
-                .map_err(map_io_error)?;
+                .map_err(|_| protocol_error("response header decryption failed"))?;
                 self.check_resp_header(&h)?;
                 self.phase = ReadPhase::Body;
                 Ok(Frame::Data(0..0))
@@ -222,10 +224,10 @@ where
     if let SocksAddr::Domain(domain, _) = dst
         && domain.len() > u8::MAX as usize
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "vmess: domain name longer than 255 bytes",
-        ));
+        return Err(ProxyError::Unsupported(
+            "vmess domain names longer than 255 bytes".into(),
+        )
+        .into());
     }
 
     let mut rand_bytes = [0u8; 33];
@@ -279,7 +281,7 @@ where
             )
         }
         _ => {
-            return Err(io::Error::other("unsupported security"));
+            return Err(ProxyError::Unsupported("vmess security".into()).into());
         }
     };
 
@@ -376,15 +378,14 @@ async fn send_handshake_request<S: AsyncWrite + Unpin>(
             &hash_timestamp(now)[..],
             &mut data,
         )
-        .map_err(map_io_error)?;
+        .map_err(|_| protocol_error("vmess header encryption failed"))?;
 
         mbuf.put_slice(data.as_slice());
         let out = mbuf.freeze();
         stream.write_all(&out).await?;
     } else {
         let out =
-            header::seal_vmess_aead_header(id.cmd_key, buf.freeze().to_vec(), now)
-                .map_err(map_io_error)?;
+            header::seal_vmess_aead_header(id.cmd_key, buf.freeze().to_vec(), now)?;
         stream.write_all(&out).await?;
     }
 
@@ -752,7 +753,7 @@ pub(super) mod tests {
                     assert!(!inner.written.is_empty());
                 } else {
                     let err = res.err().unwrap();
-                    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
                     assert!(inner.written.is_empty());
                 }
             }
