@@ -263,10 +263,7 @@ pub(crate) async fn create_components(
         },
     );
 
-    let system_resolver = Arc::new(
-        SystemResolver::new(config.dns.ipv6)
-            .map_err(|x| Error::DNSError(x.to_string()))?,
-    );
+    let system_resolver = Arc::new(SystemResolver::new(config.dns.ipv6)?);
 
     #[cfg(feature = "plugin")]
     let plugins = proxy::plugin::load(&config.plugins, &cwd).await?;
@@ -308,8 +305,7 @@ pub(crate) async fn create_components(
         system_resolver.clone(),
         Some(outbound_registry.clone()),
         None,
-    )
-    .map_err(|x| Error::DNSError(x.to_string()))?;
+    )?;
 
     // Download the dashboard if both `external-ui` and `external-ui-url` are
     // configured and the directory is absent or empty. This is done here so

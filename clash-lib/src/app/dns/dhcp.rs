@@ -1,8 +1,8 @@
 use crate::{
     common::socket_mark::SocketMark,
     dns::{
-        Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
-        helper::make_clients,
+        Client, DnsError, EnhancedResolver, ThreadSafeDNSClient,
+        dns_client::DNSNetMode, helper::make_clients,
     },
     proxy::utils::{direct_only_registry, must_bind_socket_on_interface},
 };
@@ -23,6 +23,7 @@ use super::{Upstream, config::NameServer};
 use crate::app::net::{
     OutboundInterface, SharedOutboundInterface, get_interface_by_name,
 };
+use hickory_net::NetError;
 use hickory_proto::op::Message;
 use tracing::debug;
 
@@ -77,7 +78,7 @@ impl Client for DhcpClient {
         }
     }
 
-    async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+    async fn exchange(&self, msg: &Message) -> Result<Message, DnsError> {
         let clients = self.resolve().await?;
         let mut dbg_str = vec![];
         for c in &clients {
@@ -88,7 +89,8 @@ impl Client for DhcpClient {
             DHCP_TIMEOUT,
             EnhancedResolver::batch_exchange(&clients, msg),
         )
-        .await?
+        .await
+        .map_err(|_| NetError::Timeout)?
     }
 
     /// Forget the discovered servers, so the next exchange asks DHCP again:
@@ -407,7 +409,7 @@ mod test {
     use super::DhcpClient;
     use crate::{
         app::net::get_outbound_interface,
-        dns::{Client, dhcp::probe_dns_server},
+        dns::{Client, DnsError, dhcp::probe_dns_server},
     };
 
     #[derive(Debug, Default)]
@@ -419,7 +421,7 @@ mod test {
             "upstream".into()
         }
 
-        async fn exchange(&self, _: &Message) -> anyhow::Result<Message> {
+        async fn exchange(&self, _: &Message) -> Result<Message, DnsError> {
             unreachable!()
         }
 

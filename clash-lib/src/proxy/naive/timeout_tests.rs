@@ -180,15 +180,14 @@ async fn established_udp_survives_request_timeout() -> Result<()> {
     ignore = "set CLASH_NAIVE_CRONET_LIB to an absolute path for dynamic builds"
 )]
 async fn failed_dials_refresh_the_proxy_address_for_new_connections() -> Result<()> {
-    use crate::app::dns::MockClashResolver;
+    use crate::app::dns::{DnsError, MockClashResolver};
     for udp in [false, true] {
         let (listener, tls, handler) = fixture_for("proxy.test").await?;
         let mut mock = MockClashResolver::new();
-        let mut answers = ["127.0.0.2", "127.0.0.2", "127.0.0.1"].into_iter();
+        let mut answers = [2, 2, 1].into_iter();
         mock.expect_resolve_all().times(3).returning(move |_, _| {
-            Ok(vec![
-                answers.next().context("unexpected DNS lookup")?.parse()?,
-            ])
+            let last = answers.next().ok_or(DnsError::NoNameserver)?;
+            Ok(vec![[127, 0, 0, last].into()])
         });
         mock.expect_is_fake_ip().returning(|_| false);
         mock.expect_proxy_server_resolver().returning(|| None);

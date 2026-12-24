@@ -9,7 +9,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::{errors::map_io_error, io::Guarded},
+    common::io::Guarded,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, ProxyError,
         datagram::{ChannelDatagram, UdpPacket},
@@ -130,16 +130,13 @@ impl Handler {
         tracing::info!("resolving host:{:?}", sock_addr);
         match sock_addr {
             SocksAddr::Domain(host, port) => {
-                match proxy_server_resolver(&resolver)
-                    .resolve(&host, false)
-                    .await
-                    .map_err(map_io_error)
-                {
+                match proxy_server_resolver(&resolver).resolve(&host, false).await {
                     Ok(Some(ip)) => Ok(SocketAddr::new(ip, port)),
                     result => last_peer.ok_or_else(|| {
-                        result.err().unwrap_or_else(|| {
-                            ProxyError::Resolve(host.clone()).into()
-                        })
+                        result.err().map_or_else(
+                            || ProxyError::Resolve(host.clone()).into(),
+                            Into::into,
+                        )
                     }),
                 }
             }

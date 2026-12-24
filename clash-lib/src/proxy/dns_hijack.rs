@@ -171,7 +171,7 @@ mod tests {
         resolver
             .expect_exchange()
             .once()
-            .returning(|_| Err(anyhow::anyhow!("upstream timed out")));
+            .returning(|_| Err(hickory_net::NetError::Timeout.into()));
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
         let req = txt_query();
         let wire = exchange(&resolver, &req.to_vec().unwrap()).await.unwrap();

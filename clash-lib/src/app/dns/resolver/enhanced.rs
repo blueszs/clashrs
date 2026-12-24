@@ -1,21 +1,20 @@
 use crate::{
-    Error,
     app::dns::{
         config::HostValue,
         helper::{build_dns_response_message, is_server_failure},
     },
     common::{domain_name::normalize_domain, singleflight::SingleFlight, trie},
     dns::{
-        ClashResolver, ResolverKind, ResolverStats, RuleSets, ThreadSafeDNSClient,
-        ThreadSafeDNSResolver,
+        ClashResolver, DnsError, ResolverKind, ResolverStats, RuleSets,
+        ThreadSafeDNSClient, ThreadSafeDNSResolver,
         fakeip::FakeDns,
         filters::{Decision, FallbackFilter, PendingMmdb},
         parse_ip_literal,
     },
 };
-use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
+use hickory_net::NetError;
 use hickory_proto::{op, rr};
 use rand::seq::SliceRandom;
 use std::{
@@ -56,8 +55,7 @@ impl ResponseCacheState {
     }
 }
 
-type LookupResult =
-    Result<Vec<net::IpAddr>, Arc<dyn std::error::Error + Send + Sync>>;
+type LookupResult = Result<Vec<net::IpAddr>, DnsError>;
 
 #[derive(Clone)]
 enum Policy {
@@ -87,6 +85,12 @@ fn pick_v6(ips: &[net::IpAddr]) -> Vec<net::Ipv6Addr> {
         net::IpAddr::V6(ip) => Some(*ip),
         net::IpAddr::V4(_) => None,
     }))
+}
+
+fn fqdn(host: &str) -> Result<rr::Name, DnsError> {
+    rr::Name::from_str_relaxed(host)
+        .and_then(|name| name.append_domain(&rr::Name::root()))
+        .map_err(|_| DnsError::InvalidDomain(host.to_owned()))
 }
 
 const MAX_HOSTS_CNAME_DEPTH: usize = 8;
@@ -164,7 +168,7 @@ impl EnhancedResolver {
     pub async fn batch_exchange(
         clients: &Vec<ThreadSafeDNSClient>,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         Self::race(clients, message, None).await
     }
 
@@ -173,7 +177,7 @@ impl EnhancedResolver {
         &self,
         clients: &Vec<ThreadSafeDNSClient>,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         Self::race(clients, message, Some(&self.stats)).await
     }
 
@@ -182,13 +186,7 @@ impl EnhancedResolver {
         clients: &Vec<ThreadSafeDNSClient>,
         message: &op::Message,
         stats: Option<&ResolverCounters>,
-    ) -> anyhow::Result<op::Message> {
-        if clients.is_empty() {
-            return Err(Error::DNSError(
-                "no DNS clients available for query".into(),
-            )
-            .into());
-        }
+    ) -> Result<op::Message, DnsError> {
         // Attempts time out by themselves: one that is dropped lost to another
         // nameserver, and is not counted.
         let deadline = tokio::time::Instant::now() + BATCH_TIMEOUT;
@@ -201,7 +199,7 @@ impl EnhancedResolver {
                         .await
                     {
                         Ok(res) => (res, false),
-                        Err(e) => (Err(e.into()), true),
+                        Err(_) => (Err(NetError::Timeout.into()), true),
                     };
                 if let Some(stats) = stats {
                     stats.note_attempt(c, &res, started.elapsed());
@@ -215,7 +213,7 @@ impl EnhancedResolver {
         // be used; if every upstream fails, the last such reply is returned
         // (so the client sees the real rcode), else the last transport error.
         let mut failed_reply = None;
-        let mut last_err = None;
+        let mut last_err = DnsError::NoNameserver;
         let mut timed_out = false;
         while let Some((c, res, expired)) = queries.next().await {
             timed_out |= expired;
@@ -231,22 +229,14 @@ impl EnhancedResolver {
                 Ok(msg) => return Ok(msg),
                 Err(e) => {
                     error!(client = c.id(), err = ?e, "resolve error");
-                    last_err = Some(e);
+                    last_err = e;
                 }
             }
         }
         if timed_out {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "DNS query timeout",
-            )
-            .into());
+            return Err(NetError::Timeout.into());
         }
-        match (failed_reply, last_err) {
-            (Some(msg), _) => Ok(msg),
-            (None, Some(e)) => Err(e),
-            (None, None) => Err(Error::DNSError("no DNS response".into()).into()),
-        }
+        failed_reply.ok_or(last_err)
     }
 
     /// guaranteed to return at least 1 IP address when Ok
@@ -254,24 +244,21 @@ impl EnhancedResolver {
         &self,
         host: &str,
         record_type: rr::RecordType,
-    ) -> anyhow::Result<Vec<net::IpAddr>> {
+    ) -> Result<Vec<net::IpAddr>, DnsError> {
         let mut q = op::Query::new();
-        let name = rr::Name::from_str_relaxed(host)
-            .map_err(|_x| anyhow!("invalid domain: {}", host))?
-            .append_domain(&rr::Name::root())?; // makes it FQDN
+        let name = fqdn(host)?;
         q.set_name(name);
         q.set_query_type(record_type);
         // Concurrent connections often need the same A or AAAA record before
         // the response cache has it. Share only resolver-generated questions:
         // requests forwarded by the DNS server can carry client-specific EDNS.
-        let result = self
-            .pending_lookups
+        self.pending_lookups
             .work(q.clone(), || async move {
                 let mut m = op::Message::query();
                 m.add_query(q);
                 m.metadata.recursion_desired = true;
 
-                let result = self.exchange_inner(&m).await.and_then(|reply| {
+                self.exchange_inner(&m).await.and_then(|reply| {
                     let mut ips = Self::ip_list_of_message(&reply);
                     // An upstream may put records of the other family in the
                     // answer section; only keep the family that was asked for.
@@ -280,21 +267,23 @@ impl EnhancedResolver {
                         rr::RecordType::AAAA => ips.retain(|ip| ip.is_ipv6()),
                         _ => {}
                     }
-                    anyhow::ensure!(
-                        !ips.is_empty(),
-                        "no record for hostname: {}",
-                        host
-                    );
+                    if ips.is_empty() {
+                        return Err(DnsError::NoRecord {
+                            host: host.to_owned(),
+                            code: reply.metadata.response_code,
+                        });
+                    }
                     Ok(ips)
-                });
-                result.map_err(|e| e.into_boxed_dyn_error().into())
+                })
             })
-            .await;
-        Ok(result?)
+            .await
     }
 
     #[instrument(skip_all, level = "trace")]
-    async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
+    async fn exchange(
+        &self,
+        message: &op::Message,
+    ) -> Result<op::Message, DnsError> {
         self.exchange_with_hosts(message, true).await
     }
 
@@ -302,20 +291,15 @@ impl EnhancedResolver {
         &self,
         message: &op::Message,
         use_cache: bool,
-    ) -> anyhow::Result<op::Message> {
-        let q = message
-            .queries
-            .first()
-            .ok_or_else(|| anyhow!("invalid query"))?;
+    ) -> Result<op::Message, DnsError> {
+        let q = message.queries.first().ok_or(DnsError::NoQuery)?;
 
         if EnhancedResolver::is_ip_request(q)
             && let Some(domain) = EnhancedResolver::domain_name_of_message(message)
             && let Some(ResolvedHost::Domain(target)) =
                 self.resolve_hosts_target(&domain)
         {
-            let target_fqdn = rr::Name::from_str_relaxed(&target)
-                .map_err(|_| anyhow!("invalid hosts target domain: {target}"))?
-                .append_domain(&rr::Name::root())?;
+            let target_fqdn = fqdn(&target)?;
             let mut target_msg = message.clone();
             if let Some(target_query) = target_msg.queries.first_mut() {
                 target_query.set_name(target_fqdn.clone());
@@ -352,11 +336,8 @@ impl EnhancedResolver {
     async fn exchange_inner(
         &self,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
-        let q = message
-            .queries
-            .first()
-            .ok_or_else(|| anyhow!("invalid query"))?;
+    ) -> Result<op::Message, DnsError> {
+        let q = message.queries.first().ok_or(DnsError::NoQuery)?;
         self.stats.note_query(q);
 
         trace!(q = q.to_string(), "start");
@@ -412,7 +393,7 @@ impl EnhancedResolver {
         &self,
         message: &op::Message,
         cache_generation: Option<u64>,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         let q = message.queries.first().unwrap();
 
         let query = async move {
@@ -543,7 +524,7 @@ impl EnhancedResolver {
     async fn ip_exchange(
         &self,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         if let Some(matched) = self.match_policy(message) {
             return self.counted_exchange(matched, message).await;
         }
@@ -702,7 +683,7 @@ impl ClashResolver for EnhancedResolver {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<net::IpAddr>> {
+    ) -> Result<Option<net::IpAddr>, DnsError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(Some(ip));
         }
@@ -736,7 +717,7 @@ impl ClashResolver for EnhancedResolver {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Vec<net::Ipv4Addr>> {
+    ) -> Result<Vec<net::Ipv4Addr>, DnsError> {
         if let Ok(ip) = host.parse::<net::Ipv4Addr>() {
             return Ok(vec![ip]);
         }
@@ -761,13 +742,13 @@ impl ClashResolver for EnhancedResolver {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Vec<net::Ipv6Addr>> {
+    ) -> Result<Vec<net::Ipv6Addr>, DnsError> {
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
             return Ok(vec![ip]);
         }
 
         if !self.ipv6.load(Relaxed) {
-            return Err(Error::DNSError("ipv6 disabled".into()).into());
+            return Err(DnsError::Ipv6Disabled);
         }
 
         let lookup_host = match self.resolve_hosts_target(host) {
@@ -800,12 +781,15 @@ impl ClashResolver for EnhancedResolver {
     async fn exchange_uncached(
         &self,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         self.exchange_with_hosts(message, false).await
     }
 
     #[instrument(skip(self), level = "trace")]
-    async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
+    async fn exchange(
+        &self,
+        message: &op::Message,
+    ) -> Result<op::Message, DnsError> {
         let rv = self.exchange(message).await?;
         let hostname = message
             .queries

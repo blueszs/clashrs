@@ -1,16 +1,15 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::{
-    Error,
-    app::dns::{ClashResolver, ResolverKind, parse_ip_literal},
+    app::dns::{ClashResolver, DnsError, ResolverKind, parse_ip_literal},
     common::singleflight::SingleFlight,
 };
 use async_trait::async_trait;
 use rand::seq::IteratorRandom;
-use std::{io, net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 use tracing::{debug, warn};
 
-type LookupResult = Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
+type LookupResult = Result<Arc<[IpAddr]>, DnsError>;
 
 pub struct SystemResolver {
     ipv6: AtomicBool,
@@ -21,7 +20,7 @@ pub struct SystemResolver {
 /// SystemResolver is a resolver that uses libc getaddrinfo to resolve
 /// hostnames.
 impl SystemResolver {
-    pub fn new(ipv6: bool) -> anyhow::Result<Self> {
+    pub fn new(ipv6: bool) -> Result<Self, DnsError> {
         debug!("creating system resolver with ipv6={}", ipv6);
         Ok(Self {
             ipv6: AtomicBool::new(ipv6),
@@ -29,16 +28,15 @@ impl SystemResolver {
         })
     }
 
-    async fn lookup_host(&self, host: &str) -> io::Result<Arc<[IpAddr]>> {
+    async fn lookup_host(&self, host: &str) -> LookupResult {
         self.lookups
             .work(host.to_owned(), || async move {
                 tokio::net::lookup_host(format!("{host}:0"))
                     .await
                     .map(|addrs| addrs.map(|a| a.ip()).collect())
-                    .map_err(|e| (e.kind(), e.to_string()))
+                    .map_err(DnsError::from)
             })
             .await
-            .map_err(|(kind, msg)| io::Error::new(kind, msg))
     }
 }
 
@@ -48,7 +46,7 @@ impl ClashResolver for SystemResolver {
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Option<std::net::IpAddr>> {
+    ) -> Result<Option<std::net::IpAddr>, DnsError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(Some(ip));
         }
@@ -76,7 +74,7 @@ impl ClashResolver for SystemResolver {
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsError> {
         if let Some(std::net::IpAddr::V4(ip)) = parse_ip_literal(host) {
             return Ok(vec![ip]);
         }
@@ -96,9 +94,9 @@ impl ClashResolver for SystemResolver {
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>> {
+    ) -> Result<Vec<std::net::Ipv6Addr>, DnsError> {
         if !self.ipv6() {
-            return Err(Error::DNSError("ipv6 disabled".into()).into());
+            return Err(DnsError::Ipv6Disabled);
         }
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
             return Ok(vec![ip]);
@@ -119,7 +117,7 @@ impl ClashResolver for SystemResolver {
         &self,
         host: &str,
         _: bool,
-    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    ) -> Result<Vec<std::net::IpAddr>, DnsError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![ip]);
         }
@@ -140,11 +138,8 @@ impl ClashResolver for SystemResolver {
     async fn exchange(
         &self,
         _: &hickory_proto::op::Message,
-    ) -> anyhow::Result<hickory_proto::op::Message> {
-        Err(anyhow::anyhow!(
-            "system resolver does not support advanced dns features, please enable \
-             the dns server in your config"
-        ))
+    ) -> Result<hickory_proto::op::Message, DnsError> {
+        Err(DnsError::SystemResolver)
     }
 
     fn ipv6(&self) -> bool {

@@ -17,7 +17,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::{ProxyError, map_io_error},
+    common::errors::ProxyError,
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
         AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
@@ -78,15 +78,11 @@ impl RemoteConnector for DirectConnector {
                 vec![SocketAddr::new(ip, port)]
             } else {
                 let resolver = proxy_server_resolver(&resolver);
-                let ips = resolver
-                    .resolve_all(address, false)
-                    .await
-                    .map_err(map_io_error)?;
+                let ips = resolver.resolve_all(address, false).await?;
                 if ips.is_empty() {
                     let ip = resolver
                         .resolve(address, false)
-                        .await
-                        .map_err(map_io_error)?
+                        .await?
                         .ok_or(ProxyError::TargetResolution)?;
                     vec![SocketAddr::new(ip, port)]
                 } else {
@@ -411,7 +407,8 @@ impl RemoteConnector for DialerConnector {
 mod tests {
     use super::*;
     use crate::{
-        app::dns::MockClashResolver, config::internal::proxy::PROXY_DIRECT,
+        app::dns::{DnsError, MockClashResolver},
+        config::internal::proxy::PROXY_DIRECT,
         proxy::direct,
     };
 
@@ -434,15 +431,15 @@ mod tests {
         ] {
             let resolver = move |answers: bool| {
                 let mut resolver = MockClashResolver::new();
-                resolver.expect_resolve_all().returning(move |_, _| {
-                    anyhow::ensure!(answers, "the wrong resolver");
-                    Ok(vec![addr.ip()])
-                });
+                let allowed =
+                    move || answers.then_some(()).ok_or(DnsError::NoNameserver);
+                resolver
+                    .expect_resolve_all()
+                    .returning(move |_, _| allowed().map(|()| vec![addr.ip()]));
                 // DIRECT asks for each family by itself.
                 resolver.expect_ipv6().return_const(false);
                 resolver.expect_resolve_v4().returning(move |_, _| {
-                    anyhow::ensure!(answers, "the wrong resolver");
-                    Ok(vec![std::net::Ipv4Addr::LOCALHOST])
+                    allowed().map(|()| vec![std::net::Ipv4Addr::LOCALHOST])
                 });
                 resolver
             };

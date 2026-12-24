@@ -9,7 +9,7 @@ use wind_tuic::quinn::{
 
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    common::errors::{ProxyError, map_io_error},
+    common::errors::ProxyError,
 };
 
 /// The configured TUIC server address, resolved to a socket address just
@@ -57,8 +57,7 @@ impl ServerAddr {
         } else {
             proxy_server_resolver(resolver)
                 .resolve(&self.domain, false)
-                .await
-                .map_err(map_io_error)?
+                .await?
                 .ok_or_else(|| ProxyError::Resolve(self.domain.clone()))?
         };
         Ok(SocketAddr::new(ip, self.port))

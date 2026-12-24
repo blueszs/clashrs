@@ -17,7 +17,6 @@ use tokio::sync::OnceCell;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::map_io_error,
     proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
     session::{ProxyName, Session, SocksAddr},
 };
@@ -271,8 +270,7 @@ impl OutboundHandler for Handler {
                 Some(ip) => ip,
                 None => resolver
                     .resolve(host, false)
-                    .await
-                    .map_err(map_io_error)?
+                    .await?
                     .ok_or(ProxyError::TargetResolution)?,
             },
         };

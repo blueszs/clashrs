@@ -9,7 +9,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, same_binding},
     },
-    common::{errors::map_io_error, io::Guarded},
+    common::io::Guarded,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
     session::{ProxyName, Session},
@@ -145,8 +145,7 @@ impl Handler {
         let send_pair = tokio::sync::mpsc::channel(1024);
         let server_ip = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
-            .await
-            .map_err(map_io_error)?
+            .await?
             .ok_or_else(|| ProxyError::Resolve(self.opts.server.clone()))?;
         let allowed_ips = self
             .opts
@@ -296,8 +295,7 @@ impl OutboundHandler for Handler {
         } else {
             resolver
                 .resolve(&sess.destination.host(), false)
-                .await
-                .map_err(map_io_error)?
+                .await?
                 .ok_or(ProxyError::TargetResolution)?
         };
 

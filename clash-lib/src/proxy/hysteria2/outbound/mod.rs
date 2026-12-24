@@ -6,7 +6,6 @@ use super::{
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::{
-        errors::map_io_error,
         io::{Guarded, join_prefixed},
         tls::{DefaultTlsVerifier, build_tls_client_config},
     },
@@ -195,8 +194,7 @@ impl Handler {
                 // Not enhanced: the server must never resolve to a fake IP.
                 let ip = proxy_server_resolver(&resolver)
                     .resolve(d.as_str(), false)
-                    .await
-                    .map_err(map_io_error)?
+                    .await?
                     .ok_or_else(|| ProxyError::Resolve(d.clone()))?;
                 SocketAddr::new(ip, port)
             }

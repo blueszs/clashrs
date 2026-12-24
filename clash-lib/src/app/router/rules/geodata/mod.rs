@@ -143,7 +143,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        Error,
         app::{
             dns::SystemResolver,
             geodata::geodata_proto::{
@@ -165,14 +164,8 @@ mod tests {
     #[tokio::test]
     async fn test_download_and_apply() -> anyhow::Result<()> {
         initialize();
-        let system_resolver = Arc::new(
-            SystemResolver::new(false)
-                .map_err(|x| Error::DNSError(x.to_string()))
-                .unwrap(),
-        );
-        let client = HttpClient::new(system_resolver, None, None)
-            .map_err(|x| Error::DNSError(x.to_string()))
-            .unwrap();
+        let system_resolver = Arc::new(SystemResolver::new(false)?);
+        let client = HttpClient::new(system_resolver, None, None)?;
         let dir = tempfile::tempdir()?;
         let out_path = dir.path().join("geosite.dat");
         // Domain membership changes in the daily release. Exercise the matcher

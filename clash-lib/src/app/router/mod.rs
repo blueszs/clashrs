@@ -597,8 +597,6 @@ pub fn map_rule_type(
 mod tests {
     use std::sync::Arc;
 
-    use anyhow::Ok;
-
     use crate::{
         app::{
             dns::{MockClashResolver, SystemResolver},
@@ -936,7 +934,7 @@ mod tests {
         resolver
             .expect_resolve()
             .times(1)
-            .returning(|_, _| Err(anyhow::anyhow!("dns down")));
+            .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
 
         let router = super::Router::new(
             [

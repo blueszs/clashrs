@@ -11,6 +11,7 @@ use mockall::automock;
 pub mod config;
 mod dhcp;
 mod dns_client;
+mod error;
 mod fakeip;
 mod filters;
 mod helper;
@@ -21,6 +22,7 @@ mod runtime;
 mod server;
 
 pub use config::{Config, EdnsClientSubnet};
+pub use error::DnsError;
 pub(crate) use fakeip::InMemStore;
 
 pub use filters::PendingMmdb;
@@ -47,7 +49,7 @@ pub trait Client: Sync + Send + Debug {
             ..Default::default()
         }
     }
-    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
+    async fn exchange(&self, msg: &op::Message) -> Result<op::Message, DnsError>;
 
     /// Drop any established upstream connection so the next exchange opens
     /// a new one.
@@ -150,19 +152,19 @@ pub trait ClashResolver: Sync + Send {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::IpAddr>>;
+    ) -> Result<Option<std::net::IpAddr>, DnsError>;
     /// Every IPv4 address of `host`, in the order to try them.
     async fn resolve_v4(
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>>;
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsError>;
     /// Every IPv6 address of `host`, in the order to try them.
     async fn resolve_v6(
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>>;
+    ) -> Result<Vec<std::net::Ipv6Addr>, DnsError>;
 
     /// Resolve all IPv4 and IPv6 addresses for Happy Eyeballs dual-stack racing
     /// (RFC 8305).
@@ -170,7 +172,7 @@ pub trait ClashResolver: Sync + Send {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    ) -> Result<Vec<std::net::IpAddr>, DnsError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![ip]);
         }
@@ -197,13 +199,14 @@ pub trait ClashResolver: Sync + Send {
     async fn cached_for(&self, ip: std::net::IpAddr) -> Option<String>;
 
     /// Used for DNS Server
-    async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message>;
+    async fn exchange(&self, message: &op::Message)
+    -> Result<op::Message, DnsError>;
 
     /// Like `exchange`, but never answers from the response cache.
     async fn exchange_uncached(
         &self,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         self.exchange(message).await
     }
 

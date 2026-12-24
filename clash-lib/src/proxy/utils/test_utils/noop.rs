@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use hickory_proto::op;
 
 use crate::{
-    app::dns::{ClashResolver, ResolverKind, ThreadSafeDNSResolver},
+    app::dns::{ClashResolver, DnsError, ResolverKind, ThreadSafeDNSResolver},
     proxy::{
         ConnectedDatagram, ConnectedStream, ConnectorType, DialWithConnector,
         OutboundHandler, OutboundType,
@@ -20,7 +20,7 @@ impl ClashResolver for NoopResolver {
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::IpAddr>> {
+    ) -> Result<Option<std::net::IpAddr>, DnsError> {
         Ok(None)
     }
 
@@ -28,7 +28,7 @@ impl ClashResolver for NoopResolver {
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsError> {
         Ok(vec![])
     }
 
@@ -36,7 +36,7 @@ impl ClashResolver for NoopResolver {
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Vec<std::net::Ipv6Addr>> {
+    ) -> Result<Vec<std::net::Ipv6Addr>, DnsError> {
         Ok(vec![])
     }
 
@@ -45,8 +45,11 @@ impl ClashResolver for NoopResolver {
     }
 
     /// Used for DNS Server
-    async fn exchange(&self, _message: &op::Message) -> anyhow::Result<op::Message> {
-        Err(anyhow::anyhow!("unsupported"))
+    async fn exchange(
+        &self,
+        _message: &op::Message,
+    ) -> Result<op::Message, DnsError> {
+        Err(DnsError::SystemResolver)
     }
 
     /// Only used for look up fake IP

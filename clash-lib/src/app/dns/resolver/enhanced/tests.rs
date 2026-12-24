@@ -12,7 +12,7 @@ use std::{
 use crate::{
     app::{
         dns::{
-            ClashResolver, ThreadSafeDNSClient,
+            ClashResolver, DnsError, ThreadSafeDNSClient,
             config::{Config, NameServer},
             dns_client::{DNSNetMode, DnsClient, Opts},
             filters::{DomainFilter, FallbackFilter, FallbackMatcher, FallbackRule},
@@ -21,6 +21,7 @@ use crate::{
         },
         profile::ThreadSafeCacheFile,
     },
+    common::errors::FailureReason,
     config::proxy::PROXY_DIRECT,
 };
 
@@ -53,10 +54,10 @@ async fn concurrent_lookup_survives_leader_cancellation_and_shares_errors() {
             "test".into()
         }
 
-        async fn exchange(&self, _: &op::Message) -> anyhow::Result<op::Message> {
+        async fn exchange(&self, _: &op::Message) -> Result<op::Message, DnsError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.release.notified().await;
-            anyhow::bail!("upstream unavailable")
+            return Err(DnsError::NoNameserver);
         }
     }
 
@@ -103,7 +104,7 @@ async fn concurrent_lookup_survives_leader_cancellation_and_shares_errors() {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("upstream unavailable")
+                .contains("no nameserver available")
         );
     }
     assert!(resolver.pending_lookups.is_empty());
@@ -415,7 +416,10 @@ async fn clear_cache_during_exchange_preserves_new_response() {
             "test".into()
         }
 
-        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+        async fn exchange(
+            &self,
+            msg: &op::Message,
+        ) -> Result<op::Message, DnsError> {
             let ip = if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 self.release_first.notified().await;
                 OLD
@@ -1208,7 +1212,10 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
             "recording".to_owned()
         }
 
-        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+        async fn exchange(
+            &self,
+            msg: &op::Message,
+        ) -> Result<op::Message, DnsError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let q = msg.queries.first().unwrap();
             let got = q.name().to_ascii();
@@ -1620,7 +1627,7 @@ impl crate::dns::Client for FakeUpstream {
         "fake".into()
     }
 
-    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+    async fn exchange(&self, msg: &op::Message) -> Result<op::Message, DnsError> {
         use std::sync::atomic::Ordering;
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
@@ -1629,7 +1636,7 @@ impl crate::dns::Client for FakeUpstream {
                 .store(w.calls.load(Ordering::SeqCst), Ordering::SeqCst);
         }
         let Some((rcode, ip)) = self.reply else {
-            anyhow::bail!("transport error");
+            return Err(hickory_net::NetError::Timeout.into());
         };
         let mut response = op::Message::response(msg.metadata.id, op::OpCode::Query);
         response.metadata.response_code = rcode;
@@ -1730,7 +1737,7 @@ impl crate::dns::Client for SilentAaaa {
         "silent-aaaa".into()
     }
 
-    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+    async fn exchange(&self, msg: &op::Message) -> Result<op::Message, DnsError> {
         if msg.queries[0].query_type() == rr::RecordType::AAAA {
             std::future::pending::<()>().await;
         }
@@ -1796,6 +1803,33 @@ async fn truncated_replies_are_not_cached() -> anyhow::Result<()> {
             assert_eq!(reply.metadata.truncation, truncated);
         }
         assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_lookup_keeps_its_reason() -> anyhow::Result<()> {
+    use op::ResponseCode::{NXDomain, ServFail};
+
+    for (reply, code, reason) in [
+        (Some(NXDomain), Some(NXDomain), FailureReason::DnsNoAnswer),
+        (Some(ServFail), Some(ServFail), FailureReason::DnsNoAnswer),
+        (None, None, FailureReason::Timeout),
+    ] {
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![Arc::new(FakeUpstream::new(
+            reply.map(|code| (code, None)),
+            0,
+        ))];
+        let Err(err) = resolver.resolve_v4("example.test", false).await else {
+            anyhow::bail!("{reply:?}: resolved");
+        };
+        let found = match &err {
+            DnsError::NoRecord { code, .. } => Some(*code),
+            _ => None,
+        };
+        assert_eq!(found, code, "{err}");
+        assert_eq!(FailureReason::of(&std::io::Error::from(err)), reason);
     }
     Ok(())
 }
@@ -1892,15 +1926,12 @@ async fn main_and_fallback_are_queried_concurrently() {
 #[tokio::test]
 async fn domain_matching_is_case_insensitive() {
     let mut resolver = EnhancedResolver::new_default().await;
-    resolver.hosts = Some(Arc::new(
-        crate::app::dns::config::Config::parse_hosts(
-            &std::collections::HashMap::from([(
-                "MyHost.LAN".to_owned(),
-                crate::config::utils::OneOrMany::One("192.168.1.2".to_owned()),
-            )]),
-        )
-        .unwrap(),
-    ));
+    resolver.hosts = Some(Arc::new(crate::app::dns::config::Config::parse_hosts(
+        &std::collections::HashMap::from([(
+            "MyHost.LAN".to_owned(),
+            crate::config::utils::OneOrMany::One("192.168.1.2".to_owned()),
+        )]),
+    )));
     assert_eq!(
         resolver.resolve_v4("myhost.LAN", true).await.unwrap(),
         [Ipv4Addr::new(192, 168, 1, 2)]
@@ -2260,7 +2291,7 @@ impl crate::dns::Client for TimedOutUpstream {
         "timed-out".into()
     }
 
-    async fn exchange(&self, _: &op::Message) -> anyhow::Result<op::Message> {
+    async fn exchange(&self, _: &op::Message) -> Result<op::Message, DnsError> {
         Err(hickory_net::NetError::Timeout.into())
     }
 }
@@ -2420,7 +2451,11 @@ async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
         let Err(err) = client.exchange(&a_query("example.test.")).await else {
             anyhow::bail!("{net}: connected");
         };
-        assert!(super::stats::is_timeout(&err), "{net}: {err:?}");
+        assert_eq!(
+            FailureReason::of(&err),
+            FailureReason::Timeout,
+            "{net}: {err:?}"
+        );
     }
     Ok(())
 }

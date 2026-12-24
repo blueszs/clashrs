@@ -2,6 +2,8 @@ use std::{error::Error, io};
 
 use serde::Serialize;
 
+use crate::app::dns::DnsError;
+
 /// Why an operation failed. Read from error types only, never from text.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +41,7 @@ impl FailureReason {
         Self::Other
     }
 
-    fn io_kind(self) -> io::ErrorKind {
+    pub(crate) fn io_kind(self) -> io::ErrorKind {
         match self {
             Self::Timeout => io::ErrorKind::TimedOut,
             Self::ConnectionRefused => io::ErrorKind::ConnectionRefused,
@@ -78,6 +80,9 @@ macro_rules! quic_reason {
 
 fn reason_of(err: &(dyn Error + 'static)) -> Option<FailureReason> {
     if let Some(err) = err.downcast_ref::<ProxyError>() {
+        return err.reason();
+    }
+    if let Some(err) = err.downcast_ref::<DnsError>() {
         return err.reason();
     }
     if let Some(err) = err.downcast_ref::<io::Error>() {
@@ -246,30 +251,6 @@ where
     io::Error::other(msg.into())
 }
 
-pub fn map_io_error<T>(err: T) -> io::Error
-where
-    T: Into<anyhow::Error> + Send,
-{
-    io::Error::other(AnyhowError(err.into()))
-}
-
-/// Keeps an `anyhow::Error` chain reachable through `source`; anyhow's own
-/// boxed form hides the original error type.
-#[derive(Debug)]
-struct AnyhowError(anyhow::Error);
-
-impl std::fmt::Display for AnyhowError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.0)
-    }
-}
-
-impl Error for AnyhowError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
-
 #[macro_export]
 macro_rules! print_and_exit {
     ($($arg:tt)*) => {{
@@ -328,12 +309,6 @@ mod tests {
 
         let context = anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut))
             .context("dialing");
-        assert_eq!(
-            reason(map_io_error(anyhow::Error::new(io::Error::from(
-                io::ErrorKind::TimedOut
-            )))),
-            FailureReason::Timeout
-        );
         assert_eq!(FailureReason::of(context.as_ref()), FailureReason::Timeout);
     }
 

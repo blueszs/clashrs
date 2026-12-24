@@ -3,7 +3,7 @@ mod datagram;
 use super::socks5::{client_handshake, socks_command};
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    common::errors::{ProxyError, map_io_error},
+    common::errors::ProxyError,
     impl_default_connector,
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
@@ -110,8 +110,7 @@ impl Handler {
             trace!("bind address is unspecified, resolving server address");
             let remote_addr = proxy_server_resolver(&resolver)
                 .resolve(&self.opts.server, false)
-                .await
-                .map_err(map_io_error)?;
+                .await?;
             remote_addr.ok_or(ProxyError::TargetResolution)?
         } else {
             trace!("using server returned bind addr {}", bind_ip);

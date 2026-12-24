@@ -47,9 +47,7 @@ pub enum Error {
     #[error("profile error: {0}")]
     ProfileError(String),
     #[error("dns error: {0}")]
-    DNSError(String),
-    #[error("dns error: {0}")]
-    DNSTransport(#[source] hickory_net::NetError),
+    Dns(#[from] app::dns::DnsError),
     #[error(transparent)]
     DNSServerError(#[from] watfaq_dns::DNSError),
     #[error("crypto error: {0}")]
@@ -77,8 +75,6 @@ pub enum Error {
     ShuttingDown,
     #[error(transparent)]
     ProviderParse(#[from] app::remote_content_manager::providers::ParseError),
-    #[error(transparent)]
-    Other(#[from] anyhow::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

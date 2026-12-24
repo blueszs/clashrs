@@ -5,7 +5,6 @@ use crate::{
         socket_mark::SocketMark,
     },
 };
-use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +24,7 @@ pub enum SocksAddr {
 }
 
 impl FromStr for SocksAddr {
-    type Err = anyhow::Error;
+    type Err = io::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut s = s.to_string();
@@ -35,12 +34,18 @@ impl FromStr for SocksAddr {
         match SocketAddr::from_str(&s) {
             Ok(v) => Ok(Self::Ip(v)),
             Err(_) => {
+                let invalid = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid address: {s}"),
+                    )
+                };
                 let tokens: Vec<_> = s.split(':').collect();
                 if tokens.len() == 2 {
-                    let port: u16 = tokens.get(1).unwrap().parse()?;
-                    Ok(Self::Domain(tokens.first().unwrap().to_string(), port))
+                    let port = tokens[1].parse().map_err(|_| invalid())?;
+                    Ok(Self::Domain(tokens[0].to_owned(), port))
                 } else {
-                    Err(anyhow!("SocksAddr parse error, value: {s}"))
+                    Err(invalid())
                 }
             }
         }

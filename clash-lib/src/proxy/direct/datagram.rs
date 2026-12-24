@@ -1,6 +1,6 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::{ProxyError, map_io_error},
+    common::errors::ProxyError,
     proxy::{
         datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
@@ -99,15 +99,11 @@ impl DirectUdpIo {
             let started = Instant::now();
             let result = async {
                 let ip = if is_ipv6 {
-                    resolver
-                        .resolve(&domain, false)
-                        .await
-                        .map_err(map_io_error)?
+                    resolver.resolve(&domain, false).await?
                 } else {
                     resolver
                         .resolve_v4(&domain, false)
-                        .await
-                        .map_err(map_io_error)?
+                        .await?
                         .first()
                         .copied()
                         .map(IpAddr::V4)
@@ -355,7 +351,7 @@ mod tests {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve_v4()
-            .returning(|_, _| Err(anyhow::anyhow!("NXDOMAIN")));
+            .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
@@ -403,7 +399,7 @@ mod tests {
         resolver.expect_resolve_v4().returning(move |_, _| {
             call_count += 1;
             if call_count == 1 {
-                Err(anyhow::anyhow!("simulated DNS failure"))
+                Err(crate::app::dns::DnsError::NoNameserver)
             } else {
                 Ok(vec![Ipv4Addr::LOCALHOST])
             }

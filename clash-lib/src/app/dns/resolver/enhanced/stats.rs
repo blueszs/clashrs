@@ -1,16 +1,17 @@
 use std::{
-    io,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
 
-use hickory_net::NetError;
 use hickory_proto::{op, rr};
 use portable_atomic::AtomicU64;
 
-use crate::app::dns::{
-    QueryTypeCounts, ResolverStats, ThreadSafeDNSClient, Upstream, UpstreamStats,
-    helper::is_server_failure,
+use crate::{
+    app::dns::{
+        DnsError, QueryTypeCounts, ResolverStats, ThreadSafeDNSClient, Upstream,
+        UpstreamStats, helper::is_server_failure,
+    },
+    common::errors::FailureReason,
 };
 
 #[derive(Default)]
@@ -69,7 +70,7 @@ impl ResolverCounters {
     pub fn note_attempt(
         &self,
         client: &ThreadSafeDNSClient,
-        result: &anyhow::Result<op::Message>,
+        result: &Result<op::Message, DnsError>,
         elapsed: Duration,
     ) {
         if let Some(upstream) = self
@@ -93,7 +94,7 @@ impl ResolverCounters {
     /// Returns whether the resolution failed.
     pub fn note_resolution(
         &self,
-        result: &anyhow::Result<op::Message>,
+        result: &Result<op::Message, DnsError>,
         elapsed: Duration,
     ) -> bool {
         self.upstream_queries.fetch_add(1, Relaxed);
@@ -161,28 +162,16 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn of(result: &anyhow::Result<op::Message>) -> Self {
+    fn of(result: &Result<op::Message, DnsError>) -> Self {
         match result {
             Ok(msg) if !is_server_failure(msg) => Self::Answered,
             Ok(_) => Self::Failed,
-            Err(err) if is_timeout(err) => Self::TimedOut,
+            Err(err) if FailureReason::of(err) == FailureReason::Timeout => {
+                Self::TimedOut
+            }
             Err(_) => Self::Failed,
         }
     }
-}
-
-/// Whether a failed exchange timed out, from the error types in its chain.
-pub(super) fn is_timeout(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| {
-        e.downcast_ref::<NetError>().is_some_and(|e| match e {
-            NetError::Timeout => true,
-            NetError::Io(io) => io.kind() == io::ErrorKind::TimedOut,
-            _ => false,
-        }) || e
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
-            || e.is::<tokio::time::error::Elapsed>()
-    })
 }
 
 fn micros(elapsed: Duration) -> u64 {
@@ -201,7 +190,7 @@ struct UpstreamCounters {
 }
 
 impl UpstreamCounters {
-    fn record(&self, result: &anyhow::Result<op::Message>, elapsed: Duration) {
+    fn record(&self, result: &Result<op::Message, DnsError>, elapsed: Duration) {
         self.duration_us_total.fetch_add(micros(elapsed), Relaxed);
         let counter = match Outcome::of(result) {
             Outcome::Answered => &self.successes,
@@ -306,18 +295,5 @@ mod tests {
 
         histogram.record(Duration::from_secs(60));
         assert_eq!(histogram.percentiles([1.0]), [Some(30_000.0)]);
-    }
-
-    #[test]
-    fn timeouts_are_found_by_type() {
-        assert!(is_timeout(&anyhow::Error::new(NetError::Timeout)));
-        assert!(is_timeout(
-            &anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut))
-                .context("query")
-        ));
-        assert!(!is_timeout(&anyhow::anyhow!("request timed out")));
-        assert!(!is_timeout(&anyhow::Error::new(io::Error::from(
-            io::ErrorKind::ConnectionRefused
-        ))));
     }
 }

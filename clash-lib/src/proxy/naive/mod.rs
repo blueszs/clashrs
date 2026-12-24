@@ -757,7 +757,7 @@ mod dns_tests {
 
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
-            .returning(|_, _| Err(anyhow::anyhow!("synthetic failure")));
+            .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
         assert!(
             resolve_server_rule(
                 "proxy.example",

@@ -8,8 +8,8 @@ use std::{
 pub(crate) mod datagram;
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
-    common::errors::{ProxyError, map_io_error},
+    app::dns::{DnsError, ThreadSafeDNSResolver},
+    common::errors::ProxyError,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
         datagram::PacketDatagram,
@@ -32,7 +32,7 @@ use futures::{
 /// The addresses of the first family that has any. IPv4 waits briefly for IPv6
 /// (RFC 8305 section 3).
 async fn first_addresses(
-    lookups: &mut (impl Stream<Item = anyhow::Result<Vec<IpAddr>>> + Unpin),
+    lookups: &mut (impl Stream<Item = Result<Vec<IpAddr>, DnsError>> + Unpin),
 ) -> io::Result<Vec<IpAddr>> {
     const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
@@ -52,7 +52,7 @@ async fn first_addresses(
             Err(err) => failure = Some(err),
         }
     }
-    Err(failure.map_or_else(|| ProxyError::TargetResolution.into(), map_io_error))
+    Err(failure.map_or_else(|| ProxyError::TargetResolution.into(), Into::into))
 }
 
 #[derive(Clone)]
@@ -217,7 +217,7 @@ impl PlainProxyAPIResponse for Handler {}
 mod tests {
     use super::*;
     use crate::{
-        app::dns::MockClashResolver,
+        app::dns::{DnsError, MockClashResolver},
         proxy::datagram::UdpPacket,
         session::{Network, Session, SocksAddr, Type},
     };
@@ -247,7 +247,7 @@ mod tests {
                 .into_iter()
                 .map(|(answer, ms)| async move {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
-                    answer.ok_or_else(|| anyhow::anyhow!("no record"))
+                    answer.ok_or(DnsError::NoNameserver)
                 })
                 .collect();
             assert_eq!(first_addresses(&mut lookups).await.ok(), expected);
@@ -263,11 +263,11 @@ mod tests {
         resolver
             .expect_resolve_v6()
             .times(1)
-            .returning(|_, _| anyhow::bail!("no record"));
+            .returning(|_, _| Err(DnsError::NoNameserver));
         resolver
             .expect_resolve_v4()
             .times(1)
-            .returning(|_, _| anyhow::bail!("no record"));
+            .returning(|_, _| Err(DnsError::NoNameserver));
         let sess = Session {
             destination: SocksAddr::Domain("images.test".into(), 443),
             ..Session::default()

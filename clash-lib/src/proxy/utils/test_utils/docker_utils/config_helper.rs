@@ -1,4 +1,4 @@
-use crate::{Error, app::mmdb::DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL};
+use crate::app::mmdb::DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -40,11 +40,8 @@ pub async fn build_dns_resolver() -> anyhow::Result<Arc<dyn ClashResolver>> {
         .to_owned();
     let config = Config::File(config_path).try_parse()?;
     let mmdb_path = test_base_dir.join("Country.mmdb");
-    let system_resolver = Arc::new(
-        SystemResolver::new(false).map_err(|x| Error::DNSError(x.to_string()))?,
-    );
-    let client = HttpClient::new(system_resolver, None, None)
-        .map_err(|x| Error::DNSError(x.to_string()))?;
+    let system_resolver = Arc::new(SystemResolver::new(false)?);
+    let client = HttpClient::new(system_resolver, None, None)?;
 
     let mmdb: Arc<dyn mmdb::MmdbLookupTrait + Send + Sync> = Arc::new(
         mmdb::Mmdb::new(
