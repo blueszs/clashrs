@@ -2380,6 +2380,22 @@ async fn diagnostics_dns_counts_a_nameserver_cut_off_by_the_deadline()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failure_reply_is_kept_when_another_nameserver_times_out()
+-> anyhow::Result<()> {
+    let resolver = EnhancedResolver::with_main(vec![
+        FakeUpstream::rcode(op::ResponseCode::ServFail, 0),
+        FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 1), 60_000),
+    ]);
+    let reply = resolver.exchange(&a_query("broken.test.")).await?;
+    assert_eq!(reply.metadata.response_code, op::ResponseCode::ServFail);
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    assert_eq!((s.failures, s.servfail, s.timeouts), (1, 1, 0));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn diagnostics_dns_ignores_a_nameserver_dropped_for_a_late_winner()
 -> anyhow::Result<()> {
     let ip = Ipv4Addr::new(192, 0, 2, 1);

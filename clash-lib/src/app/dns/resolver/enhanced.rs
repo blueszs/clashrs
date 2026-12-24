@@ -234,7 +234,7 @@ impl EnhancedResolver {
             }
         }
         if timed_out {
-            return Err(NetError::Timeout.into());
+            last_err = NetError::Timeout.into();
         }
         failed_reply.ok_or(last_err)
     }
