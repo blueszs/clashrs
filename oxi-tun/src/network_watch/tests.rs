@@ -46,13 +46,13 @@ async fn bursts_keep_affected_events_and_the_same_source_across_rebinds()
     let (tx, rx) = mpsc::unbounded_channel();
     let mut watch = NetworkWatch::new(Script {
         sources: [Ok(Channel(rx))].into(),
-        outcomes: [BindingChange::Unchanged].into(),
+        outcomes: [BindingChange::Unchanged, BindingChange::Unchanged].into(),
         ..Default::default()
     });
     tx.send(2)?;
     let started = Instant::now();
     assert!(timeout(QUIET * 2, watch.rebound()).await.is_err());
-    assert_eq!(watch.bindings.inspections, [false]);
+    assert_eq!(watch.bindings.inspections, [false, false]);
 
     for index in [2, 1, 2] {
         tx.send(index)?;
@@ -61,7 +61,7 @@ async fn bursts_keep_affected_events_and_the_same_source_across_rebinds()
     assert_eq!(started.elapsed(), QUIET * 3);
     tx.send(2)?;
     timeout(QUIET * 2, watch.rebound()).await?;
-    assert_eq!(watch.bindings.inspections, [false, true, false]);
+    assert_eq!(watch.bindings.inspections, [false, false, true, false]);
     Ok(())
 }
 
@@ -112,6 +112,7 @@ async fn a_burst_is_inspected_within_the_settle_limit() -> anyhow::Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     let mut watch = NetworkWatch::new(Script {
         sources: [Ok(Channel(rx))].into(),
+        outcomes: [BindingChange::Unchanged].into(),
         ..Default::default()
     });
     let started = Instant::now();
@@ -125,7 +126,7 @@ async fn a_burst_is_inspected_within_the_settle_limit() -> anyhow::Result<()> {
         result = timeout(SETTLE_LIMIT + QUIET, watch.rebound()) => result?,
     }
     assert_eq!(started.elapsed(), SETTLE_LIMIT);
-    assert_eq!(watch.bindings.inspections, [true]);
+    assert_eq!(watch.bindings.inspections, [false, true]);
     Ok(())
 }
 
@@ -140,7 +141,7 @@ async fn lost_events_force_inspection_and_reset_then_keep_listening()
             Ok(Channel(rx)),
         ]
         .into(),
-        outcomes: [BindingChange::Reset].into(),
+        outcomes: [BindingChange::Unchanged, BindingChange::Reset].into(),
         ..Default::default()
     });
     let started = Instant::now();
@@ -153,7 +154,7 @@ async fn lost_events_force_inspection_and_reset_then_keep_listening()
     sent?;
     result?;
     assert_eq!(started.elapsed(), REOPEN_FIRST * 4 + QUIET);
-    assert_eq!(watch.bindings.inspections, [true, false]);
+    assert_eq!(watch.bindings.inspections, [false, true, false]);
     Ok(())
 }
 
@@ -171,12 +172,13 @@ async fn reconnect_caps_backoff_and_rebinds_without_another_event()
             .push_back(Err(io::Error::other("route socket unavailable")));
     }
     script.sources.push_back(Ok(Channel(rx)));
+    script.outcomes.push_back(BindingChange::Unchanged);
     let mut watch = NetworkWatch::new(script);
     let started = Instant::now();
     let delay = REOPEN_FIRST * 63 + REOPEN_MAX * 2;
     timeout(delay + QUIET, watch.rebound()).await?;
     assert_eq!(started.elapsed(), delay);
-    assert_eq!(watch.bindings.inspections, [true]);
+    assert_eq!(watch.bindings.inspections, [false, true]);
     Ok(())
 }
 
@@ -184,14 +186,56 @@ async fn reconnect_caps_backoff_and_rebinds_without_another_event()
 async fn missing_interface_retries_without_events_and_caps_backoff()
 -> anyhow::Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
+    let mut outcomes: VecDeque<_> = (0..7).map(|_| BindingChange::Missing).collect();
+    outcomes.push_front(BindingChange::Unchanged);
     let mut watch = NetworkWatch::new(Script {
         sources: [Ok(Channel(rx))].into(),
-        outcomes: (0..7).map(|_| BindingChange::Missing).collect(),
+        outcomes,
         ..Default::default()
     });
     tx.send(2)?;
     let started = Instant::now();
     let delay = QUIET + MISSING_FIRST * 31 + MISSING_MAX * 2;
+    timeout(delay + QUIET, watch.rebound()).await?;
+    assert_eq!(started.elapsed(), delay);
+    assert_eq!(
+        watch.bindings.inspections,
+        [false, false, true, true, true, true, true, true, true]
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_check_rebinds_immediately_without_waiting_for_events()
+-> anyhow::Result<()> {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut watch = NetworkWatch::new(Script {
+        sources: [Ok(Channel(rx))].into(),
+        outcomes: [BindingChange::Rebound].into(),
+        ..Default::default()
+    });
+    let started = Instant::now();
+    timeout(QUIET, watch.rebound()).await?;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(watch.bindings.inspections, [false]);
+    // Subsequent generations wait for events rather than re-running the
+    // initial check.
+    assert!(timeout(QUIET * 2, watch.rebound()).await.is_err());
+    assert_eq!(watch.bindings.inspections, [false]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_missing_interface_retries_without_events_and_caps_backoff()
+-> anyhow::Result<()> {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut watch = NetworkWatch::new(Script {
+        sources: [Ok(Channel(rx))].into(),
+        outcomes: (0..7).map(|_| BindingChange::Missing).collect(),
+        ..Default::default()
+    });
+    let started = Instant::now();
+    let delay = MISSING_FIRST * 31 + MISSING_MAX * 2;
     timeout(delay + QUIET, watch.rebound()).await?;
     assert_eq!(started.elapsed(), delay);
     assert_eq!(

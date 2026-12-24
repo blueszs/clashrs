@@ -52,27 +52,35 @@ pub(crate) struct NetworkWatch<B: NetworkBindings> {
     bindings: B,
     source: Option<B::Source>,
     disabled: bool,
+    /// Inspect once after the initial `open()` so changes between startup
+    /// interface resolution and opening the event source are not missed.
+    initial_inspect: bool,
 }
 
 impl<B: NetworkBindings> NetworkWatch<B> {
     pub(crate) fn new(mut bindings: B) -> Self {
-        let (source, disabled) = match bindings.open() {
-            Ok(source) => (Some(source), false),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => (None, true),
+        let (source, disabled, initial_inspect) = match bindings.open() {
+            Ok(source) => (Some(source), false, true),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => (None, true, false),
             Err(e) => {
                 warn!("not following network changes yet: {e}");
-                (None, false)
+                (None, false, false)
             }
         };
         Self {
             bindings,
             source,
             disabled,
+            initial_inspect,
         }
     }
 
     pub(crate) async fn rebound(&mut self) {
-        let mut inspect_now = false;
+        let mut initial = if std::mem::take(&mut self.initial_inspect) {
+            InitialInspect::Verify
+        } else {
+            InitialInspect::None
+        };
         loop {
             if self.source.is_none() {
                 if self.disabled {
@@ -85,7 +93,7 @@ impl<B: NetworkBindings> NetworkWatch<B> {
                     match self.bindings.open() {
                         Ok(source) => {
                             self.source = Some(source);
-                            inspect_now = true;
+                            initial = InitialInspect::Force;
                             break;
                         }
                         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -103,8 +111,7 @@ impl<B: NetworkBindings> NetworkWatch<B> {
             let Some(source) = &mut self.source else {
                 continue;
             };
-            let Err(e) =
-                until_rebound(&mut self.bindings, source, inspect_now).await
+            let Err(e) = until_rebound(&mut self.bindings, source, initial).await
             else {
                 return;
             };
@@ -124,20 +131,43 @@ impl<B: NetworkBindings> NetworkWatch<B> {
                     }
                 }
             }
-            inspect_now = true;
+            initial = InitialInspect::Force;
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialInspect {
+    None,
+    /// Re-check the startup binding after the event source opens, without
+    /// forcing a DNS reset when the interface did not change.
+    Verify,
+    /// Events may have been lost while the source was closed; force a full
+    /// refresh even if the same interface stayed up.
+    Force,
+}
+
 /// Waits for network changes and handles them, until the outbound
-/// interface was replaced. With `inspect_now`, the network is inspected
-/// first, as though the outbound interface changed.
+/// interface was replaced.
 async fn until_rebound<B: NetworkBindings>(
     watch: &mut B,
     events: &mut B::Source,
-    inspect_now: bool,
+    initial: InitialInspect,
 ) -> io::Result<()> {
-    let mut retry = inspect_now.then_some(Duration::ZERO);
+    let mut retry = match initial {
+        InitialInspect::None => None,
+        InitialInspect::Force => Some(Duration::ZERO),
+        InitialInspect::Verify => match watch.refresh(false).await {
+            BindingChange::Rebound => return Ok(()),
+            BindingChange::Missing => {
+                warn!(
+                    "no outbound interface available, keeping the current binding"
+                );
+                Some(MISSING_FIRST)
+            }
+            BindingChange::Unchanged | BindingChange::Reset => None,
+        },
+    };
     loop {
         let event = match retry {
             Some(delay) => tokio::select! {

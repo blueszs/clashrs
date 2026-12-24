@@ -144,7 +144,9 @@ impl NetworkBindings for Rebind {
     }
 
     async fn refresh(&mut self, affected: bool) -> crate::BindingChange {
-        assert!(affected);
+        if !affected {
+            return crate::BindingChange::Unchanged;
+        }
         self.published
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         crate::BindingChange::Rebound
