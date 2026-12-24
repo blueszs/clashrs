@@ -10,6 +10,9 @@ use crate::{
     },
 };
 
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+
 impl TryFrom<OutboundTuic> for Handler {
     type Error = crate::Error;
 
@@ -22,6 +25,8 @@ impl TryFrom<&OutboundTuic> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundTuic) -> Result<Self, Self::Error> {
+        let heartbeat_interval =
+            Duration::from_millis(s.heartbeat_interval.unwrap_or(3000));
         Ok(Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             server: s.common_opts.server.to_owned(),
@@ -45,15 +50,17 @@ impl TryFrom<&OutboundTuic> for Handler {
                 .into_iter()
                 .map(|s| s.into_bytes())
                 .collect(),
-            heartbeat_interval: Duration::from_millis(
-                s.heartbeat_interval.unwrap_or(3000),
-            ),
+            heartbeat_interval,
             reduce_rtt: s.reduce_rtt.unwrap_or(false)
                 || s.fast_open.unwrap_or(false),
             request_timeout: Duration::from_millis(
                 s.request_timeout.unwrap_or(4000),
             ),
-            idle_timeout: Duration::from_millis(s.request_timeout.unwrap_or(4000)),
+            // Heartbeats keep the connection alive, so only a server that is
+            // gone runs into this.
+            idle_timeout: heartbeat_interval
+                .saturating_mul(2)
+                .clamp(DEFAULT_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT),
             congestion_controller: s
                 .congestion_controller
                 .clone()

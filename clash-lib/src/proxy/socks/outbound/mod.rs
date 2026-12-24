@@ -9,7 +9,7 @@ use crate::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, ProxyInfo,
-        transport::TransportLayer,
+        transport::{TransportLayer, handshake_deadline},
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
     session::{ConnectStageName, ProxyName, Session, SocksAddr},
@@ -66,13 +66,13 @@ impl Handler {
             s
         };
 
-        client_handshake(
+        handshake_deadline(client_handshake(
             &mut s,
             &sess.destination,
             socks_command::CONNECT,
             self.opts.user.clone(),
             self.opts.password.clone(),
-        )
+        ))
         .await?;
 
         Ok(s)
@@ -91,13 +91,13 @@ impl Handler {
             s
         };
 
-        let bind_addr = client_handshake(
+        let bind_addr = handshake_deadline(client_handshake(
             &mut s,
             &sess.destination,
             socks_command::UDP_ASSOCIATE,
             self.opts.user.clone(),
             self.opts.password.clone(),
-        )
+        ))
         .await?;
 
         let bind_ip = bind_addr.ip().ok_or_else(|| {

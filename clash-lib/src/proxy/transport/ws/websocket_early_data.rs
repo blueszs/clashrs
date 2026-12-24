@@ -15,7 +15,10 @@ use tokio_tungstenite::{
     client_async_with_config, tungstenite::protocol::WebSocketConfig,
 };
 
-use crate::proxy::{AnyStream, transport::http_status_error};
+use crate::proxy::{
+    AnyStream,
+    transport::{handshake_deadline, http_status_error},
+};
 
 use super::websocket::{WebsocketConn, ws_io_error};
 
@@ -186,7 +189,7 @@ impl WebsocketEarlyDataConn {
             Ok(rv)
         }
 
-        Box::pin(run(stream, req, config))
+        Box::pin(handshake_deadline(run(stream, req, config)))
     }
 
     /// `Idle` → `Connecting`: put the first `early_data_len` bytes of `buf`
@@ -655,6 +658,15 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
         let err = c.flush().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_fails_the_deferred_handshake() -> io::Result<()> {
+        let (mut c, _server) = conn(16);
+        c.write_all(b"req").await?;
+        let flush = tokio::time::timeout(Duration::from_secs(60), c.flush()).await?;
+        assert_eq!(flush.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
+        Ok(())
     }
 
     /// With early data disabled the request is sent unchanged, so a server

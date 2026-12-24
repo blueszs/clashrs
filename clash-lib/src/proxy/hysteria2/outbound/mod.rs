@@ -20,6 +20,7 @@ use crate::{
             Deferral,
             quinn011::{DeferredClientConfig, OffloadSocket},
         },
+        transport::handshake_deadline,
         utils::{DialCache, new_udp_socket},
     },
     session::{ProxyName, Session, SocksAddr},
@@ -123,8 +124,9 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    const DEFAULT_MAX_IDLE_TIMEOUT: std::time::Duration =
-        std::time::Duration::from_secs(300);
+    /// As in the reference client. With keep-alive packets every 10 s, it only
+    /// ends connections whose server is gone.
+    const MAX_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     pub fn new(opts: HystOption) -> std::io::Result<Self> {
         let verify = Arc::new(DefaultTlsVerifier::new(
@@ -151,9 +153,7 @@ impl Handler {
             transport.mtu_discovery_config(None);
         }
         transport.congestion_controller_factory(Arc::new(DynCongestion));
-        transport.max_idle_timeout(Some(
-            Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
-        ));
+        transport.max_idle_timeout(Some(Self::MAX_IDLE_TIMEOUT.try_into().unwrap()));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
         // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
         // at 50 ms RTT; match quic-go's larger windows.
@@ -411,10 +411,9 @@ impl Handler {
                     retired.conn.close(0u32.into(), b"outbound interface gone")
                 },
                 || async {
-                    let (session, (driver, guard)) = self
-                        .new_authed_connection_inner(sess, resolver)
-                        .await
-                        .map_err(Arc::new)?;
+                    let dial = self.new_authed_connection_inner(sess, resolver);
+                    let (session, (driver, guard)) =
+                        handshake_deadline(dial).await.map_err(Arc::new)?;
                     let session = Arc::new(session);
                     Ok(HysteriaConnection::new(
                         session,

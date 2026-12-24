@@ -331,9 +331,10 @@ impl TcpListener {
         // (and the app's TcpStream closed) before the handshake starts.
         let mut added_at: HashMap<smoltcp::iface::SocketHandle, std::time::Instant> =
             HashMap::new();
-        // Sockets reset because they accepted a SYN no stream expects. They
-        // are no longer in `socket_maps`; each is removed once smoltcp has
-        // sent its RST (which clears the remote endpoint) or after
+        // Sockets reset because they accepted a SYN no stream expects, or got
+        // data after their stream was dropped. They are no longer in
+        // `socket_maps`; each is removed once smoltcp has sent its RST
+        // (which clears the remote endpoint) or after
         // `RST_FLUSH_LIMIT`.
         let mut aborted: HashMap<smoltcp::iface::SocketHandle, std::time::Instant> =
             HashMap::new();
@@ -497,6 +498,26 @@ impl TcpListener {
                         socket.can_send()
                     );
 
+                    // Nobody reads any more. Discard what arrives while our own
+                    // data is on its way, then reset, as a kernel does when
+                    // data follows a close: a full window would stall the
+                    // peer's upload for good.
+                    if socket_control.close.is_app_dropped() {
+                        let mut discarded = false;
+                        while socket.can_recv()
+                            && socket.recv(|b| (b.len(), ())).is_ok()
+                        {
+                            discarded = true;
+                        }
+                        if discarded && socket.state() == tcp::State::FinWait2 {
+                            socket.abort();
+                            aborted
+                                .insert(*socket_handle, std::time::Instant::now());
+                            force_poll = true;
+                            continue;
+                        }
+                    }
+
                     let buf = &socket_control.recv_buffer;
                     let mut notify_read = false;
                     // Deliver a stashed tail first, so bytes stay in order.
@@ -618,6 +639,11 @@ impl TcpListener {
                 // the two streams.
                 let rx_pending = device.rx_pending();
                 socket_maps.retain(|handle, socket_control| {
+                    if aborted.contains_key(handle) {
+                        rx_tails.remove(handle);
+                        added_at.remove(handle);
+                        return false;
+                    }
                     let socket = sockets.get_mut::<tcp::Socket>(*handle);
 
                     // A Listen socket whose SYN may still be queued is kept,
@@ -653,8 +679,13 @@ impl TcpListener {
                         // no-op in smoltcp, so this is safe to repeat each
                         // cycle until send_buffer is fully drained.
                         // (Not while still waiting in Listen for a queued SYN:
-                        // close() there drops the listener at once.)
-                        if buf.is_empty() && !awaiting_syn {
+                        // close() there drops the listener at once. Nor before
+                        // the client's ACK: smoltcp would take it for the ACK
+                        // of a FIN that it then never sends.)
+                        if buf.is_empty()
+                            && !awaiting_syn
+                            && socket.state() != tcp::State::SynReceived
+                        {
                             socket.close();
                         }
                         // Fall through to is_active() check: keep the socket

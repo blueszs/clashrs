@@ -295,6 +295,7 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         .map(Into::into)
         .filter(|iface: &OutboundInterface| {
             sys::carries_outbound(iface)
+                && !sys::is_receiving_tun(iface.index)
                 && !iface.name.contains("tun")
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
         })

@@ -974,6 +974,71 @@ async fn collect_syn_acks(
     isn
 }
 
+/// A client that still uploads after its stream was dropped must learn of it,
+/// rather than fill the window and hang.
+#[tokio::test]
+async fn test_upload_to_a_dropped_stream_is_reset() -> std::io::Result<()> {
+    dropped_stream_ends(false).await
+}
+
+/// As a REJECT rule does.
+#[tokio::test]
+async fn test_stream_dropped_during_the_handshake_ends() -> std::io::Result<()> {
+    dropped_stream_ends(true).await
+}
+
+async fn dropped_stream_ends(during_handshake: bool) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    init();
+    let (mut mock_tun, tun_in, _) = MockTun::new();
+    let (stack, mut tcp_listener, _udp) = NetStack::new();
+    let (mut stack_sink, mut stack_stream) = stack.split();
+    tokio::spawn(async move {
+        while let Some(pkt) = mock_tun.next().await {
+            if stack_sink.send(Packet::new(pkt)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut reply = async |wanted: fn(&[u8]) -> bool| {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(pkt) = stack_stream.next().await {
+                let pkt = pkt?;
+                if wanted(pkt.data()) {
+                    return Ok(pkt.data().to_vec());
+                }
+            }
+            Err(std::io::Error::other("stack ended"))
+        })
+        .await?
+    };
+    let inject = |pkt| tun_in.send(pkt).map_err(std::io::Error::other);
+    let segment =
+        |seq, ack, data: &[u8]| build_tcp_segment(seq, ack, 0x10, u16::MAX, data);
+
+    inject(build_tcp_syn_packet())?;
+    let ack = parse_server_isn(&reply(is_syn_ack).await?).wrapping_add(1);
+    let mut stream = tcp_listener.next().await.ok_or(ErrorKind::BrokenPipe)?;
+    if during_handshake {
+        drop(stream);
+        // Let the stack see the drop before the client's ACK.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        inject(segment(1, ack, b"first"))?;
+    } else {
+        inject(segment(1, ack, b"first"))?;
+        expect_data(&mut stream, b"first").await;
+        drop(stream);
+    }
+    reply(|p| parse_tcp_header(p).is_some_and(|(_, _, flags, _)| flags & 1 != 0))
+        .await?;
+
+    // Discarded while our FIN is not acknowledged, and reset after that.
+    inject(segment(6, ack, b"upload"))?;
+    inject(segment(12, ack.wrapping_add(1), b"upload"))?;
+    reply(is_rst).await?;
+    Ok(())
+}
+
 /// Complete the handshake for `port` and send `payload`.
 fn client_sends(
     tun_in: &tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
