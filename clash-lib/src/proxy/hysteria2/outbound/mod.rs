@@ -767,7 +767,7 @@ mod tests {
 
     use crate::{
         proxy::utils::{
-            GLOBAL_DIRECT_CONNECTOR,
+            DirectConnector,
             test_utils::{
                 Suite,
                 config_helper::test_config_base_dir,
@@ -872,9 +872,7 @@ mod tests {
         let handler = Arc::new(
             Handler::new(opts).expect("failed to create hysteria2 handler"),
         );
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 }

@@ -17,7 +17,7 @@ use crate::{
         datagram::PacketDatagram,
         shadowsocks::map_cipher,
         transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::{DirectConnector, RemoteConnector},
     },
     session::{ConnectStageName, ProxyName, Session},
 };
@@ -133,10 +133,7 @@ impl OutboundHandler for Handler {
         self.connect_stream_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -155,10 +152,7 @@ impl OutboundHandler for Handler {
         self.connect_datagram_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -346,9 +340,7 @@ mod tests {
         };
 
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 

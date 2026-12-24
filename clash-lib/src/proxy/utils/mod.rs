@@ -20,8 +20,7 @@ pub mod provider_helper;
 mod proxy_connector;
 mod socket_helpers;
 
-pub use outbound_registry::{
-    OutboundHandlerRegistry, direct_only_registry, find_outbound,
-};
+pub(crate) use outbound_registry::DIRECT;
+pub use outbound_registry::{OutboundHandlerRegistry, find_outbound};
 pub use proxy_connector::*;
 pub use socket_helpers::*;

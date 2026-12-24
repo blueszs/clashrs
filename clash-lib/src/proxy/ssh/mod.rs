@@ -34,7 +34,7 @@ use crate::{
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
     OutboundType, PlainProxyAPIResponse, ProxyInfo,
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    utils::{DirectConnector, RemoteConnector},
 };
 
 impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
@@ -192,10 +192,7 @@ impl OutboundHandler for Handler {
         self.connect_stream_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }

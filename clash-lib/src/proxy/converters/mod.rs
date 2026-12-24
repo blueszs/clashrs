@@ -27,7 +27,7 @@ use std::{path::Path, sync::Arc};
 use crate::{
     Error,
     config::internal::proxy::OutboundProxyProtocol,
-    proxy::{AnyOutboundHandler, Plugins, direct, reject},
+    proxy::{AnyOutboundHandler, Plugins, direct, reject, utils::DIRECT},
 };
 
 impl OutboundProxyProtocol {
@@ -43,6 +43,7 @@ impl OutboundProxyProtocol {
         plugins: &Plugins,
     ) -> Result<AnyOutboundHandler, Error> {
         Ok(match self {
+            Self::Direct(d) if d.name == *DIRECT.identity() => DIRECT.clone(),
             Self::Direct(d) => Arc::new(direct::Handler::new(d.name)),
             Self::Reject(r) => Arc::new(reject::Handler::new(r.name)),
             #[cfg(feature = "shadowsocks")]

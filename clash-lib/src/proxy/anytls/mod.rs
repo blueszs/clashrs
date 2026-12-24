@@ -17,7 +17,7 @@ use crate::{
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    utils::{DirectConnector, RemoteConnector},
 };
 pub use pool::PoolOptions;
 use pool::{Route, SessionPool};
@@ -174,9 +174,8 @@ impl Handler {
                 }
             }
         }
-        let Connected { io, chain, .. } = self
-            .dial(sess, resolver, GLOBAL_DIRECT_CONNECTOR.as_ref())
-            .await?;
+        let Connected { io, chain, .. } =
+            self.dial(sess, resolver, &DirectConnector).await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, put_back()).await?;
         Ok(Connected::via(stream, self, chain))
@@ -721,11 +720,7 @@ mod tests {
         for connection in 0..2 {
             let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
             let mut stream = handler
-                .connect_stream_with_connector(
-                    &sess,
-                    resolver,
-                    GLOBAL_DIRECT_CONNECTOR.as_ref(),
-                )
+                .connect_stream_with_connector(&sess, resolver, &DirectConnector)
                 .await?
                 .io;
             echo(&mut stream).await?;

@@ -416,7 +416,7 @@ mod tests {
     use super::{test_utils::TuicServerProcess, *};
     use crate::{
         proxy::utils::{
-            GLOBAL_DIRECT_CONNECTOR,
+            DirectConnector,
             test_utils::{
                 echo::{TcpEchoConfig, TcpEchoServer},
                 noop::NoopResolver,
@@ -507,9 +507,7 @@ mod tests {
 
         let opts = gen_options(port)?;
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let resolver = Arc::new(NoopResolver);
 
@@ -559,9 +557,7 @@ mod tests {
         let mut opts = gen_options(port)?;
         opts.reduce_rtt = true;
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let resolver = Arc::new(NoopResolver);
 
@@ -681,9 +677,7 @@ mod tests {
         opts.password = "wrong_password".into();
 
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let resolver = Arc::new(NoopResolver);
 
@@ -747,9 +741,7 @@ mod tests {
 
         let opts = gen_options_v6(port)?;
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let resolver = ipv6_resolver();
 
@@ -804,9 +796,7 @@ mod tests {
 
         let opts = gen_options(port)?;
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let resolver = ipv6_resolver();
 
@@ -886,9 +876,7 @@ mod tests {
         let mut opts = gen_options(server.port())?;
         opts.udp_relay_mode = mode;
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let session = Session {
             network: crate::session::Network::Udp,
@@ -947,9 +935,7 @@ mod tests {
         let echo = spawn_udp_echo("127.0.0.1:0").await?;
 
         let handler = Arc::new(Handler::new(gen_options(server.port())?));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         let session = Session {
             network: crate::session::Network::Udp,

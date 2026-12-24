@@ -387,7 +387,7 @@ mod tests {
     };
     use crate::{
         proxy::utils::{
-            GLOBAL_DIRECT_CONNECTOR,
+            DirectConnector,
             test_utils::{
                 Suite,
                 docker_runner::{DockerTestRunnerBuilder, alloc_docker_port},
@@ -466,9 +466,7 @@ log-level: "trace"
         let opts = gen_options(container_ip, host_port, false)?;
 
         let handler = Arc::new(Handler::new("test-shadowquic".into(), opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
     #[tokio::test]
@@ -483,9 +481,7 @@ log-level: "trace"
         opts.over_stream = true;
 
         let handler = Arc::new(Handler::new("test-shadowquic".into(), opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 }

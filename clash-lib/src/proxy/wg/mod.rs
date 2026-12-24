@@ -348,7 +348,7 @@ impl PlainProxyAPIResponse for Handler {
 mod tests {
 
     use crate::proxy::utils::{
-        GLOBAL_DIRECT_CONNECTOR,
+        DirectConnector,
         test_utils::{
             Suite,
             config_helper::test_config_base_dir,
@@ -427,9 +427,7 @@ mod tests {
             reserved_bits: None,
         };
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
 
         // cannot run the ping pong test, since the wireguard server is running
         // on bridge network mode and the `net.ipv4.conf.all.

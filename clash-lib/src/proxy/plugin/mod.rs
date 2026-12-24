@@ -25,7 +25,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
         Plugins, ProxyError, ProxyInfo,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::{DirectConnector, RemoteConnector},
     },
     session::{ProxyName, Session},
 };
@@ -162,7 +162,7 @@ impl Handler {
         let connector = match (self.connector.get().cloned(), &self.cfg.connect_via)
         {
             (Some(c), _) => c,
-            (None, None) => GLOBAL_DIRECT_CONNECTOR.clone(),
+            (None, None) => Arc::new(DirectConnector),
             // Never dial direct in place of a configured upstream.
             (None, Some(via)) => {
                 return Err(ProxyError::InvalidConfig(format!(

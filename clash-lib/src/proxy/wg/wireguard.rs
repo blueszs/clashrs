@@ -25,7 +25,7 @@ use crate::{
     proxy::{
         AnyDatagram,
         datagram::UdpPacket,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::{DirectConnector, RemoteConnector},
     },
     session::{Session, SocksAddr},
 };
@@ -92,7 +92,7 @@ impl WireguardTunnel {
 
         let remote_endpoint = config.remote_endpoint;
 
-        let connector = connector.unwrap_or(GLOBAL_DIRECT_CONNECTOR.clone());
+        let connector = connector.unwrap_or(Arc::new(DirectConnector));
         let udp = connector
             .connect_datagram(
                 resolver,

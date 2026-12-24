@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     net::SocketAddr,
-    sync::{Arc, LazyLock, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::RwLock;
@@ -47,21 +47,10 @@ pub trait RemoteConnector: Send + Sync + Debug {
     ) -> std::io::Result<ConnectedDatagram>;
 }
 
+/// How a proxy reaches its own server. Rules and groups use the DIRECT
+/// outbound instead.
 #[derive(Debug)]
 pub struct DirectConnector;
-
-impl DirectConnector {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-pub static GLOBAL_DIRECT_CONNECTOR: LazyLock<Arc<dyn RemoteConnector>> =
-    LazyLock::new(global_direct_connector);
-
-fn global_direct_connector() -> Arc<dyn RemoteConnector> {
-    Arc::new(DirectConnector::new())
-}
 
 #[async_trait]
 impl RemoteConnector for DirectConnector {

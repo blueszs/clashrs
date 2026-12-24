@@ -8,7 +8,10 @@ use crate::{
         tls::GLOBAL_ROOT_STORE,
     },
     config::internal::proxy::PROXY_DIRECT,
-    proxy::{AnyOutboundHandler, AnyStream, direct, utils::OutboundHandlerRegistry},
+    proxy::{
+        AnyOutboundHandler, AnyStream,
+        utils::{OutboundHandlerRegistry, find_outbound},
+    },
     session::{Session, SocksAddr},
 };
 use bytes::Bytes;
@@ -183,20 +186,16 @@ impl HttpClient {
                     .await
                     .ok_or_else(|| HttpError::OutboundNotFound(name.to_owned()))?
             }
-            HttpRouting::Bootstrap(registry) => match (registry, outbound_name) {
-                (_, None) | (_, Some(PROXY_DIRECT)) => {
-                    Arc::new(direct::Handler::new(PROXY_DIRECT))
-                }
-                (registry, Some(name)) => {
-                    let found = match registry.as_ref().and_then(Weak::upgrade) {
-                        Some(registry) => registry.read().await.get(name).cloned(),
-                        None => None,
-                    };
-                    found.ok_or_else(|| {
-                        HttpError::OutboundNotFound(name.to_owned())
-                    })?
-                }
-            },
+            HttpRouting::Bootstrap(registry) => {
+                let registry = registry
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .unwrap_or_default();
+                let name = outbound_name.unwrap_or(PROXY_DIRECT);
+                find_outbound(&registry, name)
+                    .await
+                    .map_err(|_| HttpError::OutboundNotFound(name.to_owned()))?
+            }
         };
         trace!(outbound = %outbound.name(), "using outbound");
         outbound

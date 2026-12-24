@@ -4,7 +4,7 @@ use crate::{
         Client, DnsError, EnhancedResolver, ThreadSafeDNSClient,
         dns_client::DNSNetMode, helper::make_clients,
     },
-    proxy::utils::{direct_only_registry, must_bind_socket_on_interface},
+    proxy::utils::must_bind_socket_on_interface,
 };
 use async_trait::async_trait;
 use dhcproto::{Decodable, Encodable};
@@ -163,7 +163,7 @@ impl DhcpClient {
                     })
                     .collect(),
                 None,
-                direct_only_registry(),
+                Default::default(),
                 None,
                 self.fw_mark,
                 None,
