@@ -17,6 +17,7 @@ use tokio::sync::OnceCell;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::io::Guarded,
     proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
     session::{ProxyName, Session, SocksAddr},
 };
@@ -308,7 +309,7 @@ impl OutboundHandler for Handler {
                 )
             })?;
 
-        Ok(Connected::new(Box::new(s), self))
+        Ok(Connected::new(Box::new(Guarded::new(s, device)), self))
     }
 
     async fn connect_datagram(

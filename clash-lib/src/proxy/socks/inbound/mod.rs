@@ -15,6 +15,7 @@ use crate::{
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
 pub use stream::handle_tcp;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::common::errors::ProxyError;
@@ -67,6 +68,8 @@ impl InboundHandlerTrait for SocksInbound {
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "socks")?;
 
         Ok(Box::pin(async move {
+            let stopped = CancellationToken::new();
+            let _stop = stopped.clone().drop_guard();
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
@@ -81,9 +84,11 @@ impl InboundHandlerTrait for SocksInbound {
 
                 let dispatcher = self.dispatcher.clone();
                 let authenticator = self.authenticator.clone();
+                let stopped = stopped.clone();
 
                 tokio::spawn(async move {
-                    handle_tcp(&mut sess, socket, dispatcher, authenticator).await
+                    handle_tcp(&mut sess, socket, dispatcher, authenticator, stopped)
+                        .await
                 });
             }
         }))

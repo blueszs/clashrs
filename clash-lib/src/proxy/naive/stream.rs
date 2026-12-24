@@ -12,10 +12,10 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     sync::oneshot,
 };
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::task::AbortOnDropHandle;
 use wind_core::{FlowContext, Outbound};
 
-use crate::proxy::{ProxyError, ProxyStream};
+use crate::proxy::ProxyStream;
 
 /// Wind begins polling the supplied stream only after CONNECT authentication
 /// and TLS have succeeded. That first poll is the dial-completion boundary.
@@ -99,7 +99,6 @@ impl Stream {
 pub(super) async fn connect(
     outbound: Arc<dyn Outbound>,
     flow: FlowContext,
-    cancel: CancellationToken,
 ) -> io::Result<Stream> {
     let (io, remote) = tokio::io::duplex(64 * 1024);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -110,12 +109,10 @@ pub(super) async fn connect(
         remote_half_closed: remote_half_closed.clone(),
     };
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        tokio::select! {
-            result = outbound.handle_tcp(flow, Box::new(remote)) => {
-                result.map_err(|error| super::EngineError::io("Naive CONNECT", error))
-            }
-            _ = cancel.cancelled() => Err(ProxyError::Cancelled("Naive connection").into()),
-        }
+        outbound
+            .handle_tcp(flow, Box::new(remote))
+            .await
+            .map_err(|error| super::EngineError::io("Naive CONNECT", error))
     }));
     // A successful CONNECT stays ready even if the relay has already ended.
     if ready_rx.await.is_err() {
@@ -162,11 +159,7 @@ impl AsyncRead for Stream {
                 return Poll::Ready(Ok(()));
             }
         }
-        match ready!(self.poll_relay(cx)) {
-            // Explicit handler cancellation has always closed the local stream.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => Poll::Ready(Ok(())),
-            result => Poll::Ready(result),
-        }
+        self.poll_relay(cx)
     }
 }
 
@@ -302,7 +295,6 @@ mod tests {
         let result = connect(
             Arc::new(TestOutbound::Reject),
             super::super::tcp_flow(&Default::default()),
-            CancellationToken::new(),
         )
         .await;
         assert!(
@@ -321,7 +313,6 @@ mod tests {
             let mut stream = connect(
                 Arc::new(TestOutbound::ShortReply { fail }),
                 super::super::tcp_flow(&Default::default()),
-                CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -342,12 +333,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn naive_stream_relays_and_observes_handler_cancellation() {
-        let cancel = CancellationToken::new();
+    async fn naive_stream_relays() {
         let mut stream = connect(
             Arc::new(TestOutbound::Echo),
             super::super::tcp_flow(&Default::default()),
-            cancel.clone(),
         )
         .await
         .unwrap();
@@ -355,15 +344,6 @@ mod tests {
         let mut data = [0; 4];
         stream.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"test");
-        cancel.cancel();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            stream.read(&mut data),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(n, 0);
     }
 
     #[tokio::test]
@@ -371,7 +351,6 @@ mod tests {
         let mut stream = connect(
             Arc::new(TestOutbound::FailAfterReply),
             super::super::tcp_flow(&Default::default()),
-            CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -397,7 +376,6 @@ mod tests {
                     received,
                 }),
                 super::super::tcp_flow(&Default::default()),
-                CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -439,7 +417,6 @@ mod tests {
                     resume: resume.clone(),
                 }),
                 super::super::tcp_flow(&Default::default()),
-                CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -476,7 +453,6 @@ mod tests {
             let mut stream = connect(
                 Arc::new(TestOutbound::EchoAfterEof),
                 super::super::tcp_flow(&Default::default()),
-                CancellationToken::new(),
             )
             .await
             .unwrap();

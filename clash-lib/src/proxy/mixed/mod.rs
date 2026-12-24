@@ -21,6 +21,7 @@ const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on connections still waiting for their first byte, so silent
 /// connections can't pile up and exhaust file descriptors.
 const MAX_PENDING_SNIFFS: usize = 1024;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 pub struct MixedInbound {
@@ -71,6 +72,8 @@ impl InboundHandlerTrait for MixedInbound {
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
         Ok(Box::pin(async move {
+            let stopped = CancellationToken::new();
+            let _stop = stopped.clone().drop_guard();
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
@@ -86,6 +89,7 @@ impl InboundHandlerTrait for MixedInbound {
 
                 let dispatcher = self.dispatcher.clone();
                 let authenticator = self.authenticator.clone();
+                let stopped = stopped.clone();
                 let fw_mark = self.fw_mark;
                 let listen_addr = self.addr;
 
@@ -141,6 +145,7 @@ impl InboundHandlerTrait for MixedInbound {
                                 socket,
                                 dispatcher,
                                 authenticator,
+                                stopped,
                             )
                             .await;
                         }

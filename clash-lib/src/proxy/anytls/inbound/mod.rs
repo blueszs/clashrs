@@ -101,7 +101,7 @@ impl InboundHandlerTrait for AnytlsInbound {
         ));
         let inbound = Inbound {
             acceptor: self.tls_acceptor.clone(),
-            dispatcher: self.dispatcher.clone(),
+            dispatcher: Arc::downgrade(&self.dispatcher),
             users,
             fw_mark: self.fw_mark,
             fallback: self.fallback.clone(),

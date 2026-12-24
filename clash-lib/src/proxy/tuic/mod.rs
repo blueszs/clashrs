@@ -2,7 +2,10 @@ mod datagram;
 pub(crate) mod types;
 
 use crate::{
-    common::tls::{DefaultTlsVerifier, build_tls_client_config},
+    common::{
+        io::Guarded,
+        tls::{DefaultTlsVerifier, build_tls_client_config},
+    },
     proxy::{self, ConnectedDatagram, ConnectedStream, ProxyError},
 };
 use async_trait::async_trait;
@@ -76,18 +79,16 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    /// Shared with the Wind outbound; cancelling it on drop stops the
-    /// reconnect supervisor and closes the connection.
-    ctx: Arc<AppContext>,
     outbound: DialCache<Connected, Arc<io::Error>>,
 }
 
-/// An outbound and its context.
+/// An outbound, its context, and a shared guard that cancels `ctx.token` once
+/// both the handler cache and every active stream/datagram have been dropped.
 #[derive(Clone)]
 struct Connected {
     outbound: Arc<TuicOutbound>,
-    /// A child of the handler's: cancelled when the outbound is retired.
     ctx: Arc<AppContext>,
+    shutdown: Arc<tokio_util::sync::DropGuard>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -95,12 +96,6 @@ impl std::fmt::Debug for Handler {
         f.debug_struct("Tuic")
             .field("name", &self.opts.name)
             .finish()
-    }
-}
-
-impl Drop for Handler {
-    fn drop(&mut self) {
-        self.ctx.token.cancel();
     }
 }
 
@@ -174,7 +169,6 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            ctx: Arc::new(AppContext::default()),
             outbound: DialCache::default(),
         }
     }
@@ -333,10 +327,8 @@ impl Handler {
                 |_| true,
                 |retired| retired.ctx.token.cancel(),
                 || async {
-                    let ctx = Arc::new(AppContext {
-                        tasks: Default::default(),
-                        token: self.ctx.token.child_token(),
-                    });
+                    let ctx = Arc::new(AppContext::default());
+                    let shutdown = Arc::new(ctx.token.clone().drop_guard());
                     let outbound = Self::init_outbound(
                         self.opts.clone(),
                         ctx.clone(),
@@ -345,7 +337,11 @@ impl Handler {
                     )
                     .await
                     .map_err(Arc::new)?;
-                    Ok(Connected { outbound, ctx })
+                    Ok(Connected {
+                        outbound,
+                        ctx,
+                        shutdown,
+                    })
                 },
             )
             .await
@@ -357,7 +353,9 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        let Connected { outbound, .. } = self.get_outbound(sess, &resolver).await?;
+        let Connected {
+            outbound, shutdown, ..
+        } = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
             self.opts.request_timeout,
@@ -366,7 +364,10 @@ impl Handler {
         .await
         .map_err(|_| ProxyError::Timeout("TUIC stream connect"))?
         .map_err(|e| WindError("TUIC stream connect", e))?;
-        Ok(proxy::Connected::new(Box::new(io), self))
+        Ok(proxy::Connected::new(
+            Box::new(Guarded::new(io, shutdown)),
+            self,
+        ))
     }
 
     async fn do_connect_datagram(
@@ -374,8 +375,13 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
-        let quic_udp = datagram::new_datagram(outbound, ctx, sess);
+        let Connected {
+            outbound,
+            ctx,
+            shutdown,
+        } = self.get_outbound(sess, &resolver).await?;
+        let quic_udp =
+            datagram::new_datagram(outbound, ctx, sess).with_guard(shutdown);
         Ok(proxy::Connected::new(Box::new(quic_udp), self))
     }
 }
@@ -1026,6 +1032,106 @@ mod tests {
             .expect("UDP session ended before the reply after reconnect");
         assert_eq!(reply.data, b"after-reconnect");
 
+        Ok(())
+    }
+
+    /// Dropping a replaced handler must keep established TUIC TCP and UDP
+    /// sessions alive, cancelling the outbound context only once the last
+    /// session drops.
+    #[tokio::test]
+    #[cfg_attr(
+        qemu_emulated,
+        ignore = "QUIC under qemu-user (cross test) is unreliable"
+    )]
+    async fn test_tuic_active_tcp_and_udp_survive_handler_drop() -> anyhow::Result<()>
+    {
+        use crate::proxy::datagram::UdpPacket;
+        use anyhow::Context;
+
+        crate::tests::initialize();
+        let server = TuicServerProcess::start().await?;
+        let tcp_echo = TcpEchoServer::start().await?;
+        let udp_echo = spawn_udp_echo("127.0.0.1:0").await?;
+
+        let handler = Arc::new(Handler::new(gen_options(server.port())?));
+        handler.register_connector(Arc::new(DirectConnector)).await;
+        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+
+        let tcp_session = Session {
+            network: crate::session::Network::Tcp,
+            typ: crate::session::Type::Socks5,
+            source: "127.0.0.1:54321".parse()?,
+            destination: format!("127.0.0.1:{}", tcp_echo.port()).parse()?,
+            ..Default::default()
+        };
+        let udp_session = Session {
+            network: crate::session::Network::Udp,
+            typ: crate::session::Type::Socks5,
+            source: "127.0.0.1:54322".parse()?,
+            destination: ClashSocksAddr::Ip(udp_echo),
+            ..Default::default()
+        };
+
+        let mut stream = handler
+            .connect_stream(&tcp_session, resolver.clone())
+            .await?
+            .io;
+        let mut datagram =
+            handler.connect_datagram(&udp_session, resolver).await?.io;
+        let ctx = handler
+            .outbound
+            .get(None)
+            .context("TUIC outbound must be initialized")?
+            .ctx;
+
+        drop(handler);
+        assert!(
+            !ctx.token.is_cancelled(),
+            "TUIC context cancelled while TCP and UDP sessions remain open"
+        );
+
+        stream.write_all(b"hello").await?;
+        stream.flush().await?;
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"world");
+
+        datagram
+            .send(UdpPacket {
+                data: b"hello-udp".to_vec(),
+                dst_addr: ClashSocksAddr::Ip(udp_echo),
+                ..Default::default()
+            })
+            .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
+            .await?
+            .context("UDP session ended after handler drop")?;
+        assert_eq!(reply.data, b"hello-udp");
+
+        drop(stream);
+        assert!(
+            !ctx.token.is_cancelled(),
+            "TUIC context cancelled while UDP session remains open"
+        );
+
+        datagram
+            .send(UdpPacket {
+                data: b"second-udp".to_vec(),
+                dst_addr: ClashSocksAddr::Ip(udp_echo),
+                ..Default::default()
+            })
+            .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
+            .await?
+            .context("UDP session ended after TCP stream closed")?;
+        assert_eq!(reply.data, b"second-udp");
+
+        drop(datagram);
+        assert!(
+            ctx.token.is_cancelled(),
+            "TUIC context must cancel once the handler and all sessions drop"
+        );
+        drop(tcp_echo);
         Ok(())
     }
 }

@@ -89,12 +89,8 @@ impl Debug for Dispatcher {
 }
 
 impl Dispatcher {
-    pub(crate) fn record_failed_connection(
-        &self,
-        sess: &Session,
-        error: &(dyn std::error::Error + 'static),
-    ) {
-        self.manager.record_failed_connection(sess, error);
+    pub(crate) fn statistics_manager(&self) -> Arc<Manager> {
+        self.manager.clone()
     }
 
     pub(crate) fn new(options: DispatcherOptions) -> Self {
@@ -163,12 +159,12 @@ impl Dispatcher {
     }
 
     #[instrument(skip(self, sess, lhs))]
-    pub async fn dispatch_stream(&self, sess: Session, lhs: AnyStream) {
+    pub async fn dispatch_stream(self: Arc<Self>, sess: Session, lhs: AnyStream) {
         self.dispatch_stream_to(sess, lhs, None).await;
     }
 
     pub(crate) async fn dispatch_stream_to(
-        &self,
+        self: Arc<Self>,
         mut sess: Session,
         mut lhs: AnyStream,
         proxy: Option<&str>,
@@ -243,12 +239,16 @@ impl Dispatcher {
                     sess.clone(),
                     rule.map(|r| r.matcher()),
                 );
+                let tcp_buffer_size = self.tcp_buffer_size;
+                // A relay can outlive a reload; do not keep the old config.
+                drop(handler);
+                drop(self);
                 match copy_bidirectional(
                     lhs,
                     rhs.io,
                     tracker,
                     closed,
-                    self.tcp_buffer_size,
+                    tcp_buffer_size,
                     Duration::from_secs(10),
                     Duration::from_secs(10),
                 )

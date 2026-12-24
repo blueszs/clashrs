@@ -45,7 +45,6 @@ use std::{io, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType};
 use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
@@ -132,7 +131,6 @@ pub struct Handler {
     outbound: EngineCell,
     #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     policy_engines: PolicyEngines,
-    cancel: CancellationToken,
     /// Guards the one-shot unpinned-server warning.
     dns_checked: std::sync::Once,
 }
@@ -144,7 +142,6 @@ impl Handler {
             outbound: EngineCell::default(),
             #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             policy_engines: Default::default(),
-            cancel: CancellationToken::new(),
             dns_checked: std::sync::Once::new(),
         }
     }
@@ -365,14 +362,6 @@ impl std::fmt::Debug for Handler {
     }
 }
 
-impl Drop for Handler {
-    fn drop(&mut self) {
-        // Dropping a replaced proxy intentionally ends its TCP and UDP
-        // sessions.
-        self.cancel.cancel();
-    }
-}
-
 impl DialWithConnector for Handler {}
 
 #[async_trait]
@@ -410,11 +399,7 @@ impl OutboundHandler for Handler {
                 .map_err(timed_out)??;
         let io = tokio::time::timeout_at(
             deadline,
-            stream::connect(
-                engine.outbound.clone(),
-                tcp_flow(sess),
-                self.cancel.child_token(),
-            ),
+            stream::connect(engine.outbound.clone(), tcp_flow(sess)),
         )
         .await
         .map_err(timed_out)
@@ -440,12 +425,7 @@ impl OutboundHandler for Handler {
                 .await
                 .map_err(|_| ProxyError::Timeout("Naive engine initialization"))??;
         Ok(Connected::new(
-            Box::new(datagram::new_datagram(
-                outbound,
-                sess,
-                deadline,
-                self.cancel.child_token(),
-            )),
+            Box::new(datagram::new_datagram(outbound, sess, deadline)),
             self,
         ))
     }

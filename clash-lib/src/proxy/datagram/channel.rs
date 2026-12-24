@@ -69,6 +69,7 @@ impl<T: Send + 'static, R: Send + 'static> ChannelDatagram<T, R> {
             feature = "naive",
             feature = "shadowquic",
             feature = "tailscale",
+            feature = "tuic",
             feature = "wireguard"
         )),
         allow(dead_code)

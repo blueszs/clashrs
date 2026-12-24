@@ -1,6 +1,11 @@
 //! Connection-handling logic for the AnyTLS inbound listener.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -113,7 +118,8 @@ async fn revoked(
 #[derive(Clone)]
 pub(super) struct Inbound {
     pub acceptor: TlsAcceptor,
-    pub dispatcher: Arc<Dispatcher>,
+    /// Connections outlive the listener, but then take no new streams.
+    pub dispatcher: Weak<Dispatcher>,
     pub users: watch::Receiver<Arc<UserMap>>,
     pub fw_mark: Option<SocketMark>,
     pub fallback: Option<String>,
@@ -152,7 +158,9 @@ impl Inbound {
 
         let name = format!("inbound {src_addr}");
         session::serve(&name, Box::new(stream), move |stream| {
-            let Some(user) = current_user(&self.users, &hash) else {
+            let (Some(user), Some(dispatcher)) =
+                (current_user(&self.users, &hash), self.dispatcher.upgrade())
+            else {
                 debug!("anytls inbound: {src_addr} is no longer allowed");
                 return false;
             };
@@ -164,9 +172,8 @@ impl Inbound {
                 inbound_user: (!user.is_empty()).then_some(user),
                 ..Default::default()
             };
-            let dispatcher = self.dispatcher.clone();
             tokio::spawn(async move {
-                let handled = handle_stream(stream, sess, &dispatcher, revoked);
+                let handled = handle_stream(stream, sess, dispatcher, revoked);
                 if let Err(err) = handled.await {
                     debug!("anytls inbound stream from {src_addr} failed: {err}");
                 }
@@ -180,7 +187,7 @@ impl Inbound {
 async fn handle_stream(
     mut stream: AnyStream,
     mut sess: Session,
-    dispatcher: &Dispatcher,
+    dispatcher: Arc<Dispatcher>,
     revoked: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let request = read_request(&mut stream, &sess);
