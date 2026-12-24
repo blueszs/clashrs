@@ -135,7 +135,6 @@ fn push_delay(history: &mut VecDeque<DelayHistory>, delay: DelayHistory) {
 
 struct ProxyState {
     alive: bool,
-    observed: bool,
     /// Tests against any URL.
     delay_history: VecDeque<DelayHistory>,
     url_health: hashlink::LruCache<String, UrlHealth>,
@@ -163,7 +162,6 @@ impl Default for ProxyState {
         Self {
             // Until a test fails.
             alive: true,
-            observed: false,
             delay_history: VecDeque::new(),
             url_health: hashlink::LruCache::new(MAX_TEST_URLS),
             consecutive_failures: 0,
@@ -215,7 +213,7 @@ pub struct ProxyHealth {
     proxy_state: Arc<RwLock<ProxyStates>>,
     dns_resolver: ThreadSafeDNSResolver,
     /// Firewall Mark for url test
-    fw_mark: Option<SocketMark>,
+    pub(crate) fw_mark: Option<SocketMark>,
     /// Monotonically increasing counter, incremented each time `check()` is
     /// called. The backoff itself is counted per proxy
     /// (`ProxyState::rounds_since_test`), so checks of other groups don't
@@ -526,17 +524,6 @@ impl ProxyHealth {
             .unwrap_or(true) // if not found, assume it's alive
     }
 
-    pub(crate) async fn observed_alive(
-        &self,
-        proxy: &AnyOutboundHandler,
-    ) -> Option<bool> {
-        self.proxy_state
-            .read()
-            .await
-            .get(proxy)
-            .and_then(|state| state.observed.then_some(state.alive))
-    }
-
     #[cfg(test)]
     pub(crate) async fn alive_and_last_delay(
         &self,
@@ -633,7 +620,6 @@ impl ProxyHealth {
         let mut entry = state.entry(proxy);
         let changed = entry.alive != alive;
         entry.alive = alive;
-        entry.observed = true;
         // Reset consecutive failures on success
         if alive {
             entry.consecutive_failures = 0;

@@ -215,6 +215,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_write_sends_only_the_request() -> anyhow::Result<()> {
+        let (client, mut server) = tokio::io::duplex(65536);
+        let request = crate::common::io::SendHeader::new(
+            super::super::stream::VlessStream::new_with_diagnostics(
+                Box::new(client),
+                TEST_UUID_STR,
+                &("target.test".to_owned(), 443).try_into()?,
+                false,
+                Some("xtls-rprx-vision".to_owned()),
+                Default::default(),
+            )?,
+        );
+        let uuid = TEST_UUID_STR.to_owned();
+        let mut vs = new_vision_stream(Box::new(request), uuid, None)?;
+        assert_eq!(vs.write(&[]).await?, 0);
+        vs.flush().await?;
+        drop(vs);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await?;
+        assert_eq!(sent[1..17], TEST_UUID);
+        assert!(sent.ends_with(b"target.test"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_write_first_frame_has_uuid_and_padding() {
         let (mut vs, mut server) = make_vision_pair();
 

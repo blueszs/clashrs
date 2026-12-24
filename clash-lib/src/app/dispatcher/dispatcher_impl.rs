@@ -665,9 +665,7 @@ pub(crate) async fn outbound_handler(
 
 /// `handler` and the members selected below it. Ends at a plain outbound or at
 /// a group that picks its member on connect.
-pub(crate) async fn active_chain(
-    handler: &AnyOutboundHandler,
-) -> Vec<AnyOutboundHandler> {
+async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
     let mut chain = vec![];
     let mut next = Some(handler.clone());
     while let Some(handler) = next {

@@ -316,11 +316,13 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         // Nothing of `buf` is taken until earlier output is out, so Pending
-        // here is honest; an empty write must not emit an (EOF) chunk.
+        // here is honest; an empty write must not emit an (EOF) chunk, but can
+        // make the inner stream send its request header.
         let drained = this.poll_drain(cx);
         ready!(this.park(drained))?;
         if buf.is_empty() {
-            return Poll::Ready(Ok(0));
+            let sent = Pin::new(&mut this.inner).poll_write(cx, buf);
+            return this.park(sent);
         }
 
         // From here the encoded chunk is owned by `wbuf` and reported as

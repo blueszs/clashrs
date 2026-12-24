@@ -287,14 +287,6 @@ impl OutboundManager {
         }
     }
 
-    pub(crate) async fn proxy_health_status(
-        &self,
-        proxy: &AnyOutboundHandler,
-    ) -> Option<bool> {
-        let effective = crate::app::dispatcher::active_chain(proxy).await.pop()?;
-        self.proxy_health.observed_alive(&effective).await
-    }
-
     /// Wraps [`ProxyHealth::check`] so that `proxy_health` is not exposed.
     ///
     /// `force` is forwarded to [`ProxyHealth::check`]: `true` for manual
@@ -323,6 +315,13 @@ impl OutboundManager {
 
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
         &self.proxy_health.unified_delay
+    }
+
+    /// The mark for connections that no listener accepted.
+    pub(crate) fn routing_mark(
+        &self,
+    ) -> Option<crate::common::socket_mark::SocketMark> {
+        self.proxy_health.fw_mark
     }
 
     pub fn get_proxy_providers(&self) -> HashMap<String, ArcProxyProvider> {

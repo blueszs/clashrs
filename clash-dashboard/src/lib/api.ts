@@ -219,16 +219,10 @@ export interface DnsStats {
 export interface NetworkDiagnostic {
   host: string;
   network: string;
-  stages: Array<{
-    name: string;
-    status: string;
-    durationMs: number;
-    address?: string;
-    target?: string;
-    outbound?: string;
-    rule?: { type: string; payload: string };
-    error?: string;
-  }>;
+  target: string;
+  rule?: { type: string; payload: string } | null;
+  chains: string[];
+  stages: ConnectStage[];
 }
 
 export interface RulePreview {

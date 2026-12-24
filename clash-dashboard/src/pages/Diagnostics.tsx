@@ -78,16 +78,17 @@ export function Diagnostics() {
           <button disabled={checking || !host.trim()} className="px-4 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-50" style={{ background: '#0071e3' }}>{checking ? t('diagnostics.checking') : t('diagnostics.runCheck')}</button>
         </form>
         {diagnosticError && <p className="mt-3 text-sm" style={{ color: '#ff3b30' }}>{diagnosticError}</p>}
-        {diagnostic ? <div className="grid gap-2 mt-4 sm:grid-cols-3">{diagnostic.stages.map((stage) => (
-          <div key={stage.name} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-            <div className="flex justify-between gap-2 text-sm font-medium"><span>{stage.name.replaceAll('_', ' ')}</span><span>{stage.durationMs.toFixed(1)} ms</span></div>
-            <div className="mt-1 text-xs" style={{ color: stage.status === 'failure' || stage.status === 'unhealthy' || stage.status === 'not_found' ? '#ff3b30' : stage.status === 'unknown' || stage.status === 'no_answer' ? 'var(--color-text-tertiary)' : '#34c759' }}>{stage.status}</div>
-            {stage.address && <div className="mt-1 text-xs font-mono">{stage.address}</div>}
-            {stage.target && <div className="mt-1 text-xs">{t('diagnostics.target')}: {stage.target}</div>}
-            {stage.rule && <div className="mt-1 text-xs">{t('diagnostics.rule')}: {stage.rule.type} {stage.rule.payload}</div>}
-            {stage.error && <div className="mt-1 text-xs break-words" style={{ color: '#ff3b30' }}>{stage.error}</div>}
-          </div>
-        ))}</div> : !diagnosticError && <p className="mt-3 text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDiagnostic')}</p>}
+        {diagnostic ? <div className="mt-4">
+          <div className="text-xs">{t('diagnostics.target')}: {diagnostic.chains.length > 0 ? [...diagnostic.chains].reverse().join(' → ') : diagnostic.target}</div>
+          {diagnostic.rule && <div className="mt-1 text-xs">{t('diagnostics.rule')}: {diagnostic.rule.type} {diagnostic.rule.payload}</div>}
+          <div className="grid gap-2 mt-2 sm:grid-cols-3">{diagnostic.stages.map((stage, index) => (
+            <div key={index} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
+              <div className="flex justify-between gap-2 text-sm font-medium"><span>{stage.name.replaceAll('_', ' ')}</span><span>{stage.durationMs.toFixed(1)} ms</span></div>
+              <div className="mt-1 text-xs" style={{ color: stage.outcome === 'failure' ? '#ff3b30' : '#34c759' }}>{stage.outcome}</div>
+              {stage.error && <div className="mt-1 text-xs break-words" style={{ color: '#ff3b30' }}>{stage.error}</div>}
+            </div>
+          ))}</div>
+        </div> : !diagnosticError && <p className="mt-3 text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDiagnostic')}</p>}
       </section>
 
       <div className="grid gap-4 lg:grid-cols-2">

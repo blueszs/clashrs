@@ -2278,6 +2278,101 @@ async fn test_proxy_delay_direct() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The diagnostic connects for real and reports why it cannot.
+#[tokio::test(flavor = "current_thread")]
+async fn test_network_diagnostic_dials_the_target() -> anyhow::Result<()> {
+    let (_clash, api_port) = start_client_clash();
+    let configs = format!("http://127.0.0.1:{api_port}/configs");
+    let request = hyper::Request::patch(&configs)
+        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"mode":"direct"}"#.to_owned())?;
+    let response = send_http_request(configs.parse()?, request).await?;
+    assert!(response.status().is_success());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let diagnose = async |network: &str| {
+        let url = format!(
+            "http://127.0.0.1:{api_port}/diagnostics/network?host=127.0.0.1&port={port}&network={network}"
+        );
+        let response = send_http_request(url.parse()?, auth_get(&url)).await?;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        anyhow::Ok(parse_json(response).await)
+    };
+    let stage = |json: &serde_json::Value, name: &str| {
+        json["stages"]
+            .as_array()
+            .and_then(|stages| stages.iter().find(|s| s["name"] == name).cloned())
+            .unwrap_or_default()
+    };
+
+    for (network, name) in [("udp", "udp_association"), ("tcp", "outbound_connect")]
+    {
+        let json = diagnose(network).await?;
+        assert_eq!(stage(&json, name)["outcome"], "success", "{json}");
+        assert_eq!(json["chains"], serde_json::json!(["DIRECT"]));
+    }
+    tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
+
+    drop(listener);
+    let json = diagnose("tcp").await?;
+    let connect = stage(&json, "outbound_connect");
+    assert_eq!(connect["outcome"], "failure", "{json}");
+    assert!(connect["error"].is_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_diagnostic_sends_the_proxy_request() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let wd = tempfile::tempdir()?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let server_port = server.local_addr()?.port();
+    let config = format!(
+        r#"
+external-controller: 127.0.0.1:{port}
+dns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, nameserver: [127.0.0.1]}}
+proxies:
+  - {{name: v, type: vless, server: 127.0.0.1, port: {server_port}, uuid: b831381d-6324-4d53-ad4f-8cda48b30811}}
+rules: ["MATCH,v"]
+"#
+    );
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(wd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let diagnose = async |host: &str| {
+        let url = format!("http://127.0.0.1:{port}/diagnostics/network?host={host}");
+        anyhow::Ok(send_http_request(url.parse()?, auth_get(&url)).await?)
+    };
+
+    let response = diagnose("198.18.0.77").await?;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+
+    let received = tokio::spawn(async move {
+        let mut request = Vec::new();
+        server.accept().await?.0.read_to_end(&mut request).await?;
+        std::io::Result::Ok(request)
+    });
+    let json = parse_json(diagnose("target.test").await?).await;
+    assert_eq!(json["chains"], serde_json::json!(["v"]), "{json}");
+    assert_eq!(json["network"], "TCP");
+    let request = tokio::time::timeout(Duration::from_secs(5), received).await???;
+    assert!(request.windows(11).any(|part| part == b"target.test"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // GET /group and /group/{name}
 // ---------------------------------------------------------------------------
