@@ -1,4 +1,9 @@
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 pub(crate) mod datagram;
 
@@ -19,7 +24,36 @@ use super::{
     utils::RemoteConnector,
 };
 use async_trait::async_trait;
-use futures::TryFutureExt;
+use futures::{
+    FutureExt, Stream, StreamExt, TryFutureExt,
+    stream::{self, FuturesUnordered},
+};
+
+/// The addresses of the first family that has any. IPv4 waits briefly for IPv6
+/// (RFC 8305 section 3).
+async fn first_addresses(
+    lookups: &mut (impl Stream<Item = anyhow::Result<Vec<IpAddr>>> + Unpin),
+) -> io::Result<Vec<IpAddr>> {
+    const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+
+    let mut failure = None;
+    while let Some(result) = lookups.next().await {
+        match result {
+            Ok(mut ips) if !ips.is_empty() => {
+                if ips.iter().all(IpAddr::is_ipv4)
+                    && let Ok(Some(Ok(v6))) =
+                        tokio::time::timeout(RESOLUTION_DELAY, lookups.next()).await
+                {
+                    ips.extend(v6);
+                }
+                return Ok(ips);
+            }
+            Ok(_) => {}
+            Err(err) => failure = Some(err),
+        }
+    }
+    Err(failure.map_or_else(|| ProxyError::TargetResolution.into(), map_io_error))
+}
 
 #[derive(Clone)]
 pub struct Handler {
@@ -59,44 +93,44 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
-        let port = sess.destination.port();
-        let addrs: Vec<std::net::SocketAddr> =
-            if let Some(ip) = sess.destination.ip() {
-                vec![std::net::SocketAddr::new(ip, port)]
-            } else {
-                let dns_started = std::time::Instant::now();
-                let host = sess.destination.host();
-                let dns_result: std::io::Result<Vec<std::net::SocketAddr>> = async {
-                    let ips = resolver
-                        .resolve_all(host.as_str(), false)
-                        .map_err(map_io_error)
-                        .await?;
-                    if ips.is_empty() {
-                        let ip = resolver
-                            .resolve(host.as_str(), false)
-                            .map_err(map_io_error)
-                            .await?
-                            .ok_or(ProxyError::TargetResolution)?;
-                        Ok(vec![std::net::SocketAddr::new(ip, port)])
-                    } else {
-                        Ok(ips
-                            .into_iter()
-                            .map(|ip| std::net::SocketAddr::new(ip, port))
-                            .collect())
-                    }
-                }
-                .await;
-                sess.connect_diagnostics.record(
-                    ConnectStageName::DestinationDns,
-                    dns_started,
-                    &dns_result,
+        let host = sess.destination.host();
+        let mut lookups = FuturesUnordered::new();
+        let ips = if let Some(ip) = sess.destination.ip() {
+            vec![ip]
+        } else {
+            if resolver.ipv6() {
+                lookups.push(
+                    resolver
+                        .resolve_v6(&host, false)
+                        .map_ok(|ips| ips.into_iter().map(IpAddr::from).collect())
+                        .boxed(),
                 );
-                dns_result?
-            };
+            }
+            lookups.push(
+                resolver
+                    .resolve_v4(&host, false)
+                    .map_ok(|ips| ips.into_iter().map(IpAddr::from).collect())
+                    .boxed(),
+            );
+            let dns_started = std::time::Instant::now();
+            let first = first_addresses(&mut lookups).await;
+            sess.connect_diagnostics.record(
+                ConnectStageName::DestinationDns,
+                dns_started,
+                &first,
+            );
+            first?
+        };
+        // A lookup that is still running joins the race when it answers, and is
+        // dropped with it.
+        let port = sess.destination.port();
+        let addrs = stream::iter(ips)
+            .chain(lookups.flat_map(|ips| stream::iter(ips.unwrap_or_default())))
+            .map(|ip| SocketAddr::new(ip, port));
 
         let tcp_started = std::time::Instant::now();
         let tcp_result =
-            new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
+            new_tcp_stream_happy_eyeballs(addrs, sess.iface.as_ref(), sess.so_mark)
                 .await;
         sess.connect_diagnostics.record(
             ConnectStageName::TcpConnect,
@@ -187,13 +221,65 @@ mod tests {
         proxy::datagram::UdpPacket,
         session::{Network, Session, SocksAddr, Type},
     };
-    use futures::{SinkExt, StreamExt};
-    use std::{
-        net::{Ipv4Addr, SocketAddr},
-        sync::Arc,
-        time::Duration,
-    };
+    use futures::SinkExt;
+    use std::{net::Ipv4Addr, sync::Arc};
     use tokio::net::UdpSocket;
+
+    #[tokio::test(start_paused = true)]
+    async fn first_addresses_waits_only_for_what_it_needs() -> anyhow::Result<()> {
+        let v4 = "192.0.2.1".parse::<IpAddr>()?;
+        let v6 = "2001:db8::1".parse::<IpAddr>()?;
+        let some = |ip| Some(vec![ip]);
+        // (AAAA answer, after ms), (A answer, after ms), result, after ms.
+        // `None` is a failed lookup.
+        for (aaaa, a, expected, elapsed) in [
+            ((some(v6), 5), (some(v4), 1400), some(v6), 5),
+            ((some(v6), 1400), (some(v4), 5), some(v4), 55),
+            ((some(v6), 30), (some(v4), 5), Some(vec![v4, v6]), 30),
+            ((Some(vec![]), 30), (some(v4), 5), some(v4), 30),
+            ((None, 5), (some(v4), 80), some(v4), 80),
+            ((some(v6), 80), (None, 5), some(v6), 80),
+            ((None, 5), (None, 80), None, 80),
+            ((Some(vec![]), 5), (Some(vec![]), 80), None, 80),
+        ] {
+            let start = tokio::time::Instant::now();
+            let mut lookups: FuturesUnordered<_> = [aaaa, a]
+                .into_iter()
+                .map(|(answer, ms)| async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    answer.ok_or_else(|| anyhow::anyhow!("no record"))
+                })
+                .collect();
+            assert_eq!(first_addresses(&mut lookups).await.ok(), expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(elapsed));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_lookups_are_reported_once_without_dialing() {
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_ipv6().return_const(true);
+        resolver
+            .expect_resolve_v6()
+            .times(1)
+            .returning(|_, _| anyhow::bail!("no record"));
+        resolver
+            .expect_resolve_v4()
+            .times(1)
+            .returning(|_, _| anyhow::bail!("no record"));
+        let sess = Session {
+            destination: SocksAddr::Domain("images.test".into(), 443),
+            ..Session::default()
+        };
+        let result = Handler::new("DIRECT")
+            .connect_stream(&sess, Arc::new(resolver))
+            .await;
+        assert!(result.is_err());
+        let stages = sess.connect_diagnostics.snapshot();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].name, ConnectStageName::DestinationDns);
+    }
 
     async fn spawn_udp_echo(bind: &str) -> SocketAddr {
         let sock = UdpSocket::bind(bind).await.unwrap();

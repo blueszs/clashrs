@@ -1720,6 +1720,54 @@ async fn resolve_all_uses_the_answering_family_and_reports_total_failure()
     Ok(())
 }
 
+/// Answers A queries only; AAAA hangs.
+#[derive(Debug)]
+struct SilentAaaa(Arc<FakeUpstream>);
+
+#[async_trait::async_trait]
+impl crate::dns::Client for SilentAaaa {
+    fn id(&self) -> String {
+        "silent-aaaa".into()
+    }
+
+    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+        if msg.queries[0].query_type() == rr::RecordType::AAAA {
+            std::future::pending::<()>().await;
+        }
+        self.0.exchange(msg).await
+    }
+}
+
+#[tokio::test]
+async fn direct_dials_without_waiting_for_a_silent_family() -> anyhow::Result<()> {
+    use crate::{
+        proxy::{OutboundHandler, direct::Handler},
+        session::{Session, SocksAddr},
+    };
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let upstream = FakeUpstream::answer(Ipv4Addr::LOCALHOST, 0);
+    let resolver = Arc::new(EnhancedResolver::with_main(vec![Arc::new(
+        SilentAaaa(upstream),
+    )]));
+    resolver.set_ipv6(true);
+    let sess = Session {
+        destination: SocksAddr::Domain(
+            "images.test".into(),
+            listener.local_addr()?.port(),
+        ),
+        ..Session::default()
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        Handler::new("DIRECT").connect_stream(&sess, resolver.clone()),
+    )
+    .await??;
+    // The winner drops the lookup that is still running.
+    assert!(resolver.pending_lookups.is_empty());
+    Ok(())
+}
+
 fn a_query(name: &str) -> op::Message {
     let mut m = op::Message::query();
     let mut q = op::Query::new();

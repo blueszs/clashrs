@@ -96,7 +96,7 @@ impl RemoteConnector for DirectConnector {
                 }
             };
 
-        new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
+        new_tcp_stream_happy_eyeballs(futures::stream::iter(addrs), iface, so_mark)
             .await
             .map(|x| Connected::direct(Box::new(x) as _))
     }
@@ -437,6 +437,12 @@ mod tests {
                 resolver.expect_resolve_all().returning(move |_, _| {
                     anyhow::ensure!(answers, "the wrong resolver");
                     Ok(vec![addr.ip()])
+                });
+                // DIRECT asks for each family by itself.
+                resolver.expect_ipv6().return_const(false);
+                resolver.expect_resolve_v4().returning(move |_, _| {
+                    anyhow::ensure!(answers, "the wrong resolver");
+                    Ok(vec![std::net::Ipv4Addr::LOCALHOST])
                 });
                 resolver
             };
