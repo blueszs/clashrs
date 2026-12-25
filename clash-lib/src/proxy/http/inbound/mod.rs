@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 pub use proxy::handle as handle_http;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 /// How long a new connection may stay silent before its first request.
@@ -67,22 +68,28 @@ impl InboundHandlerTrait for HttpInbound {
         let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "http")?;
 
         Ok(Box::pin(async move {
+            let stopped = CancellationToken::new();
+            let _stop = stopped.clone().drop_guard();
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
-                let dispatcher = self.dispatcher.clone();
+                let dispatcher = Arc::downgrade(&self.dispatcher);
                 let author = self.authenticator.clone();
+                let stopped = stopped.clone();
                 let fw_mark = self.fw_mark;
                 tokio::spawn(async move {
                     // Only the wait for the first request is bounded; idle
-                    // keep-alive connections are left to the client.
+                    // keep-alive connections end when `stopped` fires.
                     let mut first = [0u8; 1];
-                    match tokio::time::timeout(
-                        FIRST_REQUEST_TIMEOUT,
-                        socket.peek(&mut first),
-                    )
-                    .await
-                    {
+                    let peeked = tokio::select! {
+                        biased;
+                        () = stopped.cancelled() => return,
+                        res = tokio::time::timeout(
+                            FIRST_REQUEST_TIMEOUT,
+                            socket.peek(&mut first),
+                        ) => res,
+                    };
+                    match peeked {
                         Ok(Ok(n)) if n > 0 => {}
                         Ok(Ok(_)) => return,
                         Ok(Err(e)) => {
@@ -100,6 +107,7 @@ impl InboundHandlerTrait for HttpInbound {
                         dispatcher,
                         author,
                         fw_mark,
+                        stopped,
                     )
                     .await
                 });

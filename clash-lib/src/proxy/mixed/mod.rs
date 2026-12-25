@@ -87,7 +87,7 @@ impl InboundHandlerTrait for MixedInbound {
                     continue;
                 };
 
-                let dispatcher = self.dispatcher.clone();
+                let dispatcher = Arc::downgrade(&self.dispatcher);
                 let authenticator = self.authenticator.clone();
                 let stopped = stopped.clone();
                 let fw_mark = self.fw_mark;
@@ -98,12 +98,15 @@ impl InboundHandlerTrait for MixedInbound {
                 // loop for everyone else.
                 tokio::spawn(async move {
                     let mut p = [0; 1];
-                    let n = match tokio::time::timeout(
-                        PROTOCOL_SNIFF_TIMEOUT,
-                        socket.peek(&mut p),
-                    )
-                    .await
-                    {
+                    let peeked = tokio::select! {
+                        biased;
+                        () = stopped.cancelled() => return,
+                        res = tokio::time::timeout(
+                            PROTOCOL_SNIFF_TIMEOUT,
+                            socket.peek(&mut p),
+                        ) => res,
+                    };
+                    let n = match peeked {
                         Ok(Ok(n)) => n,
                         Ok(Err(e)) => {
                             warn!(
@@ -133,6 +136,9 @@ impl InboundHandlerTrait for MixedInbound {
 
                     match p[0] {
                         socks::SOCKS5_VERSION => {
+                            let Some(dispatcher) = dispatcher.upgrade() else {
+                                return;
+                            };
                             let mut sess = Session {
                                 network: Network::Tcp,
                                 typ: Type::Socks5,
@@ -156,6 +162,7 @@ impl InboundHandlerTrait for MixedInbound {
                                 dispatcher,
                                 authenticator,
                                 fw_mark,
+                                stopped,
                             )
                             .await;
                         }

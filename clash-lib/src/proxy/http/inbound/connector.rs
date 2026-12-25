@@ -11,7 +11,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::Weak,
     task::{Context, Poll},
 };
 use tokio::io::duplex;
@@ -21,14 +21,14 @@ use super::proxy::maybe_socks_addr;
 #[derive(Clone)]
 pub struct Connector {
     src: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Weak<Dispatcher>,
     fw_mark: Option<SocketMark>,
 }
 
 impl Connector {
     pub fn new(
         src: SocketAddr,
-        dispatcher: Arc<Dispatcher>,
+        dispatcher: Weak<Dispatcher>,
         fw_mark: Option<SocketMark>,
     ) -> Self {
         Self {
@@ -66,14 +66,18 @@ impl tower::Service<Uri> for Connector {
         let destination = maybe_socks_addr(&url);
         let fw_mark = self.fw_mark;
         async move {
+            let dispatcher = dispatcher
+                .upgrade()
+                .ok_or(ProxyError::Cancelled("HTTP proxy listener"))?;
+            let destination =
+                destination.ok_or(ProxyError::InvalidUrl(url.to_string()))?;
             let (left, right) = duplex(1024 * 1024);
 
             let sess = Session {
                 network: Network::Tcp,
                 typ: Type::Http,
                 source: src,
-                destination: destination
-                    .ok_or(ProxyError::InvalidUrl(url.to_string()))?,
+                destination,
                 so_mark: fw_mark,
                 ..Default::default()
             };

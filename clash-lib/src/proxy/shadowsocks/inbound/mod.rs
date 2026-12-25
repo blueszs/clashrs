@@ -22,6 +22,7 @@ use shadowsocks::{
     relay::{Address, tcprelay::proxy_stream::server::ProxyServerStream},
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 // Lenient: some clients send the header only with the first payload.
@@ -140,13 +141,16 @@ impl InboundHandlerTrait for ShadowsocksInbound {
             build_user_manager(&users_rx.borrow_and_update(), self.addr);
 
         Ok(Box::pin(async move {
+            let stopped = CancellationToken::new();
+            let _stop = stopped.clone().drop_guard();
             loop {
                 tokio::select! {
                     (stream, src_addr) = acceptor.accept() => {
                         // Spawn immediately so the accept loop is never blocked by
                         // per-connection I/O (handshake). A stalling client
                         // only affects its own task.
-                        let dispatcher = self.dispatcher.clone();
+                        let dispatcher = Arc::downgrade(&self.dispatcher);
+                        let stopped = stopped.clone();
                         let context = context.clone();
                         let key_bytes = Arc::clone(&server_key_bytes);
                         let mgr = user_manager.clone();
@@ -162,21 +166,33 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                                     mgr.clone(),
                                 );
 
-                            let target = match tokio::time::timeout(
-                                HANDSHAKE_TIMEOUT,
-                                socket.handshake(),
-                            )
-                            .await
-                            {
-                                Ok(Ok(target)) => target,
-                                Ok(Err(e)) => {
-                                    warn!("Shadowsocks handshake from {src_addr} failed: {e}");
-                                    return;
-                                }
-                                Err(_) => {
-                                    debug!("Shadowsocks handshake from {src_addr} timed out");
-                                    return;
-                                }
+                            let target = tokio::select! {
+                                biased;
+                                () = stopped.cancelled() => return,
+                                res = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    socket.handshake(),
+                                ) => match res {
+                                    Ok(Ok(target)) => target,
+                                    Ok(Err(e)) => {
+                                        warn!(
+                                            "Shadowsocks handshake from \
+                                             {src_addr} failed: {e}"
+                                        );
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        debug!(
+                                            "Shadowsocks handshake from \
+                                             {src_addr} timed out"
+                                        );
+                                        return;
+                                    }
+                                },
+                            };
+
+                            let Some(dispatcher) = dispatcher.upgrade() else {
+                                return;
                             };
 
                             // Resolve the authenticated user name from the key
