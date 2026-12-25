@@ -56,6 +56,7 @@ pub enum DNSNetMode {
     DoT,
     DoH,
     Dhcp,
+    System,
 }
 
 impl Display for DNSNetMode {
@@ -66,6 +67,7 @@ impl Display for DNSNetMode {
             Self::DoT => write!(f, "DoT"),
             Self::DoH => write!(f, "DoH"),
             Self::Dhcp => write!(f, "DHCP"),
+            Self::System => write!(f, "System"),
         }
     }
 }
@@ -618,6 +620,7 @@ impl FromStr for DNSNetMode {
             "DoH" => Ok(Self::DoH),
             "DoT" => Ok(Self::DoT),
             "DHCP" => Ok(Self::Dhcp),
+            "System" => Ok(Self::System),
             _ => Err(Error::InvalidConfig(format!(
                 "unsupported DNS protocol: {s}"
             ))),
@@ -1105,6 +1108,8 @@ async fn dns_stream_builder(
         DNSNetMode::DoH => {
             build_doh_client(opts, addr, runtime, GLOBAL_ROOT_STORE.clone()).await
         }
-        DNSNetMode::Dhcp => Err(DnsError::DhcpClient),
+        net @ (DNSNetMode::Dhcp | DNSNetMode::System) => {
+            Err(DnsError::OwnClient(net))
+        }
     }
 }

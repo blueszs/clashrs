@@ -1406,8 +1406,8 @@ async fn dns_egress(
     let mut out = HashMap::new();
     let memo = EgressMemo::default();
     for n in f.dns.upstreams().filter(|n| n.plaintext()) {
-        // DHCP resolvers always go direct, whatever `#proxy` says.
-        let e = if n.net == "dhcp" {
+        // DHCP and system resolvers always go direct, whatever `#proxy` says.
+        let e = if matches!(n.net.as_str(), "dhcp" | "system") {
             audit::Egress::Direct
         } else if let Some(p) = &n.proxy {
             // A missing outbound falls back to DIRECT at runtime.

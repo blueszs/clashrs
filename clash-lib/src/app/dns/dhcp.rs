@@ -2,7 +2,8 @@ use crate::{
     common::{errors::ProxyError, socket_mark::SocketMark},
     dns::{
         Client, DnsError, EnhancedResolver, ThreadSafeDNSClient,
-        dns_client::DNSNetMode, helper::make_clients,
+        dns_client::DNSNetMode,
+        helper::{ClientOptions, make_clients},
     },
     proxy::utils::must_bind_socket_on_interface,
 };
@@ -165,9 +166,11 @@ impl DhcpClient {
                 None,
                 Default::default(),
                 None,
-                self.fw_mark,
-                None,
-                self.default_iface.clone(),
+                &ClientOptions {
+                    fw_mark: self.fw_mark,
+                    default_iface: self.default_iface.clone(),
+                    ..Default::default()
+                },
             )
             .await;
             // Servers discovered across a reset may belong to the previous

@@ -83,7 +83,7 @@ pub struct NameServerFacts {
 impl NameServerFacts {
     /// Plain DNS (UDP/TCP) whose queries anyone on the path can read.
     pub fn plaintext(&self) -> bool {
-        matches!(self.net.as_str(), "udp" | "tcp" | "dhcp")
+        matches!(self.net.as_str(), "udp" | "tcp" | "dhcp" | "system")
     }
 
     /// Sent through a proxy or group rather than DIRECT.

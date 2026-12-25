@@ -1423,6 +1423,7 @@ dependencies = [
  "idna",
  "indexmap 2.15.0",
  "ip_network_table-deps-treebitmap",
+ "ipconfig",
  "ipnet",
  "libc",
  "listeners",

@@ -9,24 +9,45 @@ use crate::{
     proxy::utils::WeakOutboundHandlerRegistry,
 };
 use hickory_proto::rr::rdata::opt::EdnsCode;
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use tracing::{debug, warn};
 
-use super::config::NameServer;
+use super::{config::NameServer, system::SystemClient};
+
+/// What the nameservers of one DNS config share.
+#[derive(Clone, Default)]
+pub struct ClientOptions {
+    pub edns_client_subnet: Option<EdnsClientSubnet>,
+    pub fw_mark: Option<SocketMark>,
+    pub default_iface: Option<SharedOutboundInterface>,
+    /// Where we answer DNS ourselves; `system` must not ask there.
+    pub own_dns: Vec<SocketAddr>,
+}
 
 pub async fn make_clients(
     servers: Vec<NameServer>,
     resolver: Option<Arc<dyn ClashResolver>>,
     outbounds: WeakOutboundHandlerRegistry,
-    edns_client_subnet: Option<EdnsClientSubnet>,
-    fw_mark: Option<SocketMark>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
-    default_iface: Option<SharedOutboundInterface>,
+    options: &ClientOptions,
 ) -> Vec<ThreadSafeDNSClient> {
-    let mut rv = Vec::new();
+    let mut rv: Vec<ThreadSafeDNSClient> = Vec::new();
 
     for s in servers {
         debug!("building nameserver: {}", s);
+
+        if s.net == DNSNetMode::System {
+            rv.push(Arc::new(SystemClient::new(
+                s.interface,
+                resolver.clone(),
+                // Like DHCP servers, these get no client subnet.
+                ClientOptions {
+                    edns_client_subnet: None,
+                    ..options.clone()
+                },
+            )));
+            continue;
+        }
 
         // An explicit `#proxy=...` always wins — rule-engine routing is only
         // applied to nameservers that opted into the default DIRECT path.
@@ -48,11 +69,11 @@ pub async fn make_clients(
                 .interface
                 .clone()
                 .inspect(|x| debug!("DNS client interface: {:?}", x)),
-            default_iface: default_iface.clone(),
+            default_iface: options.default_iface.clone(),
             proxy: s.proxy.clone().unwrap_or(PROXY_DIRECT.to_string()),
             outbounds: outbounds.clone(),
-            ecs: edns_client_subnet.clone(),
-            fw_mark,
+            ecs: options.edns_client_subnet.clone(),
+            fw_mark: options.fw_mark,
             rule_dispatch: rd,
         })
         .await

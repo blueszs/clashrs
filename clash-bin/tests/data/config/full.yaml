@@ -172,7 +172,7 @@ dns:
     - 8.8.8.8
 
   # Primary nameservers for all DNS queries.
-  # Supported URI schemes: plain IP, tls://, https://, dhcp://
+  # Supported URI schemes: plain IP, tls://, https://, dhcp://, system
   #
   # URL fragment parameters (appended after #, combined with &):
   #   interface=<name>   bind this query to a specific network interface
@@ -192,6 +192,7 @@ dns:
     - https://1.1.1.1/dns-query                # DNS-over-HTTPS (direct)
     - https://8.8.8.8/dns-query#proxy=MyProxy  # DNS-over-HTTPS routed through a proxy
     # - dhcp://en0                             # Use DHCP-assigned DNS for interface en0
+    # - system                                 # Use the operating system's DNS servers
 
   # Fallback nameservers — queried concurrently with primary nameservers.
   # Answers from fallback are used when the resolved IP's GEOIP is not in the

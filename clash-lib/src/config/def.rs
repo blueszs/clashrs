@@ -264,6 +264,7 @@ impl Display for LogLevel {
 ///     - tls://1.1.1.1:853 # DNS over TLS
 ///     - https://1.1.1.1/dns-query # DNS over HTTPS
 /// #    - dhcp://en0 # dns from dhcp
+/// #    - system # the operating system's DNS servers
 ///
 /// allow-lan: true
 /// mode: rule

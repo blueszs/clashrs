@@ -27,8 +27,8 @@ pub enum DnsError {
          dns server in your config"
     )]
     SystemResolver,
-    #[error("DHCP has its own client")]
-    DhcpClient,
+    #[error("{0} has its own client")]
+    OwnClient(super::dns_client::DNSNetMode),
 }
 
 impl DnsError {

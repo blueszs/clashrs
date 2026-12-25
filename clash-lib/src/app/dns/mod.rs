@@ -20,6 +20,7 @@ mod rule_dispatch;
 mod rule_sets;
 mod runtime;
 mod server;
+mod system;
 
 pub use config::{Config, EdnsClientSubnet};
 pub use error::DnsError;

@@ -663,7 +663,7 @@ pub fn static_leaks(
         let direct = with(Egress::Direct);
         if !direct.is_empty() {
             let private = direct.iter().any(|n| {
-                n.net == "dhcp"
+                matches!(n.net.as_str(), "dhcp" | "system")
                     || n.ip().is_some_and(|ip| !super::fetch::is_public(ip))
             });
             out.push(Finding::new(

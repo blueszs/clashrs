@@ -9,10 +9,11 @@ use crate::{
         dns_client::DNSNetMode,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::PendingMmdb,
-        helper::make_clients,
+        helper::{ClientOptions, make_clients},
     },
 };
 use std::{
+    net::SocketAddr,
     sync::{Arc, Weak, atomic::AtomicBool},
     time::Duration,
 };
@@ -87,9 +88,7 @@ impl EnhancedResolver {
                 None,
                 Weak::new(),
                 None,
-                None,
-                None,
-                None,
+                &Default::default(),
             )
             .await,
         )
@@ -104,7 +103,19 @@ impl EnhancedResolver {
         interface: Option<SharedOutboundInterface>,
         events: Option<crate::app::events::EventPublisher>,
     ) -> Self {
-        let edns_client_subnet = cfg.edns_client_subnet.clone();
+        let options = ClientOptions {
+            edns_client_subnet: cfg.edns_client_subnet.clone(),
+            fw_mark: cfg.fw_mark,
+            default_iface: interface,
+            own_dns: cfg
+                .tun_dns
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, 53))
+                .chain(cfg.listen.udp)
+                // A truncated reply is asked for again over TCP.
+                .chain(cfg.listen.tcp)
+                .collect(),
+        };
         let main_uses_proxy = uses_proxy(&cfg);
         let hosts = cfg.hosts.map(Arc::new);
         let weak_outbounds = Arc::downgrade(outbounds);
@@ -116,12 +127,10 @@ impl EnhancedResolver {
                     direct(cfg.default_nameserver.clone()),
                     None,
                     Weak::new(),
-                    edns_client_subnet.clone(),
-                    cfg.fw_mark,
                     // default-nameserver is the bootstrap path used to resolve
                     // DoH/DoT hostnames: it MUST NOT go through the rules.
                     None,
-                    interface.clone(),
+                    &options,
                 )
                 .await,
             )
@@ -134,12 +143,10 @@ impl EnhancedResolver {
                     direct(servers),
                     Some(default_resolver.clone()),
                     Weak::new(),
-                    edns_client_subnet.clone(),
-                    cfg.fw_mark,
                     // proxy-server-nameserver resolves the proxies themselves;
                     // routing it through rules would create a bootstrap cycle.
                     None,
-                    interface.clone(),
+                    &options,
                 )
                 .await;
                 if clients.is_empty() {
@@ -209,10 +216,8 @@ impl EnhancedResolver {
                 entry.nameservers.clone(),
                 Some(nameserver_resolver.clone()),
                 weak_outbounds.clone(),
-                edns_client_subnet.clone(),
-                cfg.fw_mark,
                 rule_dispatch.clone(),
-                interface.clone(),
+                &options,
             )
             .await;
             stats.track(&clients);
@@ -255,10 +260,8 @@ impl EnhancedResolver {
             cfg.nameserver.clone(),
             Some(nameserver_resolver.clone()),
             weak_outbounds.clone(),
-            edns_client_subnet.clone(),
-            cfg.fw_mark,
             rule_dispatch.clone(),
-            interface.clone(),
+            &options,
         )
         .await;
         stats.track(&main);
@@ -267,10 +270,8 @@ impl EnhancedResolver {
                 cfg.fallback.clone(),
                 Some(nameserver_resolver.clone()),
                 weak_outbounds,
-                edns_client_subnet.clone(),
-                cfg.fw_mark,
                 rule_dispatch.clone(),
-                interface.clone(),
+                &options,
             )
             .await;
             stats.track(&fallback);

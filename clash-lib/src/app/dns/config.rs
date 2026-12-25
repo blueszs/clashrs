@@ -177,6 +177,8 @@ pub struct Config {
     pub proxy_server_nameserver: Option<Vec<NameServer>>,
     pub fake_ip_range: FakeIpRange<Ipv4Net>,
     pub(crate) tun_reserved_ips: Vec<IpAddr>,
+    /// The TUN's own DNS servers, which we answer for.
+    pub(crate) tun_dns: Vec<IpAddr>,
     pub fake_ip_range6: FakeIpRange<Ipv6Net>,
     pub fake_ip_filter: Vec<String>,
     pub fake_ip_filter_rule_sets: Vec<String>,
@@ -201,6 +203,8 @@ impl Config {
         if !tun.enable {
             return Ok(());
         }
+        self.tun_dns
+            .extend(tun_dns_servers(tun.gateway, tun.gateway_v6));
         if tun.gateway.prefix_len() < 31 {
             self.tun_reserved_ips.push(tun.gateway.broadcast().into());
         }
@@ -243,9 +247,17 @@ impl Config {
         for (i, server) in servers.iter().enumerate() {
             let mut server = server.clone();
 
-            if server == "system" {
-                warn!("'system' is not supported as dns nameserver, skipping");
-                continue;
+            let (address, fragment) =
+                server.split_at(server.find('#').unwrap_or(server.len()));
+            if matches!(address, "system" | "system://") {
+                if cfg!(any(target_os = "ios", target_os = "android")) {
+                    warn!(
+                        "'system' is not supported as dns nameserver on this \
+                         platform, skipping"
+                    );
+                    continue;
+                }
+                server = format!("system://system{fragment}");
             }
 
             // If the server doesn't contain a scheme, assume it's a UDP
@@ -297,7 +309,7 @@ impl Config {
             }
 
             let iface = Self::parse_outbound_interface(&url);
-            let proxy = Self::parse_outbound_proxy(&url);
+            let mut proxy = Self::parse_outbound_proxy(&url);
             let net: &str;
             let port: u16;
             let mut path = None;
@@ -328,6 +340,18 @@ impl Config {
                 "dhcp" => {
                     port = url.port().unwrap_or(0);
                     net = "DHCP";
+                }
+                "system" => {
+                    if url.host_str() != Some("system") {
+                        return Err(Error::InvalidConfig(format!(
+                            "DNS nameserver [{i}] system takes no address"
+                        )));
+                    }
+                    port = 0;
+                    net = "System";
+                    if proxy.take().is_some() {
+                        warn!("dns nameserver 'system' ignores its proxy");
+                    }
                 }
 
                 _ => {
@@ -637,7 +661,9 @@ impl TryFrom<&crate::config::def::Config> for Config {
         let default_nameserver = Config::parse_nameserver(&dc.default_nameserver)?;
 
         for ns in &default_nameserver {
-            if let url::Host::Domain(_) = ns.host {
+            if ns.net != DNSNetMode::System
+                && let url::Host::Domain(_) = ns.host
+            {
                 return Err(Error::InvalidConfig(String::from(
                     "default dns must be ip address",
                 )));
@@ -740,6 +766,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             proxy_server_nameserver,
             fake_ip_range,
             tun_reserved_ips: Vec::new(),
+            tun_dns: Vec::new(),
             fake_ip_range6,
             fake_ip_filter,
             fake_ip_filter_rule_sets,
@@ -924,13 +951,10 @@ mod tests {
             ))
             .try_parse_strict()
         };
-        assert!(
-            matches!(config("system"), Err(Error::InvalidConfig(message))
-            if message.contains("no usable entries"))
-        );
+        assert!(matches!(config(""), Err(Error::InvalidConfig(_))));
         let parsed = config("system, 192.0.2.1").unwrap();
-        assert_eq!(parsed.dns.nameserver.len(), 1);
-        assert_eq!(parsed.dns.nameserver[0].host.to_string(), "192.0.2.1");
+        assert_eq!(parsed.dns.nameserver.len(), 2);
+        assert_eq!(parsed.dns.nameserver[0].net, DNSNetMode::System);
     }
 
     #[test]
@@ -1286,7 +1310,6 @@ dns:
     #[test]
     fn invalid_nameserver_policies_are_rejected() {
         for (policy, expected) in [
-            ("{a.test: [system]}", "no usable nameserver"),
             ("{a.test: []}", "no usable nameserver"),
             ("{'a.test,b..test': 192.0.2.1}", "invalid domain"),
         ] {
@@ -1296,6 +1319,24 @@ dns:
                 .to_string();
             assert!(err.contains(expected), "{err}");
         }
+    }
+
+    #[test]
+    fn system_nameserver_never_uses_a_proxy() -> Result<(), Error> {
+        for server in ["system", "system://", "system#PROXY", "system://#PROXY"] {
+            let ns = Config::parse_nameserver(&[server.to_owned()])?;
+            assert_eq!(ns.len(), 1, "{server}");
+            assert_eq!(ns[0].net, DNSNetMode::System, "{server}");
+            assert_eq!(ns[0].proxy, None, "{server}");
+        }
+        assert!(Config::parse_nameserver(&["system://127.0.0.1".into()]).is_err());
+        assert_eq!(
+            parse_dns("dns: {nameserver-policy: {'+.lan': system}}")?
+                .nameserver_policy
+                .len(),
+            1
+        );
+        Ok(())
     }
 
     #[test]
